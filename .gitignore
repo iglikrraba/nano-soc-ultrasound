@@ -1,0 +1,70 @@
+# ---- Quartus build products -------------------------------------------------
+db/
+incremental_db/
+greybox_tmp/
+output_files/
+*.qws
+*.qpf.bak*
+*.qsf.bak*
+*.rpt
+*.summary
+*.smsg
+*.sof
+*.pof
+*.rbf
+*.jdi
+*.sld
+*.pin
+*.qdf
+*.ddb
+*.hdb
+*.cdb
+*.rdb
+*.tdb
+*.vqm
+*.vo
+*.sdo
+*.saf
+*.vho
+*.cmp
+
+# ---- Build / simulation -----------------------------------------------------
+build/
+session-*.md
+sim_build/
+results.xml
+host/out/
+*.fst
+*.vcd
+*.ghw
+*.wlf
+transcript
+__pycache__/
+*.pyc
+.pytest_cache/
+.venv/
+
+# ---- Datasets and captures (GB-scale) --------------------------------------
+data/
+*.hdf5
+*.h5
+*.npy
+*.npz
+*.mat
+
+# ---- Secrets and licences ---------------------------------------------------
+.env
+.env.*
+!.env.example
+*.lic
+license.dat
+
+# ---- Local plugin deps ------------------------------------------------------
+.opencode/plugins/*/node_modules/
+
+# ---- OS / editor ------------------------------------------------------------
+.DS_Store
+*~
+*.swp
+.vscode/
+.idea/

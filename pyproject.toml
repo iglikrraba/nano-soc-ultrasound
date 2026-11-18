@@ -1,0 +1,29 @@
+[project]
+name = "nano-soc-ultrasound"
+version = "0.1.0"
+description = "CPWC ultrasound on a Cyclone V SE SoC: reference models, probe emulator, RTL test harness"
+readme = "README.md"
+requires-python = ">=3.13"
+dependencies = [
+    "numpy>=2.0",
+    "scipy>=1.14",
+    "h5py>=3.11",
+    "matplotlib>=3.9",
+    "hdf5plugin>=7.1.0",
+]
+
+[dependency-groups]
+dev = [
+    "cocotb>=2.0",
+    "pytest>=8.0",
+]
+
+# This is an application/environment, not a distributable package: nothing under
+# rtl/ or sw/ is importable, and the VHDL is built by Quartus.
+[tool.uv]
+package = false
+
+[tool.pytest.ini_options]
+testpaths = ["host/tests"]
+pythonpath = ["."]
+addopts = "-q"
