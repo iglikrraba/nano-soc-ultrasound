@@ -1,0 +1,96 @@
+/* SPDX-License-Identifier: GPL-2.0-only WITH Linux-syscall-note */
+/*
+ * us_beamformer_uapi.h - ioctl ABI between /dev/us_beamformer and user space.
+ *
+ * Included by sw/hps/driver/us_beamformer.c (kernel) and by
+ * sw/hps/app/udp_ingest.cpp (user space). Keep it free of kernel-only types:
+ * it must stay parseable by a plain g++ on the host so the ingest test builds
+ * without kernel headers.
+ *
+ * mmap() windows, selected by the page offset passed to mmap(2):
+ *   offset 0x000000  RF pool       5 x (1536 x 128) int16, sample-major
+ *   offset 0x200000  accumulator   256 x 768 int32, Q28.4
+ *   offset 0x400000  pixel frame   256 x 768 uint8, 0.235 dB/LSB
+ * Each window is US_MMAP_WINDOW_SIZE bytes and is mapped pgprot_writecombine.
+ * The window is 2 MiB because the RF arena alone is 5 x 393,216 B = 1.92 MiB;
+ * a 1 MiB window cannot hold even three angles.
+ */
+#ifndef US_BEAMFORMER_UAPI_H
+#define US_BEAMFORMER_UAPI_H
+
+#ifdef __KERNEL__
+#include <linux/ioctl.h>
+#include <linux/types.h>
+#else
+#include <stdint.h>
+#include <sys/ioctl.h>
+#endif
+
+#include "us_csr_map.h"
+
+#define US_DEVICE_NAME          "us_beamformer"
+
+/* mmap windows (byte offsets, must be page aligned). */
+#define US_MMAP_RF              0x00000000u
+#define US_MMAP_ACC             0x00200000u
+#define US_MMAP_PIXEL           0x00400000u
+#define US_MMAP_WINDOW_SIZE     0x00200000u      /* 2 MiB per window */
+
+/* Frame descriptor returned by US_IOCTL_WAIT_FRAME / US_IOCTL_GET_FRAME. */
+struct us_frame_info {
+	uint32_t frame_seq;     /* monotonic, from the fabric counter           */
+	uint32_t n_pw;          /* angles compounded in this frame              */
+	uint32_t angle_mask;    /* bit a set = angle a present                  */
+	uint32_t drops;         /* host ingest datagrams dropped for this frame */
+	uint64_t timestamp_ns;  /* CLOCK_MONOTONIC at interrupt                   */
+};
+
+/* Geometry + caps, filled once at open. */
+struct us_info {
+	uint32_t version;
+	uint32_t lateral;       /* 256   */
+	uint32_t depth;         /* 768   */
+	uint32_t elements;      /* 128   */
+	uint32_t samples;       /* 1536  */
+	uint32_t n_pw;          /* active compounding depth                     */
+	uint32_t log_mode;      /* 0 = 0.235 dB/LSB, 1 = 0.47 dB/LSB            */
+	uint32_t gain_shift;
+	uint32_t mmap_window;   /* US_MMAP_WINDOW_SIZE                          */
+	uint32_t rf_angle_stride; /* US_RF_BYTES_PER_ANGLE                      */
+	uint32_t reserved[6];   /* pad to 64 B                               */
+};
+
+/* Driver-wide counters, all monotonic since open. */
+struct us_stats {
+	uint64_t irq_count;
+	uint64_t frames;
+	uint64_t spurious_irq;   /* handler ran with no enabled status bit      */
+	uint64_t fifo_overrun;   /* frame completed before user read the last   */
+	uint64_t drops;          /* ingest drops reported by the app            */
+	uint64_t busy_ns;        /* time spent inside the driver, cumulative    */
+};
+
+/* Angle table entry: steer angle in Q1.15 radians, signed 16-bit in a u32. */
+struct us_angle {
+	int16_t theta_q15;
+	int16_t reserved0;
+	uint32_t reserved1;
+};
+
+#define US_IOC_MAGIC            'B'
+
+#define US_IOCTL_GET_INFO       _IOR(US_IOC_MAGIC, 1, struct us_info)
+#define US_IOCTL_GET_STATS      _IOR(US_IOC_MAGIC, 2, struct us_stats)
+#define US_IOCTL_RESET_STATS    _IO(US_IOC_MAGIC, 3)
+#define US_IOCTL_SET_NPW        _IOW(US_IOC_MAGIC, 4, uint32_t)  /* {1,3,5}     */
+#define US_IOCTL_SET_ANGLES     _IOW(US_IOC_MAGIC, 5, struct us_angle[US_ANGLES_MAX])
+#define US_IOCTL_SET_GAIN       _IOW(US_IOC_MAGIC, 6, uint32_t)
+#define US_IOCTL_SET_LOG_MODE   _IOW(US_IOC_MAGIC, 7, uint32_t)  /* {0,1}       */
+#define US_IOCTL_GET_FRAME      _IOR(US_IOC_MAGIC, 8, struct us_frame_info)
+#define US_IOCTL_WAIT_FRAME     _IOWR(US_IOC_MAGIC, 9, struct us_frame_info)
+#define US_IOCTL_START          _IO(US_IOC_MAGIC, 10)
+#define US_IOCTL_STOP           _IO(US_IOC_MAGIC, 11)
+#define US_IOCTL_SET_DROPS      _IOW(US_IOC_MAGIC, 12, uint32_t)
+#define US_IOCTL_LAST           US_IOCTL_SET_DROPS
+
+#endif /* US_BEAMFORMER_UAPI_H */

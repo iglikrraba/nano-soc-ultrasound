@@ -1,0 +1,755 @@
+// SPDX-License-Identifier: GPL-2.0-only
+/*
+ * us_beamformer.c - Linux platform driver for the CPWC beamformer fabric.
+ *
+ * Responsibilities, in the order they matter:
+ *
+ *   1. Install the data path. The three F2S masters write into reserved DDR3
+ *      pools and the fabric raises f2h_irq0[1] when a compounded frame is
+ *      complete. The driver exposes those pools to user space with mmap()
+ *      instead of copying frames through the kernel: at 5 angles the pixel
+ *      frame is 192 KiB every 78 ms, and a copy would be pure waste.
+ *
+ *   2. Drop the interrupt. f2h_irq0[1] is GIC 73 (SPI 41), LEVEL-sensitive,
+ *      and the fabric status register is W1C (AGENTS.md #8). The handler must
+ *      write the status bit back before it returns, or the line stays asserted
+ *      and the CPU re-enters the handler forever. It is never configured as
+ *      edge-triggered: the DT says IRQ_TYPE_LEVEL_HIGH and the GIC keeps it
+ *      that way.
+ *
+ *   3. Never cache a pool. There is no coherency between the fabric and the
+ *      A9s (ADR-0002 #2). The pools are `no-map', so there are no struct pages
+ *      and dma_alloc_coherent() cannot be used; they are mapped write-combining
+ *      for user space and ioremap_wc() in the kernel, so neither side ever
+ *      holds a dirty cache line. That is why no dma_sync_*() call appears in
+ *      this file - there is nothing to sync, by construction.
+ *
+ * Register map: sw/include/us_csr_map.h (shared with Core 1 and user space).
+ * UAPI: sw/include/us_beamformer_uapi.h.
+ */
+#include <linux/cdev.h>
+#include <linux/fs.h>
+#include <linux/interrupt.h>
+#include <linux/io.h>
+#include <linux/ioctl.h>
+#include <linux/kernel.h>
+#include <linux/ktime.h>
+#include <linux/mm.h>
+#include <linux/module.h>
+#include <linux/mutex.h>
+#include <linux/of.h>
+#include <linux/of_address.h>
+#include <linux/platform_device.h>
+#include <linux/poll.h>
+#include <linux/slab.h>
+#include <linux/spinlock.h>
+#include <linux/sysfs.h>
+#include <linux/uaccess.h>
+#include <linux/wait.h>
+
+#include "us_beamformer_uapi.h"
+#include "us_csr_map.h"
+
+#define US_DRV_NAME		"us_beamformer"
+#define US_N_PW_MIN		1u
+#define US_N_PW_MAX		5u
+
+struct us_bf_window {
+	phys_addr_t phys;
+	size_t size;
+	void __iomem *kva;	/* ioremap_wc(), may be NULL if unused */
+};
+
+struct us_bf {
+	struct device *dev;
+	void __iomem *csr;
+	int irq;
+
+	/* One fabric instance per SoC, so a single chardev is enough and the
+	 * open() path does not need to guess which one it got. */
+	struct cdev cdev;
+	struct class *class;
+	dev_t devno;
+
+	struct us_bf_window rf;
+	struct us_bf_window acc;
+	struct us_bf_window pixel;
+
+	/* Protects the cached frame descriptor and the statistics. */
+	spinlock_t lock;
+	struct us_frame_info frame;
+	u64 last_irq_ns;
+	u64 irq_count;
+	u64 spurious_irq;
+	u64 overrun;
+	u64 busy_ns;
+
+	wait_queue_head_t wait;
+
+	/* Serialises ioctl register writes against each other, not against the
+	 * IRQ: every register write here is a single 32-bit store. */
+	struct mutex ioctl_lock;
+
+	bool started;
+	u32 n_pw;
+	u32 drops;
+};
+
+/* ------------------------------------------------------------------------- */
+/* Register access                                                           */
+/* ------------------------------------------------------------------------- */
+
+static inline u32 us_bf_rd(struct us_bf *bf, u32 off)
+{
+	return readl(bf->csr + off);
+}
+
+static inline void us_bf_wr(struct us_bf *bf, u32 off, u32 val)
+{
+	writel(val, bf->csr + off);
+}
+
+/* ------------------------------------------------------------------------- */
+/* Interrupt                                                                 */
+/* ------------------------------------------------------------------------- */
+/*
+ * level-sensitive, W1C source. Two things must be true for this handler to be
+ * correct on real silicon:
+ *   - the status read and the W1C write happen before the GIC EOI, which the
+ *     GIC does for us after we return IRQ_HANDLED;
+ *   - a status word with no enabled bit is treated as spurious, not as a
+ *     reason to clear everything, so a mis-routed interrupt from Core 1's
+ *     side is visible in the counters instead of silently masked.
+ */
+static irqreturn_t us_bf_irq(int irq, void *data)
+{
+	struct us_bf *bf = data;
+	unsigned long flags;
+	u32 status;
+	u32 enabled;
+	u64 t0;
+	u64 now;
+
+	t0 = ktime_get_mono_fast_ns();
+
+	status = us_bf_rd(bf, US_CSR_IRQ_STATUS);
+	enabled = us_bf_rd(bf, US_CSR_IRQ_ENABLE);
+
+	if ((status & enabled & US_IRQ_ALL) == 0u) {
+		/* Do not ack what we did not enable: the line belongs to
+		 * someone else (Core 1 owns bit 0 of the same register) and
+		 * clearing it here would steal its interrupt. */
+		spin_lock_irqsave(&bf->lock, flags);
+		bf->spurious_irq++;
+		spin_unlock_irqrestore(&bf->lock, flags);
+		return IRQ_NONE;
+	}
+
+	/* W1C for our bits only. Bit 0 (Core 1) is deliberately left alone. */
+	if ((status & enabled & US_IRQ_FRAME_DONE_CORE0) != 0u)
+		us_bf_wr(bf, US_CSR_IRQ_STATUS, US_IRQ_FRAME_DONE_CORE0);
+	if ((status & enabled & US_IRQ_ERROR) != 0u) {
+		us_bf_wr(bf, US_CSR_IRQ_STATUS, US_IRQ_ERROR);
+		dev_warn_ratelimited(bf->dev,
+				     "fabric reported an error (BVALID barrier?)\n");
+	}
+
+	now = ktime_get_mono_fast_ns();
+
+	spin_lock_irqsave(&bf->lock, flags);
+	if (bf->frame.frame_seq != 0u && bf->irq_count > 0u) {
+		u32 seq = us_bf_rd(bf, US_CSR_FRAME_SEQ);
+
+		/* The completion IRQ is raised once per compounded frame; if
+		 * the fabric is already ahead by more than one frame the user
+		 * space consumer is too slow. Count it, do not hide it. */
+		if (seq > bf->frame.frame_seq + 1u)
+			bf->overrun += seq - bf->frame.frame_seq - 1u;
+	}
+	bf->frame.frame_seq = us_bf_rd(bf, US_CSR_FRAME_SEQ);
+	bf->frame.angle_mask = (1u << (bf->n_pw ? bf->n_pw : 1u)) - 1u;
+	bf->frame.n_pw = bf->n_pw;
+	bf->frame.drops = bf->drops;
+	bf->frame.timestamp_ns = now;
+	bf->last_irq_ns = now;
+	bf->irq_count++;
+	bf->busy_ns += ktime_get_mono_fast_ns() - t0;
+	spin_unlock_irqrestore(&bf->lock, flags);
+
+	wake_up_interruptible(&bf->wait);
+
+	return IRQ_HANDLED;
+}
+
+/* ------------------------------------------------------------------------- */
+/* mmap                                                                      */
+/* ------------------------------------------------------------------------- */
+static int us_bf_mmap_window(struct us_bf *bf, struct vm_area_struct *vma,
+			     struct us_bf_window *w, unsigned long off)
+{
+	unsigned long size = vma->vm_end - vma->vm_start;
+	int ret;
+
+	if (off >= w->size)
+		return -EINVAL;
+	if (size > w->size - off)
+		return -EINVAL;
+
+	/*
+	 * Write-combining, not cached and not fully uncached: the CPU writes
+	 * (probe emulator, test patterns) should coalesce, and the fabric reads
+	 * DDR directly. A cached mapping here would be a coherency bug, not a
+	 * performance win.
+	 */
+	ret = remap_pfn_range(vma, vma->vm_start,
+			      (w->phys + off) >> PAGE_SHIFT, size,
+			      pgprot_writecombine(vma->vm_page_prot));
+	if (ret)
+		return ret;
+
+	vma->vm_ops = NULL;
+	return 0;
+}
+
+static int us_bf_mmap(struct file *filp, struct vm_area_struct *vma)
+{
+	struct us_bf *bf = filp->private_data;
+	unsigned long off = vma->vm_pgoff << PAGE_SHIFT;
+
+	/* The window is selected by the page offset, so one chardev can map the
+	 * RF pool, the accumulator and the pixel frame without three device
+	 * nodes. Offsets are in us_beamformer_uapi.h. */
+	switch (off & ~(US_MMAP_WINDOW_SIZE - 1u)) {
+	case US_MMAP_RF:
+		return us_bf_mmap_window(bf, vma, &bf->rf, off - US_MMAP_RF);
+	case US_MMAP_ACC:
+		return us_bf_mmap_window(bf, vma, &bf->acc, off - US_MMAP_ACC);
+	case US_MMAP_PIXEL:
+		return us_bf_mmap_window(bf, vma, &bf->pixel,
+					 off - US_MMAP_PIXEL);
+	default:
+		return -EINVAL;
+	}
+}
+
+/* ------------------------------------------------------------------------- */
+/* poll / ioctl                                                              */
+/* ------------------------------------------------------------------------- */
+static __poll_t us_bf_poll(struct file *filp, poll_table *wait)
+{
+	struct us_bf *bf = filp->private_data;
+	__poll_t mask = 0;
+	u32 seq;
+	u64 spurious;
+	unsigned long flags;
+
+	poll_wait(filp, &bf->wait, wait);
+
+	spin_lock_irqsave(&bf->lock, flags);
+	seq = bf->frame.frame_seq;
+	spurious = bf->spurious_irq;
+	spin_unlock_irqrestore(&bf->lock, flags);
+
+	/* Level-style semantics: "there is a frame newer than the last one the
+	 * caller saw". Comparing against a caller-supplied sequence would need
+	 * per-file state; the frame descriptor carries frame_seq, so a consumer
+	 * polls, reads the descriptor, compares, and sleeps again. */
+	if (seq != 0u)
+		mask |= EPOLLIN | EPOLLRDNORM;
+
+	if (spurious != 0u)
+		mask |= EPOLLERR;
+
+	return mask;
+}
+
+static int us_bf_program_angles(struct us_bf *bf, const struct us_angle *angles,
+				u32 n_pw)
+{
+	u32 i;
+
+	if (n_pw < US_N_PW_MIN || n_pw > US_N_PW_MAX)
+		return -EINVAL;
+	if (n_pw != 1u && n_pw != 3u && n_pw != 5u)
+		return -EINVAL;	/* N_pw in {1,3,5}, ADR-0002 #7 */
+
+	for (i = 0; i < n_pw; i++) {
+		s16 theta = angles[i].theta_q15;
+
+		/* Q1.15 radians, i.e. +-1.0 rad; the PICMUS/carotid sweep is
+		 * well inside that. s16 already bounds the value. */
+		us_bf_wr(bf, US_CSR_ANGLE_TABLE + 4u * i, (u32)(u16)theta);
+	}
+
+	bf->n_pw = n_pw;
+	us_bf_wr(bf, US_CSR_N_PW, n_pw);
+	return 0;
+}
+
+static long us_bf_ioctl(struct file *filp, unsigned int cmd, unsigned long arg)
+{
+	struct us_bf *bf = filp->private_data;
+	void __user *uarg = (void __user *)arg;
+	u32 val;
+	long ret = 0;
+
+	if (_IOC_TYPE(cmd) != US_IOC_MAGIC)
+		return -ENOTTY;
+
+	switch (cmd) {
+	case US_IOCTL_GET_INFO: {
+		struct us_info info = { 0 };
+
+		info.version = us_bf_rd(bf, US_CSR_VERSION);
+		info.lateral = us_bf_rd(bf, US_CSR_LATERAL);
+		info.depth = us_bf_rd(bf, US_CSR_DEPTH);
+		info.elements = us_bf_rd(bf, US_CSR_ELEMENTS);
+		info.samples = us_bf_rd(bf, US_CSR_SAMPLES);
+		info.n_pw = bf->n_pw;
+		info.log_mode = us_bf_rd(bf, US_CSR_LOG_MODE);
+		info.gain_shift = us_bf_rd(bf, US_CSR_GAIN_SHIFT);
+		info.mmap_window = US_MMAP_WINDOW_SIZE;
+		info.rf_angle_stride = US_RF_BYTES_PER_ANGLE;
+
+		if (copy_to_user(uarg, &info, sizeof(info)))
+			return -EFAULT;
+		break;
+	}
+
+	case US_IOCTL_GET_STATS: {
+		struct us_stats st;
+		unsigned long flags;
+
+		spin_lock_irqsave(&bf->lock, flags);
+		st.irq_count = bf->irq_count;
+		st.frames = us_bf_rd(bf, US_CSR_FRAME_COUNT);
+		st.spurious_irq = bf->spurious_irq;
+		st.fifo_overrun = bf->overrun;
+		st.drops = bf->drops;
+		st.busy_ns = bf->busy_ns;
+		spin_unlock_irqrestore(&bf->lock, flags);
+
+		if (copy_to_user(uarg, &st, sizeof(st)))
+			return -EFAULT;
+		break;
+	}
+
+	case US_IOCTL_RESET_STATS:
+		spin_lock_irq(&bf->lock);
+		bf->irq_count = 0;
+		bf->spurious_irq = 0;
+		bf->overrun = 0;
+		bf->busy_ns = 0;
+		spin_unlock_irq(&bf->lock);
+		break;
+
+	case US_IOCTL_SET_NPW:
+		if (copy_from_user(&val, uarg, sizeof(val)))
+			return -EFAULT;
+		if (val != 1u && val != 3u && val != 5u)
+			return -EINVAL;
+		mutex_lock(&bf->ioctl_lock);
+		bf->n_pw = val;
+		us_bf_wr(bf, US_CSR_N_PW, val);
+		mutex_unlock(&bf->ioctl_lock);
+		break;
+
+	case US_IOCTL_SET_ANGLES: {
+		struct us_angle angles[US_ANGLES_MAX];
+		u32 n_pw;
+
+		if (copy_from_user(angles, uarg, sizeof(angles)))
+			return -EFAULT;
+		mutex_lock(&bf->ioctl_lock);
+		n_pw = bf->n_pw ? bf->n_pw : 1u;
+		ret = us_bf_program_angles(bf, angles, n_pw);
+		mutex_unlock(&bf->ioctl_lock);
+		break;
+	}
+
+	case US_IOCTL_SET_GAIN:
+		if (copy_from_user(&val, uarg, sizeof(val)))
+			return -EFAULT;
+		if (val > 31u)
+			return -EINVAL;
+		mutex_lock(&bf->ioctl_lock);
+		us_bf_wr(bf, US_CSR_GAIN_SHIFT, val);
+		mutex_unlock(&bf->ioctl_lock);
+		break;
+
+	case US_IOCTL_SET_LOG_MODE:
+		if (copy_from_user(&val, uarg, sizeof(val)))
+			return -EFAULT;
+		if (val > 1u)
+			return -EINVAL;	/* 0.235 or 0.47 dB/LSB */
+		mutex_lock(&bf->ioctl_lock);
+		us_bf_wr(bf, US_CSR_LOG_MODE, val);
+		mutex_unlock(&bf->ioctl_lock);
+		break;
+
+	case US_IOCTL_GET_FRAME: {
+		/* Snapshot under the lock, copy outside it: copy_to_user() may
+		 * sleep on a page fault and cannot run with interrupts off. */
+		struct us_frame_info snap;
+
+		spin_lock_irq(&bf->lock);
+		snap = bf->frame;
+		spin_unlock_irq(&bf->lock);
+
+		if (copy_to_user(uarg, &snap, sizeof(snap)))
+			ret = -EFAULT;
+		break;
+	}
+
+	case US_IOCTL_WAIT_FRAME: {
+		struct us_frame_info want;
+
+		if (copy_from_user(&want, uarg, sizeof(want)))
+			return -EFAULT;
+
+		ret = wait_event_interruptible_timeout(
+			bf->wait, us_bf_rd(bf, US_CSR_FRAME_SEQ) != want.frame_seq,
+			msecs_to_jiffies(1000));
+		if (ret == 0)
+			return -ETIMEDOUT;
+		if (ret < 0)
+			return ret;
+
+		{
+			struct us_frame_info snap;
+
+			spin_lock_irq(&bf->lock);
+			snap = bf->frame;
+			spin_unlock_irq(&bf->lock);
+
+			if (copy_to_user(uarg, &snap, sizeof(snap)))
+				return -EFAULT;
+		}
+		ret = 0;
+		break;
+	}
+
+	case US_IOCTL_SET_DROPS:
+		if (copy_from_user(&val, uarg, sizeof(val)))
+			return -EFAULT;
+		mutex_lock(&bf->ioctl_lock);
+		bf->drops = val;
+		us_bf_wr(bf, US_CSR_DROP_COUNT, val);
+		mutex_unlock(&bf->ioctl_lock);
+		break;
+
+	case US_IOCTL_START:
+	case US_IOCTL_STOP: {
+		u32 ctrl;
+
+		mutex_lock(&bf->ioctl_lock);
+		ctrl = us_bf_rd(bf, US_CSR_CONTROL);
+		if (cmd == US_IOCTL_START) {
+			ctrl |= US_CTRL_ENABLE | US_CTRL_IRQ_GLOBAL_EN;
+			bf->started = true;
+		} else {
+			ctrl &= ~(US_CTRL_ENABLE | US_CTRL_IRQ_GLOBAL_EN);
+			bf->started = false;
+		}
+		us_bf_wr(bf, US_CSR_CONTROL, ctrl);
+		mutex_unlock(&bf->ioctl_lock);
+		break;
+	}
+
+	default:
+		return -ENOTTY;
+	}
+
+	return ret;
+}
+
+/* ------------------------------------------------------------------------- */
+/* file operations                                                           */
+/* ------------------------------------------------------------------------- */
+static int us_bf_open(struct inode *inode, struct file *filp)
+{
+	/* container_of() on the inode gives us this instance's cdev, and the
+	 * cdev lives inside struct us_bf. */
+	filp->private_data = container_of(inode->i_cdev, struct us_bf, cdev);
+	return 0;
+}
+
+static int us_bf_release(struct inode *inode, struct file *filp)
+{
+	(void)inode;
+	(void)filp;
+	return 0;
+}
+
+static const struct file_operations us_bf_fops = {
+	.owner = THIS_MODULE,
+	.open = us_bf_open,
+	.release = us_bf_release,
+	.unlocked_ioctl = us_bf_ioctl,
+	.compat_ioctl = us_bf_ioctl,
+	.poll = us_bf_poll,
+	.mmap = us_bf_mmap,
+};
+
+/* ------------------------------------------------------------------------- */
+/* sysfs telemetry                                                           */
+/* ------------------------------------------------------------------------- */
+#define US_ATTR_RO(name, expr)                                               \
+	static ssize_t name##_show(struct device *dev,                       \
+				   struct device_attribute *attr, char *buf) \
+	{                                                                    \
+		struct us_bf *bf = dev_get_drvdata(dev);                     \
+		unsigned long flags;                                         \
+		u64 v;                                                       \
+		(void)attr;                                                  \
+		spin_lock_irqsave(&bf->lock, flags);                         \
+		v = (u64)(expr);                                             \
+		spin_unlock_irqrestore(&bf->lock, flags);                    \
+		return sysfs_emit(buf, "%llu\n", v);                         \
+	}                                                                    \
+	static DEVICE_ATTR_RO(name)
+
+US_ATTR_RO(irq_count, bf->irq_count);
+US_ATTR_RO(spurious_irq, bf->spurious_irq);
+US_ATTR_RO(fifo_overrun, bf->overrun);
+US_ATTR_RO(busy_ns, bf->busy_ns);
+US_ATTR_RO(frames, us_bf_rd(bf, US_CSR_FRAME_COUNT));
+US_ATTR_RO(frame_seq, bf->frame.frame_seq);
+US_ATTR_RO(drops, bf->drops);
+US_ATTR_RO(started, bf->started ? 1u : 0u);
+
+static ssize_t n_pw_show(struct device *dev, struct device_attribute *attr,
+			 char *buf)
+{
+	struct us_bf *bf = dev_get_drvdata(dev);
+
+	(void)attr;
+	return sysfs_emit(buf, "%u\n", bf->n_pw);
+}
+
+static ssize_t n_pw_store(struct device *dev, struct device_attribute *attr,
+			  const char *buf, size_t count)
+{
+	struct us_bf *bf = dev_get_drvdata(dev);
+	unsigned int val;
+	int ret;
+
+	(void)attr;
+	ret = kstrtouint(buf, 0, &val);
+	if (ret)
+		return ret;
+	if (val != 1u && val != 3u && val != 5u)
+		return -EINVAL;
+
+	mutex_lock(&bf->ioctl_lock);
+	bf->n_pw = val;
+	us_bf_wr(bf, US_CSR_N_PW, val);
+	mutex_unlock(&bf->ioctl_lock);
+
+	return count;
+}
+
+static DEVICE_ATTR_RW(n_pw);
+
+static struct attribute *us_bf_attrs[] = {
+	&dev_attr_irq_count.attr,
+	&dev_attr_spurious_irq.attr,
+	&dev_attr_fifo_overrun.attr,
+	&dev_attr_busy_ns.attr,
+	&dev_attr_frames.attr,
+	&dev_attr_frame_seq.attr,
+	&dev_attr_drops.attr,
+	&dev_attr_started.attr,
+	&dev_attr_n_pw.attr,
+	NULL,
+};
+ATTRIBUTE_GROUPS(us_bf);
+
+/* ------------------------------------------------------------------------- */
+/* probe / remove                                                            */
+/* ------------------------------------------------------------------------- */
+static int us_bf_pool_init(struct us_bf *bf, const char *name,
+			   struct us_bf_window *w, size_t need)
+{
+	struct device_node *np;
+	struct resource res;
+	int ret;
+
+	np = of_parse_phandle(bf->dev->of_node, "memory-region", 0);
+	if (!np) {
+		dev_err(bf->dev, "no memory-region for the DMA pools\n");
+		return -ENODEV;
+	}
+
+	ret = of_address_to_resource(np, 0, &res);
+	of_node_put(np);
+	if (ret) {
+		dev_err(bf->dev, "memory-region has no usable reg property\n");
+		return ret;
+	}
+
+	if (resource_size(&res) < need) {
+		dev_err(bf->dev,
+			"%s pool: %pa+0x%llx is smaller than the required 0x%zx\n",
+			name, &res.start, (unsigned long long)resource_size(&res),
+			need);
+		return -ENOSPC;
+	}
+
+	w->phys = res.start;
+	w->size = resource_size(&res);
+	return 0;
+}
+
+static int us_bf_probe(struct platform_device *pdev)
+{
+	struct us_bf *bf;
+	int ret;
+
+	bf = devm_kzalloc(&pdev->dev, sizeof(*bf), GFP_KERNEL);
+	if (!bf)
+		return -ENOMEM;
+
+	bf->dev = &pdev->dev;
+	spin_lock_init(&bf->lock);
+	mutex_init(&bf->ioctl_lock);
+	init_waitqueue_head(&bf->wait);
+	bf->n_pw = 1;
+
+	bf->csr = devm_platform_ioremap_resource(pdev, 0);
+	if (IS_ERR(bf->csr))
+		return PTR_ERR(bf->csr);
+
+	/* Sanity: the fabric must report the geometry this driver was compiled
+	 * for. A mismatch here is an address-map error, not a soft failure. */
+	if (us_bf_rd(bf, US_CSR_LATERAL) != US_LATERAL_POSITIONS ||
+	    us_bf_rd(bf, US_CSR_DEPTH) != US_DEPTH_SAMPLES) {
+		dev_err(bf->dev, "unexpected geometry %ux%u (want %ux%u)\n",
+			us_bf_rd(bf, US_CSR_LATERAL),
+			us_bf_rd(bf, US_CSR_DEPTH),
+			US_LATERAL_POSITIONS, US_DEPTH_SAMPLES);
+		return -ENODEV;
+	}
+
+	if (of_property_read_bool(pdev->dev.of_node, "dma-coherent")) {
+		/* Refuse it: marking these pools coherent would be a lie and
+		 * would let the DMA layer skip cache maintenance that the
+		 * hardware cannot do. */
+		dev_err(bf->dev,
+			"dma-coherent is invalid for F2S pools: the fabric is not cache coherent\n");
+		return -EINVAL;
+	}
+
+	ret = us_bf_pool_init(bf, "rf", &bf->rf,
+			      US_ANGLES_MAX * US_RF_BYTES_PER_ANGLE);
+	if (ret)
+		return ret;
+	ret = us_bf_pool_init(bf, "acc", &bf->acc,
+			      US_LATERAL_POSITIONS * US_DEPTH_SAMPLES * 4u);
+	if (ret)
+		return ret;
+	ret = us_bf_pool_init(bf, "pixel", &bf->pixel,
+			      US_LATERAL_POSITIONS * US_DEPTH_SAMPLES);
+	if (ret)
+		return ret;
+
+	/* Kernel-side write-combining mapping of the accumulator, used only for
+	 * bring-up diagnostics (a pattern read-back). The hot path does not
+	 * touch the pools from the kernel. */
+	bf->acc.kva = devm_ioremap_wc(bf->dev, bf->acc.phys, bf->acc.size);
+	if (!bf->acc.kva)
+		dev_warn(bf->dev, "acc pool has no kernel mapping; mmap still works\n");
+
+	bf->irq = platform_get_irq(pdev, 0);
+	if (bf->irq < 0)
+		return bf->irq;
+
+	/* SPI 41 must be level-high: the fabric status is W1C and the GIC line
+	 * follows it. IRQF_TRIGGER_HIGH is only a request; the DT and the
+	 * firmware have to agree. Not IRQF_ONESHOT: there is no threaded
+	 * handler, and the handler clears the source itself. */
+	ret = devm_request_irq(bf->dev, bf->irq, us_bf_irq, IRQF_TRIGGER_HIGH,
+			       US_DRV_NAME, bf);
+	if (ret) {
+		dev_err(bf->dev, "cannot request IRQ %d: %d\n", bf->irq, ret);
+		return ret;
+	}
+
+	/* Enable only our bit. Bit 0 belongs to Core 1 (GIC 72) and must stay
+	 * untouched in this register. */
+	us_bf_wr(bf, US_CSR_IRQ_ENABLE, US_IRQ_FRAME_DONE_CORE0 | US_IRQ_ERROR);
+	us_bf_wr(bf, US_CSR_IRQ_STATUS, US_IRQ_ALL);	/* clear stale latches */
+
+	platform_set_drvdata(pdev, bf);
+
+	/* chardev: /dev/us_beamformer */
+	ret = alloc_chrdev_region(&bf->devno, 0, 1, US_DRV_NAME);
+	if (ret)
+		return ret;
+
+	cdev_init(&bf->cdev, &us_bf_fops);
+	bf->cdev.owner = THIS_MODULE;
+	ret = cdev_add(&bf->cdev, bf->devno, 1);
+	if (ret) {
+		unregister_chrdev_region(bf->devno, 1);
+		return ret;
+	}
+
+	bf->class = class_create(US_DRV_NAME);
+	if (IS_ERR(bf->class)) {
+		cdev_del(&bf->cdev);
+		unregister_chrdev_region(bf->devno, 1);
+		return PTR_ERR(bf->class);
+	}
+	if (IS_ERR(device_create(bf->class, bf->dev, bf->devno, NULL,
+				 US_DRV_NAME))) {
+		class_destroy(bf->class);
+		cdev_del(&bf->cdev);
+		unregister_chrdev_region(bf->devno, 1);
+		return -ENODEV;
+	}
+
+	dev_info(bf->dev,
+		 "ready: irq %d, csr @0x%08x, pools rf@0x%08x acc@0x%08x pixel@0x%08x\n",
+		 bf->irq, US_CSR_PHYS_BASE, (u32)bf->rf.phys, (u32)bf->acc.phys,
+		 (u32)bf->pixel.phys);
+
+	return 0;
+}
+
+static void us_bf_remove(struct platform_device *pdev)
+{
+	struct us_bf *bf = platform_get_drvdata(pdev);
+
+	mutex_lock(&bf->ioctl_lock);
+	us_bf_wr(bf, US_CSR_IRQ_ENABLE, 0);
+	us_bf_wr(bf, US_CSR_CONTROL, 0);
+	mutex_unlock(&bf->ioctl_lock);
+
+	wake_up_all(&bf->wait);
+	device_destroy(bf->class, bf->devno);
+	class_destroy(bf->class);
+	cdev_del(&bf->cdev);
+	unregister_chrdev_region(bf->devno, 1);
+}
+
+static const struct of_device_id us_bf_of_match[] = {
+	{ .compatible = "us,beamformer" },
+	{ /* sentinel */ }
+};
+MODULE_DEVICE_TABLE(of, us_bf_of_match);
+
+static struct platform_driver us_bf_driver = {
+	.probe = us_bf_probe,
+	.remove = us_bf_remove,
+	.driver = {
+		.name = US_DRV_NAME,
+		.of_match_table = us_bf_of_match,
+		.dev_groups = us_bf_groups,
+	},
+};
+module_platform_driver(us_bf_driver);
+
+MODULE_DESCRIPTION("CPWC beamformer fabric driver (Cyclone V HPS)");
+MODULE_LICENSE("GPL");
+MODULE_AUTHOR("nano-soc-ultrasound");

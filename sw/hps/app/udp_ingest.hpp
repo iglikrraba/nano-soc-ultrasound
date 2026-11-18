@@ -1,0 +1,202 @@
+// SPDX-License-Identifier: GPL-2.0-only
+/*
+ * udp_ingest.hpp - MTU-1500 RF ingest for the HPS (Core 0).
+ *
+ * The probe emulator and the real front end both send raw RF as UDP: one
+ * datagram carries a 32-byte header plus up to 1440 bytes of the
+ * (n_ax, n_el) = (1536, 128) int16 image. The image memory order is
+ * sample-major - n_ax is the outer axis, n_el the contiguous inner one
+ * (ADR-0002, cpcw-datapath.md) - so a datagram is a flat slice of the wire
+ * format and lands with a single memcpy. No transpose, no scatter.
+ *
+ * Packet count: ceil(393216 / 1440) = 274 datagrams per angle. cpcw-datapath.md
+ * says 268 for a 1472-byte payload; 1472 is the whole UDP payload including
+ * headers, so 268 was the zero-header arithmetic limit. 274 is the real number
+ * and it is derived here, not hard-coded.
+ *
+ * Why recvmmsg(): at 5 angles / 12.7 FPS this path sees ~17.4k datagrams/s and
+ * must not allocate, syscall per packet, or copy twice. One recvmmsg() over a
+ * preallocated mmsghdr batch amortises the syscall, and each datagram is copied
+ * straight into its final slot in the (1536, 128) staging buffer.
+ */
+#ifndef UDP_INGEST_HPP
+#define UDP_INGEST_HPP
+
+#include <netinet/in.h>
+#include <sys/socket.h>
+
+#include <array>
+#include <cstdint>
+#include <cstring>
+#include <functional>
+#include <string>
+#include <vector>
+
+namespace us {
+
+/* --------------------------------------------------------------------- */
+/* Wire format                                                           */
+/* --------------------------------------------------------------------- */
+constexpr uint32_t kRfMagic = 0x55535246u;	/* 'USRF' */
+constexpr uint16_t kRfVersion = 1;
+
+/* IPv4 + UDP: 1500 - 20 - 8 = 1472 bytes of application data per datagram. */
+constexpr size_t kUdpPayloadMax = 1472;
+constexpr size_t kRfHdrLen = 32;
+constexpr size_t kRfDataMax = kUdpPayloadMax - kRfHdrLen;	/* 1440 */
+
+constexpr int kSamples = 1536;		/* n_ax, outer / sample-major        */
+constexpr int kElements = 128;		/* n_el, inner / contiguous          */
+constexpr int kMaxAngles = 5;		/* N_pw in {1,3,5} (ADR-0002 #7)     */
+
+constexpr size_t kRfBytesPerAngle =
+	static_cast<size_t>(kSamples) * kElements * sizeof(int16_t);	/* 393216 */
+constexpr size_t kPktPerAngle =
+	(kRfBytesPerAngle + kRfDataMax - 1) / kRfDataMax;		/* 274    */
+constexpr size_t kMaskWords = (kPktPerAngle + 63) / 64;			/* 5      */
+
+static_assert(kRfHdrLen + kRfDataMax == kUdpPayloadMax,
+	      "header + data must exactly fill the MTU-sized UDP payload");
+
+/* Packet flags. */
+constexpr uint16_t kFlagFrameEnd = 1u << 0;	/* last angle of the frame */
+constexpr uint16_t kFlagLastPkt = 1u << 1;	/* last datagram of an angle */
+
+/* 32 bytes, network byte order. Fixed layout: it is an on-wire contract with
+ * the probe emulator, so keep it packed and static_assert its size. */
+struct RfPktHdr {
+	uint32_t magic;
+	uint16_t version;
+	uint16_t flags;
+	uint32_t frame_seq;
+	uint8_t angle;		/* 0 .. n_pw-1                          */
+	uint8_t n_pw;		/* 1, 3 or 5                            */
+	uint16_t pkt_index;	/* 0 .. pkt_count-1                     */
+	uint16_t pkt_count;	/* kPktPerAngle                         */
+	uint16_t payload_len;	/* <= kRfDataMax                        */
+	uint32_t byte_offset;	/* offset into the 393216-byte angle    */
+	uint16_t n_ax;
+	uint16_t n_el;
+	uint32_t reserved;
+} __attribute__((packed));
+
+static_assert(sizeof(RfPktHdr) == 32, "wire header must be 32 bytes");
+
+/* --------------------------------------------------------------------- */
+/* Frame staging                                                         */
+/* --------------------------------------------------------------------- */
+/*
+ * One angle of one frame. 384 KiB, 64-byte aligned so the copy target is a
+ * whole number of cache lines and memcpy can vectorise.
+ */
+struct RfAngleSlot {
+	alignas(64) int16_t data[kSamples][kElements];
+	uint64_t rx_mask[kMaskWords];
+	uint32_t received;
+	uint32_t missing;	/* settled when the frame is published */
+	uint16_t next_expected;	/* in-order expectation, for gap counting */
+	bool complete;
+};
+
+struct RfFrame {
+	uint32_t frame_seq;
+	uint32_t n_pw;
+	uint32_t angles_done;
+	bool published;		/* handed to the callback already */
+	RfAngleSlot slot[kMaxAngles];
+};
+
+/* --------------------------------------------------------------------- */
+/* Receiver                                                              */
+/* --------------------------------------------------------------------- */
+class UdpRfReceiver {
+public:
+	struct Config {
+		std::string bind_addr = "0.0.0.0";
+		uint16_t port = 0;		/* 0 = ephemeral            */
+		int batch = 32;			/* mmsghdr slots            */
+		int rcvbuf = 8 << 20;		/* requested SO_RCVBUF      */
+		int poll_timeout_ms = 100;
+	};
+
+	struct Stats {
+		uint64_t packets;		/* datagrams accepted       */
+		uint64_t payload_bytes;
+		uint64_t bad;			/* rejected by validation   */
+		uint64_t duplicate;		/* same pkt_index twice     */
+		uint64_t out_of_order;		/* pkt_index regression     */
+		uint64_t seq_gaps;		/* forward jumps in pkt_index */
+		uint64_t angles_complete;
+		uint64_t angles_incomplete;
+		uint64_t frames_complete;
+		uint64_t frames_incomplete;
+		uint64_t frames_dropped;	/* frame_seq jumped     */
+		uint64_t late_packets;		/* older frame_seq      */
+	};
+
+	using FrameCallback = std::function<void(const RfFrame &)>;
+
+	UdpRfReceiver();
+	~UdpRfReceiver();
+	UdpRfReceiver(const UdpRfReceiver &) = delete;
+	UdpRfReceiver &operator=(const UdpRfReceiver &) = delete;
+
+	bool open(const Config &cfg, std::string *err);
+	void close();
+
+	/* Blocking-with-timeout: processes up to `batch` datagrams.
+	 * Returns the number of datagrams accepted, 0 on timeout, -1 on a fatal
+	 * socket error (check strerror(errno)). */
+	int poll_once();
+
+	/* Called on the thread that calls poll_once(), with the completed frame.
+	 * The frame is valid only for the duration of the call. */
+	void set_frame_callback(FrameCallback cb) { cb_ = std::move(cb); }
+
+	const Stats &stats() const { return stats_; }
+	uint16_t port() const { return port_; }
+	int socket_fd() const { return fd_; }
+
+	/* Bytes of SO_RCVBUF the kernel actually granted (it caps at rmem_max). */
+	int rcvbuf_achieved() const { return rcvbuf_achieved_; }
+
+	void reset_stats();
+
+private:
+	void handle_datagram(const uint8_t *buf, size_t len);
+	RfAngleSlot *slot_for(uint32_t frame_seq, uint8_t angle, uint8_t n_pw,
+			      uint32_t *last_frame_seq);
+	void finish_frame(bool complete);
+	void start_frame(uint32_t frame_seq, uint8_t n_pw);
+
+	Config cfg_;
+	int fd_ = -1;
+	uint16_t port_ = 0;
+	int rcvbuf_achieved_ = 0;
+	bool have_frame_ = false;
+
+	std::vector<uint8_t> rxbuf_;		/* batch * 2048, one per iovec */
+	std::vector<struct iovec> iov_;
+	std::vector<struct mmsghdr> msgs_;
+	std::vector<struct sockaddr_in> addrs_;
+
+	/* Double buffer: the frame being filled and the one the callback is
+	 * looking at. 1.92 MiB each, allocated once at open(). */
+	std::array<RfFrame, 2> frames_;
+	int active_ = 0;
+
+	Stats stats_{};
+	FrameCallback cb_;
+};
+
+/* Helpers shared with the test and the sender tool. */
+void rf_hdr_hton(RfPktHdr *h);
+void rf_hdr_ntoh(RfPktHdr *h);
+
+/* Deterministic RF pattern, so a byte-exact reconstruction check means
+ * something. Fills `dst` with kRfBytesPerAngle bytes. */
+void make_test_pattern(uint32_t frame_seq, uint8_t angle, uint8_t *dst);
+
+}  // namespace us
+
+#endif	// UDP_INGEST_HPP

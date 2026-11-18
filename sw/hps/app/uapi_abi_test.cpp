@@ -1,0 +1,100 @@
+// SPDX-License-Identifier: GPL-2.0-only
+/*
+ * uapi_abi_test.cpp - cross-checks the two headers the driver and user space
+ * both depend on. This is the cheapest place to catch an ABI drift: the mmap
+ * window offsets, the struct sizes an ioctl passes by pointer, and the pool
+ * layout they must agree with.
+ *
+ * These are compile-time asserts where possible, so a mismatch fails the build
+ * rather than the first frame on the board.
+ */
+#include <cstdio>
+#include <cstring>
+
+#include "us_beamformer_uapi.h"
+#include "us_csr_map.h"
+
+static_assert(sizeof(struct us_info) % 8 == 0, "us_info must stay 8-byte sized");
+static_assert(sizeof(struct us_frame_info) == 24, "us_frame_info ABI");
+static_assert(sizeof(struct us_stats) == 48, "us_stats ABI");
+static_assert(sizeof(struct us_angle) == 8, "us_angle ABI");
+
+/* The pools are contiguous, so one reserved-memory node covers them. The mmap
+ * window offsets are page-granular views into that pool. */
+static_assert(US_MMAP_RF % 4096 == 0, "mmap offset must be page aligned");
+static_assert(US_MMAP_ACC % 4096 == 0, "mmap offset must be page aligned");
+static_assert(US_MMAP_PIXEL % 4096 == 0, "mmap offset must be page aligned");
+
+/* RF pool is 5 angles x 393,216 B, and it must fit inside its arena window. */
+static_assert(US_ANGLES_MAX * US_RF_BYTES_PER_ANGLE <= US_MMAP_WINDOW_SIZE,
+	      "RF arena does not fit in one mmap window");
+static_assert(US_LATERAL_POSITIONS * US_DEPTH_SAMPLES * 4u <=
+		      US_MMAP_WINDOW_SIZE,
+	      "accumulator arena does not fit in one mmap window");
+static_assert(US_LATERAL_POSITIONS * US_DEPTH_SAMPLES <= US_MMAP_WINDOW_SIZE,
+	      "pixel frame does not fit in one mmap window");
+
+/* The pool layout in us_csr_map.h must not overlap and must fit its carve-out. */
+static_assert(US_POOL_ACC_OFFSET >= US_POOL_RF_OFFSET + US_POOL_RF_SIZE,
+	      "RF and accumulator pools overlap");
+static_assert(US_POOL_PIXEL_OFFSET >= US_POOL_ACC_OFFSET + US_POOL_ACC_SIZE,
+	      "accumulator and pixel pools overlap");
+static_assert(US_CORE1_L1_OFFSET >= US_POOL_PIXEL_OFFSET + US_POOL_PIXEL_SIZE,
+	      "pixel pool and Core 1 page tables overlap");
+static_assert(US_CORE1_L2_OFFSET >= US_CORE1_L1_OFFSET + US_CORE1_L1_SIZE,
+	      "L1 and L2 tables overlap");
+static_assert(US_CORE1_SHARED_OFFSET >= US_CORE1_L2_OFFSET + US_CORE1_L2_SIZE,
+	      "L2 table and the shared block overlap");
+static_assert(US_POOL_USED <= US_POOL_SPAN, "pool layout exceeds the carve-out");
+
+/* DDR3 is 1 GiB at offset 0, so the carve-out must sit inside it. */
+static_assert(US_POOL_PHYS_BASE + US_POOL_SPAN <= US_DDR_SIZE,
+	      "pool carve-out is outside DDR3");
+
+/* Quantisation: 0.235 dB/LSB over 8 bits is the clinical range quoted in
+ * ADR-0002 #4 (59.9 dB), and the debug mode is exactly twice as coarse. */
+static_assert(255 * US_PIXEL_DB_PER_LSB_NUM / US_PIXEL_DB_PER_LSB_DEN == 59,
+	      "0.235 dB/LSB over 255 codes must stay inside 60 dB");
+static_assert(US_PIXEL_DB_PER_LSB_DBG == 2 * US_PIXEL_DB_PER_LSB_NUM,
+	      "debug mode must be 0.47 dB/LSB");
+
+int main()
+{
+	/* The ioctl encoding round-trips: a number the kernel decodes to the
+	 * right magic and command does not depend on the compiler. */
+	unsigned int cmds[] = { US_IOCTL_GET_INFO,	US_IOCTL_GET_STATS,
+				US_IOCTL_RESET_STATS,	US_IOCTL_SET_NPW,
+				US_IOCTL_SET_ANGLES,	US_IOCTL_SET_GAIN,
+				US_IOCTL_SET_LOG_MODE,	US_IOCTL_GET_FRAME,
+				US_IOCTL_WAIT_FRAME,	US_IOCTL_START,
+				US_IOCTL_STOP,		US_IOCTL_SET_DROPS };
+	int bad = 0;
+
+	for (unsigned int c : cmds) {
+		if (_IOC_TYPE(c) != US_IOC_MAGIC)
+			bad++;
+		if (_IOC_NR(c) == 0 || _IOC_NR(c) > US_IOCTL_LAST)
+			bad++;
+	}
+
+	/* GIC wiring: ID = 32 + SPI number, and the two cores own adjacent
+	 * SPIs. If this drifts, one core silently steals the other's frame. */
+	if (US_GIC_ID_CORE1 != 32 + 40 || US_GIC_ID_CORE0 != 32 + 41)
+		bad++;
+
+	/* W1C bit assignment must not collide between the two consumers. */
+	if ((US_IRQ_FRAME_DONE_CORE1 & US_IRQ_FRAME_DONE_CORE0) != 0)
+		bad++;
+
+	std::printf("us_info %zu B, us_frame_info %zu B, us_stats %zu B, "
+		    "pool used 0x%x of 0x%x\n",
+		    sizeof(struct us_info), sizeof(struct us_frame_info),
+		    sizeof(struct us_stats), US_POOL_USED, US_POOL_SPAN);
+
+	if (bad) {
+		std::printf("FAILED uapi_abi: %d encoding problem(s)\n", bad);
+		return 1;
+	}
+	std::printf("PASS uapi_abi: ioctl encodings, GIC IDs and pool layout agree\n");
+	return 0;
+}

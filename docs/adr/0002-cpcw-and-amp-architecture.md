@@ -141,3 +141,52 @@ The resource budget closes with margin:
   `docs/architecture/cpcw-datapath.md`.
 - Port roles and barrier semantics: `docs/architecture/axi3-f2s-dma.md` (TODO) and the
   locked invariants in `AGENTS.md`.
+
+## Amendment — 2026-11-18
+
+The record length in *Decision 1* is superseded by measurement, not by a change of
+architecture. The delivered `tue-carotid` record carries **2,176 samples per channel**,
+not 1,536; 1,536 was a slice, and it is 2 samples short of the 1,538 needed at the
+`(x_p = +19.05 mm, z = 35 mm, θ = +16°)` corner under a dynamic receive F# of 1.5
+(49.21 µs). The fabric slices the delivered record to **1,792 samples** (57.34 µs,
+11.5 % margin); 1,664 is the minimum if the F2S budget is tight. Ring size, DSP count,
+Q formats and the 12.7 FPS figure are unaffected — only the `F2S_0` burst count per
+angle and therefore the traffic (+4 MB/s, still ~22 % of a port). Derivation:
+`docs/architecture/cpcw-datapath.md`, *Record length*.
+
+Also amended: the RF time base is sample 0 = **wavefront at z = 0**, so
+`initial_times[a]` is not applied by the beamformer. Three-way PICMUS measurement
+(coherent envelope 26× lower, gCNR 0.98 → 0.28 when it is applied) is in the same
+section of `cpcw-datapath.md`.
+
+## Amendment 2 — 2026-11-18: Q formats ratified, plus four corrections
+
+`host/ref_fixed.py` implements the datapath in integer arithmetic and closes the
+*Decision 3* open item: against `ref_fp64` on PICMUS (192 × 768, `dz` 39.06 µm,
+`N_pw ∈ {1, 3, 5}` and all 75 angles) the display image agrees to **47.5 dB PSNR**,
+**0.9997 Pearson**, with cyst contrast inside **0.05 dB** and gCNR inside 0.002. The
+ratified table is in `cpcw-datapath.md`. The decisions that changed, and why:
+
+1. **Geometry is in RF samples (1/64 sample LSB), not millimetres.** Q8.8 mm resolves
+   3.9 µm = 0.05 sample at 20.8 MHz and 0.12 at 31.25 MHz; combined with the 2-tap
+   interpolator's fraction-dependent gain that caps the RF match near 30 dB. Q9.7 mm
+   is coarser still. The ratified formats are `x` Q9.6 signed, `z` **UQ10.6 unsigned**
+   — a signed 16-bit coordinate stops at ±512 samples and cannot hold the 896
+   one-way samples of a 44.15 mm record at 31.25 MHz.
+2. **`cosθ`/`sinθ` are Q2.21, not Q1.15.** 1 LSB of Q1.15 is 3·10⁻⁵, i.e. 0.03
+   samples of delay at 1,000 samples — enough for a visible gain error because of (1).
+   The two multiplies are per *pixel*, not per lane, so the width costs two DSP blocks.
+3. **Every quantisation rounds.** Truncating `sqrt`, `tx` and the interpolation costs
+   ~5 dB. A −½ LSB bias is not a harmless range shift here: it changes the fractional
+   delay, and the interpolator's attenuation depends on the fraction.
+4. **The Hilbert `I` path must not be delayed relative to `Q`.** The 15-tap FIR is
+   *centred* (`Q[n] = Σ h[j]·x[n−(j−7)]`), so `I[n] = x[n]` and `Q[n]` describe the same
+   instant and the output stream merely lags by 7 rows. Delaying `I` by the group delay
+   as well costs 6 dB, which is the trap this amendment records. The 16-row line buffer
+   exists to supply the seven *future* rows.
+
+Also ratified from measurement: the depth slab is **128 rows**. At 31.25 MHz a
+128-row slab spans 448 of the 512 ring samples with the ±16° tilt included; 192 rows
+needs 547 and would clip. The 33-bit radicand / 17-bit root / 17-stage `sqrt` is
+unchanged and, at 1/64 sample, remains the accuracy limit.
+

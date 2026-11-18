@@ -8,40 +8,35 @@
 
 ## Verified working
 
-- Quartus Prime Lite 25.1std; `get_part_list -family "Cyclone V"` returns
-  `5CSEMA4U23C6`. Budget against the **A4**: 40K LE / 15,880 ALM / 270 M10K / 84 DSP.
-- GHDL 5.0.1 (mcode, VPI) + cocotb 2.1 via the repo `uv` environment; `sim/smoke`
-  runs in-repo and `uv run pytest` passes.
-- Resource budget closes: 16 lanes × 5 mults = 40/84 DSP, ring 128/270 M10K,
-  `N_pw ∈ {1,3,5}` → 63.6 / 21.2 / 12.7 FPS, DDR3 ~105 MB/s at 5 angles.
-- Delay-law sign verified on PICMUS RF (75 angles, L11-4v): `t0` is an arrival time,
-  `t0 = initial_times + x·sinθ/c` to 0.43 ps; `+` reconstructs the 30 mm cysts, `−` smears.
-- `git`, `uv`, `pdftotext`, Docker 29.10 available. No Bun, no Podman, no
-  iverilog/verilator/gtkwave.
+- Quartus Prime Lite 25.1std, part `5CSEMA4U23C6`; budget against the **A4**: 40K LE /
+  15,880 ALM / 270 M10K / 84 DSP. 40/84 DSP, 128/270 M10K, F2S 111.7 MB/s at 12.72 FPS.
+- GHDL 5.0.1 + cocotb 2.1 via `uv`: 80 host tests (~2 min), `sim/smoke`, `sim/sqrt_pipe`.
+- `rtl/dsp/sqrt_pipe.vhd`: generic 33→17 (DAS delay) and 37→19 (envelope) square root,
+  18 clocks, one result/clock, rounding by `rem > root` — zero DSP. All 4,366
+  `isqrt.npz` vectors checked at `y_floor` and `y`, plus bubbles and a mid-stream reset.
+- `host/probe.py`: 32 B LE UDP header + byte-range payload; 312 datagrams per
+  1,792-sample angle, 1,560 per 5-angle frame; angle-slot pacer (15.73 ms → 63.6 / 21.2 /
+  12.7 FPS); coverage-based reassembly. A quantised 5-angle PICMUS frame loops back
+  bit-identical and beams to the same image.
+- Q formats ratified: 192×768 PICMUS at 47.5 dB PSNR / 0.9997 Pearson, cyst contrast
+  within 0.05 dB for `N_pw` 1/3/5 and all 75 angles; ring asserted for every active
+  tap, 128-row slab = 448/510 samples at 31.25 MHz.
 
 ## Known gaps
 
-- No ARM cross toolchain yet (`gcc-arm-none-eabi`, `gcc-arm-linux-gnueabihf`), so Core 1 /
-  FreeRTOS cannot be built. SoC EDS is discontinued and **not** needed: handoff is
-  Platform Designer `hps_isw_handoff/` → U-Boot `cv_bsp_generator.py` → `apt` toolchains.
-- No Quartus project, no RTL beyond the simulation smoke test, no HPS boot flow.
-- Cyclone V TRM PDF absent; `docs/datasheets/cyclone-v-trm/` is empty, so no register or
-  base-address claim can be cited yet. JTAG untested with the board attached.
+- No Quartus project, no synthesised RTL, nothing on the board; no ARM cross toolchain
+  (SoC EDS is not needed), so Core 1 / FreeRTOS cannot be built.
+- `tue-carotid` record length (2,176) and the 1,792 slice are still unconfirmed.
+- A CPython receiver tops out at ~15k datagrams/s, below the ~20k/s a 5-PW frame needs;
+  loopback tests throttle the sender. The C `recvmmsg()` path is the design point.
 
 ## Next three tasks
 
-1. `host/ref_fp64.py` + `host/ref_fixed.py` on PICMUS, to ratify the Q formats before
-   any delay RTL exists.
-2. `quartus/` project skeleton for `5CSEMA4U23C6` + pin/clock constraints from the board
-   manual (100 MHz fabric clock).
-3. First real RTL module (pipelined `sqrt` or `rf_ring`) with `tb_`, one directed and one
-   randomised cocotb test.
+1. Quartus skeleton for `5CSEMA4U23C6` + 100 MHz SDC, then fit `sqrt_pipe` alone (0 DSP).
+2. Phase 1 lane RTL: ring read + 2-tap interpolation + apodisation, from `das_lane.npz`.
+3. `tx_delay_offset` generator from the slab map, checked against the 512-sample ring.
 
 ## Open questions
 
-- Sign-off on the fixed-point set: per-angle Q26.6, compounded Q28.4, 0.235 dB/LSB
-  mapping (ADR-0002). Ratify against measured data, not by inspection.
-- Physiological tracking on Core 1 (decimated data) or in fabric, and whether 64 KB OCRAM
-  is enough for FreeRTOS + tracking buffers — both undecided.
-- On-chip accumulator tile (39 M10K) is designed; not needed at 12.7 FPS — revisit if a
-  mode needs more.
+- 1/64-sample lattice is the parity limit (~6 dB per fraction bit); 1/128 is deferred.
+- Physiological tracking on Core 1 or fabric; is 64 KB OCRAM enough for FreeRTOS + it?

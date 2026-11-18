@@ -1,0 +1,90 @@
+// SPDX-License-Identifier: GPL-2.0-only
+/*
+ * us_beamformer.dts - DT overlay for the CPWC beamformer fabric.
+ *
+ * Build (needs dtc and a base DTB compiled with -@ so &intc resolves):
+ *   make -C sw/hps/driver dtb
+ *   sudo dtc -@ -I dts -O dtb -o /boot/overlays/us_beamformer.dtbo \
+ *        sw/hps/driver/us_beamformer.dts
+ *
+ * Load (U-Boot, DE0-Nano-SoC): add the dtbo to the base fdt with `fdt apply'
+ * before booting the kernel, e.g.
+ *   load mmc 0:1 $fdt_addr socfpga_cyclone5_de0_nano_soc.dtb
+ *   load mmc 0:1 $loadaddr us_beamformer.dtbo
+ *   fdt addr $fdt_addr ; fdt resize 8192 ; fdt apply $loadaddr
+ *
+ * Addresses (all ADDR_TO_VERIFY against the TRM once the corpus lands):
+ *   CSR aperture   0xFF200000   HPS-to-FPGA *lightweight* bridge window, 64 KiB
+ *                               used of the 2 MiB aperture. The bridge's own
+ *                               config registers live at 0xFF400000
+ *                               (socfpga.dtsi:526) - that is not this node.
+ *   Pools          0x3F000000   4 MiB `no-map' carve-out at the top of the
+ *                               1 GiB DDR3 (memory@0 reg = <0x0 0x40000000>,
+ *                               socfpga_cyclone5_de0_nano_soc.dts:17).
+ *   Interrupt      SPI 41       -> GIC ID 73 -> CPU0 (AGENTS.md #8).
+ *                               f2h_irq0[1], level-sensitive, W1C source.
+ *
+ * The pools are `no-map' on purpose: the fabric is a bus master with no
+ * coherency with the A9 caches, so the pages must never be part of the linear
+ * map and never be cached. See us_beamformer.c.
+ */
+
+/dts-v1/;
+/plugin/;
+
+#include <dt-bindings/interrupt-controller/arm-gic.h>
+
+/ {
+	fragment@0 {
+		target-path = "/";
+
+		__overlay__ {
+			reserved-memory {
+				#address-cells = <1>;
+				#size-cells = <1>;
+				ranges;
+
+				/*
+				 * One node for every address the fabric, Core 0
+				 * and Core 1 must agree on: RF and accumulator
+				 * pools, the pixel frame, Core 1's L1/L2 page
+				 * tables and its shared telemetry block.
+				 * Offsets are in sw/include/us_csr_map.h.
+				 */
+				us_beamformer_pool: us-beamformer-pool@3f000000 {
+					compatible = "us,beamformer-pool";
+					reg = <0x3F000000 0x00400000>;
+					no-map;
+				};
+			};
+		};
+	};
+
+	fragment@1 {
+		target-path = "/";
+
+		__overlay__ {
+			us_beamformer: beamformer@ff200000 {
+				compatible = "us,beamformer";
+				reg = <0xff200000 0x00010000>;
+				memory-region = <&us_beamformer_pool>;
+
+				interrupt-parent = <&intc>;
+				/*
+				 * SPI 41 = GIC 73. LEVEL_HIGH is not cosmetic:
+				 * the status register is W1C, so an
+				 * edge-configured line loses frames that
+				 * complete while the handler runs.
+				 */
+				interrupts = <GIC_SPI 41 IRQ_TYPE_LEVEL_HIGH>;
+
+				/*
+				 * Never set dma-coherent here. The driver refuses
+				 * to probe if it is present, because there is no
+				 * fabric-to-A9 coherency on this part.
+				 */
+				status = "okay";
+			};
+		};
+	};
+};

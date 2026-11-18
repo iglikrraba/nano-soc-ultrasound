@@ -1,0 +1,525 @@
+// SPDX-License-Identifier: GPL-2.0-only
+/*
+ * udp_ingest.cpp - MTU-1500 RF ingest implementation + a small standalone
+ * receiver, so the same code can be exercised on a laptop and on the board.
+ *
+ *   ./udp_ingest --port 5000 [--frames 10] [--npw 5]
+ *
+ * The standalone main() is deliberately thin: all the logic lives in
+ * UdpRfReceiver, which udp_ingest_test.cpp drives directly.
+ */
+#include "udp_ingest.hpp"
+
+#include <arpa/inet.h>
+#include <errno.h>
+#include <netinet/in.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/socket.h>
+#include <unistd.h>
+
+#include <chrono>
+
+namespace us {
+
+/* --------------------------------------------------------------------- */
+/* Byte order                                                            */
+/* --------------------------------------------------------------------- */
+void rf_hdr_hton(RfPktHdr *h)
+{
+	h->magic = htonl(h->magic);
+	h->version = htons(h->version);
+	h->flags = htons(h->flags);
+	h->frame_seq = htonl(h->frame_seq);
+	h->pkt_index = htons(h->pkt_index);
+	h->pkt_count = htons(h->pkt_count);
+	h->payload_len = htons(h->payload_len);
+	h->byte_offset = htonl(h->byte_offset);
+	h->n_ax = htons(h->n_ax);
+	h->n_el = htons(h->n_el);
+	h->reserved = htonl(h->reserved);
+}
+
+void rf_hdr_ntoh(RfPktHdr *h)
+{
+	h->magic = ntohl(h->magic);
+	h->version = ntohs(h->version);
+	h->flags = ntohs(h->flags);
+	h->frame_seq = ntohl(h->frame_seq);
+	h->pkt_index = ntohs(h->pkt_index);
+	h->pkt_count = ntohs(h->pkt_count);
+	h->payload_len = ntohs(h->payload_len);
+	h->byte_offset = ntohl(h->byte_offset);
+	h->n_ax = ntohs(h->n_ax);
+	h->n_el = ntohs(h->n_el);
+	h->reserved = ntohl(h->reserved);
+}
+
+void make_test_pattern(uint32_t frame_seq, uint8_t angle, uint8_t *dst)
+{
+	/* A cheap hash over (frame, angle, sample, element). Any indexing or
+	 * offset bug shows up as a mismatch, and it is reproducible across
+	 * hosts and compilers. */
+	int16_t *p = reinterpret_cast<int16_t *>(dst);
+
+	for (int s = 0; s < kSamples; ++s) {
+		for (int e = 0; e < kElements; ++e) {
+			uint32_t v = static_cast<uint32_t>(s) * 2654435761u;
+			v ^= static_cast<uint32_t>(e) * 40503u;
+			v ^= static_cast<uint32_t>(angle) * 2246822519u;
+			v ^= frame_seq * 3266489917u;
+			v ^= v >> 15;
+			p[s * kElements + e] = static_cast<int16_t>(v & 0xFFFFu);
+		}
+	}
+}
+
+/* --------------------------------------------------------------------- */
+/* Receiver                                                             */
+/* --------------------------------------------------------------------- */
+UdpRfReceiver::UdpRfReceiver() = default;
+
+UdpRfReceiver::~UdpRfReceiver() { close(); }
+
+bool UdpRfReceiver::open(const Config &cfg, std::string *err)
+{
+	close();
+	cfg_ = cfg;
+
+	if (cfg_.batch < 1 || cfg_.batch > 256) {
+		if (err)
+			*err = "batch must be in 1..256";
+		return false;
+	}
+
+	fd_ = ::socket(AF_INET, SOCK_DGRAM | SOCK_CLOEXEC, 0);
+	if (fd_ < 0) {
+		if (err)
+			*err = std::string("socket: ") + strerror(errno);
+		return false;
+	}
+
+	int one = 1;
+	(void)setsockopt(fd_, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
+
+	/*
+	 * recvmmsg()'s own timeout only covers the messages *after* the first
+	 * one: the first receive uses the socket's SO_RCVTIMEO, which is
+	 * infinite by default. Without this, a receiver that passes a timeout
+	 * still blocks forever when the probe stops sending, which is exactly
+	 * the situation an ingest loop must survive.
+	 */
+	struct timeval rto;
+	rto.tv_sec = cfg_.poll_timeout_ms / 1000;
+	rto.tv_usec = (cfg_.poll_timeout_ms % 1000) * 1000;
+	if (setsockopt(fd_, SOL_SOCKET, SO_RCVTIMEO, &rto, sizeof(rto)) != 0) {
+		if (err)
+			*err = std::string("SO_RCVTIMEO: ") + strerror(errno);
+		close();
+		return false;
+	}
+
+	int want = cfg_.rcvbuf;
+	if (want > 0) {
+		if (setsockopt(fd_, SOL_SOCKET, SO_RCVBUF, &want, sizeof(want)) !=
+		    0) {
+			/* Not fatal: the kernel cap is reported instead. */
+		}
+	}
+	socklen_t sl = sizeof(rcvbuf_achieved_);
+	if (getsockopt(fd_, SOL_SOCKET, SO_RCVBUF, &rcvbuf_achieved_, &sl) != 0)
+		rcvbuf_achieved_ = 0;
+
+	struct sockaddr_in sa;
+	memset(&sa, 0, sizeof(sa));
+	sa.sin_family = AF_INET;
+	sa.sin_port = htons(cfg_.port);
+	if (inet_pton(AF_INET, cfg_.bind_addr.c_str(), &sa.sin_addr) != 1) {
+		if (err)
+			*err = "bad bind address: " + cfg_.bind_addr;
+		close();
+		return false;
+	}
+	if (::bind(fd_, reinterpret_cast<struct sockaddr *>(&sa), sizeof(sa)) <
+	    0) {
+		if (err) {
+			*err = std::string("bind ") + cfg_.bind_addr + ":" +
+			       std::to_string(cfg_.port) + ": " + strerror(errno);
+		}
+		close();
+		return false;
+	}
+
+	socklen_t alen = sizeof(sa);
+	if (getsockname(fd_, reinterpret_cast<struct sockaddr *>(&sa), &alen) ==
+	    0)
+		port_ = ntohs(sa.sin_port);
+
+	/* Preallocate everything on the hot path once. 2048 bytes per slot is
+	 * more than an MTU-sized datagram, so an oversized packet is truncated
+	 * by the kernel rather than overrunning a buffer - and the length check
+	 * below rejects it. */
+	const size_t per = 2048;
+	rxbuf_.assign(static_cast<size_t>(cfg_.batch) * per, 0);
+	iov_.resize(cfg_.batch);
+	msgs_.resize(cfg_.batch);
+	addrs_.resize(cfg_.batch);
+
+	for (int i = 0; i < cfg_.batch; ++i) {
+		iov_[i].iov_base = rxbuf_.data() + static_cast<size_t>(i) * per;
+		iov_[i].iov_len = per;
+
+		struct mmsghdr &m = msgs_[i];
+		memset(&m, 0, sizeof(m));
+		m.msg_hdr.msg_name = &addrs_[i];
+		m.msg_hdr.msg_namelen = sizeof(addrs_[i]);
+		m.msg_hdr.msg_iov = &iov_[i];
+		m.msg_hdr.msg_iovlen = 1;
+		m.msg_hdr.msg_control = nullptr;
+		m.msg_hdr.msg_controllen = 0;
+		m.msg_len = 0;
+	}
+
+	/* Start from a known-empty pair of staging buffers. */
+	for (auto &f : frames_)
+		memset(&f, 0, sizeof(f));
+	active_ = 0;
+	have_frame_ = false;
+	stats_ = Stats{};
+	return true;
+}
+
+void UdpRfReceiver::close()
+{
+	if (fd_ >= 0) {
+		::close(fd_);
+		fd_ = -1;
+	}
+}
+
+void UdpRfReceiver::reset_stats()
+{
+	stats_ = Stats{};
+}
+
+RfAngleSlot *UdpRfReceiver::slot_for(uint32_t frame_seq, uint8_t angle,
+				     uint8_t n_pw, uint32_t *last_frame_seq)
+{
+	RfFrame *cur;
+
+	if (!have_frame_)
+		start_frame(frame_seq, n_pw);
+
+	cur = &frames_[active_];
+
+	if (frame_seq == cur->frame_seq) {
+		/* Same frame. Once published, anything further for it is late. */
+		if (cur->published) {
+			stats_.late_packets++;
+			*last_frame_seq = cur->frame_seq;
+			return nullptr;
+		}
+	} else if (frame_seq == cur->frame_seq + 1u) {
+		/* This frame is over, complete or not: publish it and start the
+		 * next one in the *other* buffer, so the callback still sees the
+		 * finished frame while we fill the new one. */
+		finish_frame(cur->angles_done == cur->n_pw && cur->n_pw != 0);
+		start_frame(frame_seq, n_pw);
+		cur = &frames_[active_];
+	} else if (frame_seq > cur->frame_seq) {
+		/* Sequence jump: count the frames that nobody delivered. */
+		stats_.frames_dropped += frame_seq - cur->frame_seq - 1u;
+		finish_frame(false);
+		start_frame(frame_seq, n_pw);
+		cur = &frames_[active_];
+	} else {
+		/* Packet for a frame we already published: stale. */
+		stats_.late_packets++;
+		*last_frame_seq = cur->frame_seq;
+		return nullptr;
+	}
+
+	if (angle >= kMaxAngles || angle >= cur->n_pw || angle >= n_pw) {
+		stats_.bad++;
+		*last_frame_seq = cur->frame_seq;
+		return nullptr;
+	}
+
+	*last_frame_seq = cur->frame_seq;
+	return &cur->slot[angle];
+}
+
+/* Reset *metadata only*: zeroing the 384 KiB of RF per angle per frame would
+ * be 1.92 MB of memset per frame (24 MB/s at 12.7 FPS) for no benefit, since
+ * every slot is fully overwritten by a complete angle and a partial one is
+ * flagged instead of used. */
+void UdpRfReceiver::start_frame(uint32_t frame_seq, uint8_t n_pw)
+{
+	RfFrame &nxt = frames_[1 - active_];
+	int a;
+
+	nxt.frame_seq = frame_seq;
+	nxt.n_pw = (n_pw == 1u || n_pw == 3u || n_pw == 5u) ? n_pw : kMaxAngles;
+	nxt.angles_done = 0;
+	nxt.published = false;
+
+	for (a = 0; a < kMaxAngles; ++a) {
+		RfAngleSlot &s = nxt.slot[a];
+
+		memset(s.rx_mask, 0, sizeof(s.rx_mask));
+		s.received = 0;
+		s.missing = 0;
+		s.next_expected = 0;
+		s.complete = false;
+	}
+
+	active_ = 1 - active_;
+	have_frame_ = true;
+}
+
+void UdpRfReceiver::finish_frame(bool complete)
+{
+	RfFrame &cur = frames_[active_];
+	uint32_t a;
+
+	if (!have_frame_ || cur.published)
+		return;
+
+	cur.published = true;
+
+	for (a = 0; a < cur.n_pw && a < kMaxAngles; ++a) {
+		RfAngleSlot &s = cur.slot[a];
+
+		if (s.complete) {
+			s.missing = 0;
+		} else {
+			s.missing = static_cast<uint32_t>(kPktPerAngle) - s.received;
+			stats_.angles_incomplete++;
+		}
+	}
+
+	if (complete) {
+		stats_.frames_complete++;
+	} else {
+		stats_.frames_incomplete++;
+	}
+
+	if (cb_) {
+		/* Valid for the duration of the call only: the buffer is reused
+		 * for the frame after next. */
+		cb_(cur);
+	}
+}
+
+void UdpRfReceiver::handle_datagram(const uint8_t *buf, size_t len)
+{
+	RfPktHdr h;
+
+	if (len < kRfHdrLen) {
+		stats_.bad++;
+		return;
+	}
+	memcpy(&h, buf, sizeof(h));
+	rf_hdr_ntoh(&h);
+
+	if (h.magic != kRfMagic || h.version != kRfVersion) {
+		stats_.bad++;
+		return;
+	}
+	if (h.payload_len > kRfDataMax ||
+	    len < kRfHdrLen + static_cast<size_t>(h.payload_len)) {
+		stats_.bad++;
+		return;
+	}
+	if (h.n_ax != kSamples || h.n_el != kElements) {
+		stats_.bad++;
+		return;
+	}
+	if (h.pkt_count != kPktPerAngle || h.pkt_index >= h.pkt_count ||
+	    h.byte_offset % 2u != 0u ||
+	    h.byte_offset + h.payload_len > kRfBytesPerAngle) {
+		stats_.bad++;
+		return;
+	}
+	if (h.n_pw != 1 && h.n_pw != 3 && h.n_pw != 5) {
+		stats_.bad++;
+		return;
+	}
+
+	uint32_t last_frame = 0;
+	RfAngleSlot *slot = slot_for(h.frame_seq, h.angle, h.n_pw, &last_frame);
+	if (!slot) {
+		return;
+	}
+
+	const uint32_t word = h.pkt_index / 64u;
+	const uint64_t bit = 1ull << (h.pkt_index % 64u);
+	if ((slot->rx_mask[word] & bit) != 0u) {
+		stats_.duplicate++;
+		return;
+	}
+	slot->rx_mask[word] |= bit;
+
+	/* Sequence analysis on the delivered stream, independent of placement:
+	 * a forward gap here is what a switch or a drop looks like at the
+	 * receiver, and a regression is reordering. */
+	if (h.pkt_index == slot->next_expected) {
+		slot->next_expected = static_cast<uint16_t>(h.pkt_index + 1u);
+	} else if (h.pkt_index > slot->next_expected) {
+		stats_.seq_gaps++;
+		slot->next_expected = static_cast<uint16_t>(h.pkt_index + 1u);
+	} else {
+		stats_.out_of_order++;
+	}
+
+	if (h.payload_len > 0) {
+		/* Straight into the final slot: sample-major wire order, no
+		 * transpose. The header offset is already a byte offset into the
+		 * (1536, 128) int16 image. */
+		memcpy(reinterpret_cast<uint8_t *>(slot->data) + h.byte_offset,
+		       buf + kRfHdrLen, h.payload_len);
+		stats_.payload_bytes += h.payload_len;
+	}
+
+	slot->received++;
+	stats_.packets++;
+
+	if (slot->received == kPktPerAngle) {
+		slot->complete = true;
+		slot->missing = 0;
+		stats_.angles_complete++;
+		frames_[active_].angles_done++;
+
+		/* Publish as soon as the last angle lands: the final frame of a
+		 * stream may never be followed by another one, so waiting for the
+		 * next frame_seq would strand it. */
+		if (frames_[active_].angles_done == frames_[active_].n_pw)
+			finish_frame(true);
+	}
+}
+
+int UdpRfReceiver::poll_once()
+{
+	struct timespec tv;
+	tv.tv_sec = cfg_.poll_timeout_ms / 1000;
+	tv.tv_nsec = (cfg_.poll_timeout_ms % 1000) * 1000000L;
+
+	int n = ::recvmmsg(fd_, msgs_.data(), static_cast<unsigned>(cfg_.batch),
+			   MSG_WAITFORONE, &tv);
+	if (n < 0) {
+		if (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR)
+			return 0;
+		return -1;
+	}
+
+	int accepted = 0;
+	for (int i = 0; i < n; ++i) {
+		handle_datagram(static_cast<const uint8_t *>(iov_[i].iov_base),
+				msgs_[i].msg_len);
+		accepted++;
+	}
+	return accepted;
+}
+
+}  // namespace us
+
+/* --------------------------------------------------------------------- */
+/* Standalone receiver                                                   */
+/* --------------------------------------------------------------------- */
+#ifndef US_UDP_INGEST_NO_MAIN
+int main(int argc, char **argv)
+{
+	us::UdpRfReceiver::Config cfg;
+	int frames_wanted = 0;
+	bool quiet = false;
+
+	for (int i = 1; i < argc; ++i) {
+		std::string a = argv[i];
+		auto next = [&](const char *what) -> const char * {
+			if (i + 1 >= argc) {
+				fprintf(stderr, "%s needs a value\n", what);
+				exit(2);
+			}
+			return argv[++i];
+		};
+		if (a == "--port")
+			cfg.port = static_cast<uint16_t>(atoi(next("--port")));
+		else if (a == "--bind")
+			cfg.bind_addr = next("--bind");
+		else if (a == "--frames")
+			frames_wanted = atoi(next("--frames"));
+		else if (a == "--batch")
+			cfg.batch = atoi(next("--batch"));
+		else if (a == "--quiet")
+			quiet = true;
+		else if (a == "--help" || a == "-h") {
+			printf("usage: %s [--port N] [--bind ADDR] [--frames N] "
+			       "[--batch N] [--quiet]\n",
+			       argv[0]);
+			return 0;
+		} else {
+			fprintf(stderr, "unknown option: %s\n", a.c_str());
+			return 2;
+		}
+	}
+
+	std::string err;
+	us::UdpRfReceiver rx;
+	if (!rx.open(cfg, &err)) {
+		fprintf(stderr, "open failed: %s\n", err.c_str());
+		return 1;
+	}
+
+	if (!quiet) {
+		printf("listening on %s:%u, batch %d, SO_RCVBUF %d bytes\n",
+		       cfg.bind_addr.c_str(), rx.port(), cfg.batch,
+		       rx.rcvbuf_achieved());
+		printf("expect %zu datagrams per angle, %d angles max\n",
+		       us::kPktPerAngle, us::kMaxAngles);
+	}
+
+	uint64_t last_report = 0;
+	auto t0 = std::chrono::steady_clock::now();
+
+	while (frames_wanted == 0 ||
+	       static_cast<int>(rx.stats().frames_complete) < frames_wanted) {
+		int n = rx.poll_once();
+
+		if (n < 0) {
+			fprintf(stderr, "recvmmsg: %s\n", strerror(errno));
+			return 1;
+		}
+		if (quiet)
+			continue;
+
+		const auto &s = rx.stats();
+		if (s.packets - last_report >= 1000) {
+			last_report = s.packets;
+			auto dt = std::chrono::duration<double>(
+				std::chrono::steady_clock::now() - t0);
+			printf("pkts %llu  bytes %llu  frames %llu  bad %llu  "
+			       "gap %llu  dup %llu  ooo %llu  "
+			       "%.0f pkt/s\n",
+			       (unsigned long long)s.packets,
+			       (unsigned long long)s.payload_bytes,
+			       (unsigned long long)s.frames_complete,
+			       (unsigned long long)s.bad,
+			       (unsigned long long)s.seq_gaps,
+			       (unsigned long long)s.duplicate,
+			       (unsigned long long)s.out_of_order,
+			       s.packets / dt.count());
+		}
+	}
+
+	const auto &s = rx.stats();
+	printf("done: %llu packets, %llu frames complete, %llu incomplete, "
+	       "%llu angles incomplete, %llu bad, %llu gaps\n",
+	       (unsigned long long)s.packets,
+	       (unsigned long long)s.frames_complete,
+	       (unsigned long long)s.frames_incomplete,
+	       (unsigned long long)s.angles_incomplete,
+	       (unsigned long long)s.bad, (unsigned long long)s.seq_gaps);
+	return s.frames_complete > 0 ? 0 : 1;
+}
+#endif	// US_UDP_INGEST_NO_MAIN

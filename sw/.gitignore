@@ -1,0 +1,23 @@
+# Build products of the sw/ tree (host unit tests and target objects).
+build/
+*.o
+*.elf
+*.bin
+*.map
+*.ko
+*.mod
+*.mod.c
+*.dtb
+*.dtbo
+*.order
+*.symvers
+*.cmd
+.tmp_versions/
+core1/test/test_core1_gic
+core1/test/test_mmu_core1
+hps/app/udp_ingest
+hps/app/udp_ingest_test
+hps/neon_baseline/cpwc_neon
+hps/neon_baseline/cpwc_neon_test
+hps/neon_baseline/cpwc_neon.arm
+hps/app/uapi_abi_test

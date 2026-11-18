@@ -1,0 +1,205 @@
+/* SPDX-License-Identifier: GPL-2.0-only */
+/*
+ * test_mmu_core1.c - host unit test for the Core 1 translation tables.
+ *
+ * Why this is worth testing on a PC: the interesting failures here are not
+ * "does the MMU turn on" (that is one instruction) but attribute mistakes -
+ * a cacheable shared buffer, an executable DDR pool, or an unmapped GIC.
+ * Those are all visible in the descriptor bits, and a wrong one costs a day of
+ * bring-up on the board. Byte-for-byte checks of the descriptors pin the
+ * choices down.
+ */
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#include "mmu_core1.h"
+#include "us_csr_map.h"
+
+static int failures;
+
+#define CHECK(cond)                                                          \
+	do {                                                                 \
+		if (!(cond)) {                                               \
+			printf("FAIL %s:%d: %s\n", __FILE__, __LINE__, #cond); \
+			failures++;                                          \
+		}                                                            \
+	} while (0)
+
+/* ARMv7-A short-descriptor field extractors. */
+static unsigned sec_type(uint32_t d) { return d & 0x3u; }
+static unsigned sec_tex(uint32_t d) { return (d >> 12) & 0x7u; }
+static unsigned sec_c(uint32_t d) { return (d >> 3) & 0x1u; }
+static unsigned sec_b(uint32_t d) { return (d >> 2) & 0x1u; }
+static unsigned sec_xn(uint32_t d) { return (d >> 4) & 0x1u; }
+static unsigned sec_s(uint32_t d) { return (d >> 16) & 0x1u; }
+static unsigned sec_ap(uint32_t d) { return (d >> 10) & 0x3u; }
+static unsigned sec_domain(uint32_t d) { return (d >> 5) & 0xFu; }
+static uint32_t sec_base(uint32_t d) { return d & 0xFFF00000u; }
+
+static unsigned pg_xn(uint32_t d) { return d & 0x1u; }
+static unsigned pg_b(uint32_t d) { return (d >> 2) & 0x1u; }
+static unsigned pg_c(uint32_t d) { return (d >> 3) & 0x1u; }
+static unsigned pg_tex(uint32_t d) { return (d >> 6) & 0x7u; }
+static unsigned pg_ap2(uint32_t d) { return (d >> 9) & 0x1u; }
+static unsigned pg_ap10(uint32_t d) { return (d >> 4) & 0x3u; }
+static unsigned pg_s(uint32_t d) { return (d >> 10) & 0x1u; }
+static uint32_t pg_base(uint32_t d) { return d & 0xFFFFF000u; }
+
+static void check_normal_nc_section(const char *what, uint32_t d)
+{
+	int before = failures;
+
+	CHECK(sec_type(d) == 0x2u);        /* section */
+	CHECK(sec_tex(d) == 0x1u);         /* TEX=001 ... */
+	CHECK(sec_c(d) == 0u);             /* ... C=0, B=0 -> Normal, non-cacheable */
+	CHECK(sec_b(d) == 0u);
+	CHECK(sec_s(d) == 1u);             /* shareable: two cores + fabric */
+	CHECK(sec_xn(d) == 1u);            /* never execute from a fabric buffer */
+	CHECK(sec_ap(d) == 0x3u);          /* full access */
+	CHECK(sec_domain(d) == 0u);
+	if (failures != before)
+		printf("  (while checking %s)\n", what);
+}
+
+static void check_device_section(const char *what, uint32_t d)
+{
+	int before = failures;
+
+	CHECK(sec_type(d) == 0x2u);
+	CHECK(sec_tex(d) == 0x0u);
+	CHECK(sec_c(d) == 0u);
+	CHECK(sec_b(d) == 0x1u);           /* B=1 -> strongly ordered */
+	CHECK(sec_s(d) == 1u);
+	CHECK(sec_xn(d) == 1u);
+	if (failures != before)
+		printf("  (while checking %s)\n", what);
+}
+
+int main(void)
+{
+	uint32_t *l1, *l2;
+	int i;
+
+	/* The tables must be exactly the sizes the DDR carve-out reserves, and
+	 * the reservation must be big enough for both. */
+	CHECK(CORE1_L1_BYTES == 16384u);
+	CHECK(CORE1_L2_BYTES == 1024u);
+	CHECK(US_CORE1_L1_SIZE >= CORE1_L1_BYTES);
+	CHECK(US_CORE1_L2_SIZE >= CORE1_L2_BYTES);
+	CHECK((US_CORE1_L1_OFFSET % 16384u) == 0u);
+	CHECK((US_CORE1_L2_OFFSET % 1024u) == 0u);
+	CHECK(US_CORE1_L2_OFFSET >= US_CORE1_L1_OFFSET + US_CORE1_L1_SIZE);
+	CHECK(US_POOL_USED <= US_POOL_SPAN);
+
+	l1 = aligned_alloc(16384u, CORE1_L1_BYTES);
+	l2 = aligned_alloc(1024u, CORE1_L2_BYTES);
+	if (!l1 || !l2) {
+		printf("FAIL: out of memory\n");
+		return 1;
+	}
+	memset(l1, 0xAA, CORE1_L1_BYTES);
+	memset(l2, 0xAA, CORE1_L2_BYTES);
+
+	core1_mmu_build_tables(l1, l2);
+
+	/* ---- DDR3: Normal, non-cacheable, XN, identity-mapped --------------- */
+	check_normal_nc_section("DDR base", l1[0]);
+	CHECK(sec_base(l1[0]) == 0x00000000u);
+	CHECK(sec_base(l1[1]) == 0x00100000u);
+	check_normal_nc_section("DDR top", l1[1023]);
+	CHECK(sec_base(l1[1023]) == 0x3FF00000u);
+
+	/* The reserved pools must land in that region - that is the whole
+	 * coherency argument for the driver's ioremap_wc() mapping. */
+	CHECK((US_POOL_PHYS_BASE >> 20) < 1024u);
+	check_normal_nc_section("RF pool", l1[US_POOL_PHYS_BASE >> 20]);
+
+	/* ---- holes ---------------------------------------------------------- */
+	CHECK(l1[0x400] == 0u);            /* 0x40000000 */
+	CHECK(l1[0x800] == 0u);            /* 0x80000000 */
+	CHECK(l1[0xFEF] == 0u);            /* last unmapped section before 0xFF0 */
+
+	/* ---- peripherals ---------------------------------------------------- */
+	for (i = 0xFF0; i < 0xFFF; i++) {
+		check_device_section("peripheral section", l1[i]);
+		CHECK(sec_base(l1[i]) == ((uint32_t)i << 20));
+	}
+
+	/* ---- top 1 MiB: fine table, because OCRAM and the GIC share it ------ */
+	CHECK((l1[0xFFF] & 0x3u) == 0x1u);                  /* page table */
+	CHECK((l1[0xFFF] & 0xFFFFFC00u) ==
+	      ((US_POOL_PHYS_BASE + US_CORE1_L2_OFFSET) & 0xFFFFFC00u));
+	CHECK(sec_domain(l1[0xFFF]) == 0u);
+
+	/* GIC distributor 0xFFFED000 -> page 237 (0xED), Device. GIC CPU
+	 * interface 0xFFFEC100 -> page 236 (0xEC), Device. Device ordering is
+	 * required for ICCIAR/ICCEOIR and for the private timer ISR register. */
+	CHECK(pg_xn(l2[237]) == 1u);
+	CHECK(pg_b(l2[237]) == 1u);
+	CHECK(pg_c(l2[237]) == 0u);
+	CHECK(pg_base(l2[237]) == 0xFFFED000u);
+	CHECK(pg_b(l2[236]) == 1u);
+	CHECK(pg_base(l2[236]) == 0xFFFEC000u);
+	/* Private timer 0xFFFEC600 is in page 236 as well. */
+	CHECK(((0xFFFEC600u >> 12) & 0xFFu) == 236u);
+	/* CSR block 0xFF200000 is in the section-mapped device range. */
+	CHECK(US_CSR_PHYS_BASE >= 0xFF000000u && US_CSR_PHYS_BASE < 0xFFF00000u);
+
+	/* ---- OCRAM: Normal, non-cacheable, EXECUTABLE ----------------------- */
+	CHECK(pg_xn(l2[240]) == 0u);       /* 0xFFFF0000 - code lives here */
+	CHECK(pg_tex(l2[240]) == 0x1u);
+	CHECK(pg_c(l2[240]) == 0u);
+	CHECK(pg_b(l2[240]) == 0u);
+	CHECK(pg_s(l2[240]) == 1u);
+	CHECK(pg_ap2(l2[240]) == 1u);
+	CHECK(pg_ap10(l2[240]) == 0x3u);
+	CHECK(pg_base(l2[240]) == 0xFFFF0000u);
+	CHECK(pg_xn(l2[255]) == 0u);
+	CHECK(pg_base(l2[255]) == 0xFFFFF000u);
+
+	/* Page 239 (0xFFFEF000-0xFFFEFFFF) is still device: the boundary
+	 * between "device" and "OCRAM" must sit exactly at 0xFFFF0000. */
+	CHECK(pg_b(l2[239]) == 1u);
+	CHECK(pg_xn(l2[239]) == 1u);
+
+	/* Every entry written: no stale 0xAA left anywhere. */
+	{
+		int stale = 0;
+
+		for (i = 0; i < (int)CORE1_L1_ENTRIES; i++)
+			if (l1[i] == 0xAAAAAAAAu)
+				stale++;
+		for (i = 0; i < (int)CORE1_L2_ENTRIES; i++)
+			if (l2[i] == 0xAAAAAAAAu)
+				stale++;
+		CHECK(stale == 0);
+	}
+
+	/* Determinism: building twice gives identical tables. */
+	{
+		uint32_t *l1b = aligned_alloc(16384u, CORE1_L1_BYTES);
+		uint32_t *l2b = aligned_alloc(1024u, CORE1_L2_BYTES);
+
+		CHECK(l1b && l2b);
+		if (l1b && l2b) {
+			memset(l1b, 0x55, CORE1_L1_BYTES);
+			memset(l2b, 0x55, CORE1_L2_BYTES);
+			core1_mmu_build_tables(l1b, l2b);
+			CHECK(memcmp(l1, l1b, CORE1_L1_BYTES) == 0);
+			CHECK(memcmp(l2, l2b, CORE1_L2_BYTES) == 0);
+		}
+		free(l1b);
+		free(l2b);
+	}
+
+	free(l1);
+	free(l2);
+
+	if (failures == 0) {
+		printf("PASS mmu_core1: L1 16 KiB + L2 1 KiB, DDR/OCRAM NC, GIC device\n");
+		return 0;
+	}
+	printf("FAILED mmu_core1: %d assertion(s)\n", failures);
+	return 1;
+}
