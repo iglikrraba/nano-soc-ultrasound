@@ -20,6 +20,15 @@
  *     GIC 72/73 are SPIs 40/41 (ID = 32 + SPI number).
  *   - Q formats: per-angle accumulator Q26.6, compounded Q28.4, pixel 8-bit
  *     at 0.235 dB/LSB (0.47 dB/LSB in debug mode).
+ *   - Steering coefficients are Q2.21 in ANGLE_COS_SIN (0x070..0x097); the
+ *     kernel derives them from theta and enforces |theta| <= 21.0 deg. The
+ *     fabric does not run a CORDIC. (ADR-0003 amendment 2026-11-19.)
+ *   - LOG_REF_PEAK (0x098) is the 1-frame-lagged log reference; FRAME_PEAK_ENV
+ *     (0x09C) reports the frame's peak for the driver to re-arm it.
+ *   - FRAME_SEQ is the frame in PIXEL_POOL; FRAME_COUNT is the free-running count.
+ *   - RF and PIXEL_POOL are double-buffered. The bank of record is
+ *     (FRAME_SEQ & 1); RF_POOL/PIXEL_POOL name the bank for the next frame and
+ *     are latched by the fabric at frame start (ADR-0003 amendment 2026-11-19).
  *   - Only naturally aligned 32-bit accesses; no 64-bit registers, no read
  *     side effects. IRQ_STATUS is the only W1C register.
  *
@@ -68,28 +77,50 @@
  * A9s (ADR-0002 #2), so every pool is mapped write-combining and the CPU owns
  * cache maintenance explicitly.
  *
- * Layout (contiguous, one 8 MiB carve-out at 0x3F000000; ADR-0003 #2):
- *   RF pool       5 angles x 1792 x 128 x int16 = 2,293,760 B, 64 B aligned
- *   acc pool      256 x 768 x int32            =   786,432 B
- *   pixel pool    256 x 768 x uint8            =   196,608 B
+ * Layout (one 8 MiB carve-out at 0x3F000000; ADR-0003 #2, amended 2026-11-19):
+ *
+ *   0x000000  RF_A          5 x 1792 x 128 int16 = 2,293,760 B, 64 B aligned
+ *   0x230000  RF_B          second RF bank, same size
+ *   0x460000  ACC           256 x 768 int32      =   786,432 B
+ *   0x520000  PIX_A         256 x 768 uint8      =   196,608 B
+ *   0x550000  PIX_B         second pixel bank, same size
+ *   0x580000  Core1_L1_MMU  16 KiB, 16 KiB aligned
+ *   0x584000  Core1_L2_MMU  1 KiB
+ *   0x585000  Core1_shared  struct core1_shared, 4 KiB
+ *   0x586000-0x7FFFFF       unused, inside the carve-out
+ *
+ * The fabric reads RF bank (FRAME_SEQ & 1) and writes PIX bank
+ * (FRAME_SEQ & 1). US_CSR_RF_POOL / US_CSR_PIXEL_POOL hold the base of the
+ * bank for the *next* frame: software programs them at START and flips them on
+ * every FRAME_DONE. The fabric samples both registers at frame start, so the
+ * bank switch is atomic with respect to a frame (ADR-0003 amendment).
  */
 #define US_POOL_PHYS_BASE       0x3F000000u      /* inside the 1 GiB DDR3      */
 #define US_POOL_SPAN            0x00800000u      /* 8 MiB                      */
-#define US_POOL_RF_OFFSET       0x00000000u
-#define US_POOL_RF_SIZE         0x00230000u      /* 2,293,760 B exactly        */
-#define US_POOL_ACC_OFFSET      0x00230000u      /* 64 B aligned               */
+#define US_BANK_COUNT           2u
+#define US_BANK_FROM_FRAME_SEQ(seq) ((seq) & (US_BANK_COUNT - 1u))
+
+#define US_POOL_RF_A_OFFSET     0x00000000u
+#define US_POOL_RF_A_SIZE       0x00230000u      /* 2,293,760 B exactly        */
+#define US_POOL_RF_B_OFFSET     0x00230000u
+#define US_POOL_RF_B_SIZE       0x00230000u      /* exactly one RF bank        */
+#define US_POOL_RF_BANK_BYTES   US_POOL_RF_A_SIZE
+#define US_POOL_ACC_OFFSET      0x00460000u      /* 64 B aligned               */
 #define US_POOL_ACC_SIZE        0x000C0000u      /* 786,432 B exactly          */
-#define US_POOL_PIXEL_OFFSET    0x002F0000u
-#define US_POOL_PIXEL_SIZE      0x00030000u      /* 196,608 B exactly          */
+#define US_POOL_PIX_A_OFFSET    0x00520000u
+#define US_POOL_PIX_A_SIZE      0x00030000u      /* 196,608 B exactly          */
+#define US_POOL_PIX_B_OFFSET    0x00550000u
+#define US_POOL_PIX_B_SIZE      0x00030000u      /* exactly one pixel bank     */
+#define US_POOL_PIX_BANK_BYTES  US_POOL_PIX_A_SIZE
 
 /* Core 1 private state, still inside the same carve-out so one reserved-memory
  * node covers every address the fabric and both cores need to agree on. Core 1
  * owns these; the driver only checks the magic. */
-#define US_CORE1_L1_OFFSET      0x00320000u      /* 16 KiB, 16 KiB aligned     */
+#define US_CORE1_L1_OFFSET      0x00580000u      /* 16 KiB, 16 KiB aligned     */
 #define US_CORE1_L1_SIZE        0x00004000u
-#define US_CORE1_L2_OFFSET      0x00324000u      /* 1 KiB, 1 KiB aligned       */
+#define US_CORE1_L2_OFFSET      0x00584000u      /* 1 KiB, 1 KiB aligned       */
 #define US_CORE1_L2_SIZE        0x00000400u
-#define US_CORE1_SHARED_OFFSET  0x00330000u      /* struct core1_shared        */
+#define US_CORE1_SHARED_OFFSET  0x00585000u      /* struct core1_shared        */
 #define US_CORE1_SHARED_SIZE    0x00001000u
 #define US_POOL_USED            (US_CORE1_SHARED_OFFSET + US_CORE1_SHARED_SIZE)
 
@@ -106,27 +137,42 @@
 /* ------------------------------------------------------------------------- */
 /* CSR offsets within the aperture.                                          */
 /* ------------------------------------------------------------------------- */
-#define US_CSR_VERSION          0x000u  /* RO, 0xMMmmpp (major/minor/patch)   */
+#define US_CSR_VERSION          0x000u  /* RO, 0xMMmmpp = 0x020000 (major 2)   */
+#define US_CSR_VERSION_VALUE    0x020000u /* Q2.21 ANGLE_COS_SIN + log ref peak */
 #define US_CSR_CONTROL          0x004u  /* RW                                  */
 #define US_CSR_STATUS           0x008u  /* RO                                  */
 #define US_CSR_IRQ_STATUS       0x00Cu  /* RW1C -- W1C, level-sensitive line   */
 #define US_CSR_IRQ_ENABLE       0x010u  /* RW                                  */
 #define US_CSR_N_PW             0x014u  /* RW, {1,3,5}                         */
-#define US_CSR_FRAME_SEQ        0x018u  /* RO, completed compounded frames     */
+#define US_CSR_FRAME_SEQ        0x018u  /* RO, snapshot for the published frame*/
 #define US_CSR_ANGLE_SEQ        0x01Cu  /* RO, angle index in flight            */
 #define US_CSR_ANGLE_TABLE      0x020u  /* RW, 5 x u32, Q1.15 rad, 0x020..0x033 */
+#define US_CSR_ANGLE_TABLE_END  0x034u  /* first byte past ANGLE_TABLE         */
 #define US_CSR_GAIN_SHIFT       0x038u  /* RW, envelope pre-sqrt shift         */
 #define US_CSR_LOG_MODE         0x03Cu  /* RW, 0 = 0.235 dB/LSB, 1 = 0.47      */
 #define US_CSR_LATERAL          0x040u  /* RO, 256                             */
 #define US_CSR_DEPTH            0x044u  /* RO, 768                             */
 #define US_CSR_ELEMENTS         0x048u  /* RO, 128                             */
 #define US_CSR_SAMPLES          0x04Cu  /* RO, 1792 (n_ax, ADR-0002 amendment) */
-#define US_CSR_RF_POOL          0x050u  /* RW, physical address of RF pool     */
+#define US_CSR_RF_POOL          0x050u  /* RW, base of the RF bank for the next
+                                         * frame; latched at frame start       */
 #define US_CSR_ACC_POOL         0x054u  /* RW, physical address of acc pool    */
-#define US_CSR_PIXEL_POOL       0x058u  /* RW, physical address of pixel pool  */
-#define US_CSR_FRAME_COUNT      0x05Cu  /* RO, monotonic frame counter         */
+#define US_CSR_PIXEL_POOL       0x058u  /* RW, base of the PIX bank for the
+                                         * next frame; latched at frame start  */
+#define US_CSR_FRAME_COUNT      0x05Cu  /* RO, monotonic completed-frame count */
 #define US_CSR_DROP_COUNT       0x060u  /* RW, host ingest drops, last frame   */
 #define US_CSR_SCRATCH          0x064u  /* RW, liveness / W1C probe            */
+#define US_CSR_RESERVED_034     0x068u  /* RO, 0; 0x068..0x06F reserved        */
+#define US_CSR_ANGLE_COS_SIN    0x070u  /* RW, 10 x i32 Q2.21, 0x070..0x097    */
+#define US_CSR_LOG_REF_PEAK     0x098u  /* RW, log2 reference peak, 0=in-frame */
+#define US_CSR_FRAME_PEAK_ENV   0x09Cu  /* RO, envelope peak of last frame     */
+
+/* ANGLE_COS_SIN is interleaved (cos, sin) per angle; the fabric does not derive
+ * them. The Q1.15 ANGLE_TABLE is kept for logging/back-compat but is not what
+ * the delay engine multiplies with. (ADR-0003 amendment, 2026-11-19.) */
+#define US_CSR_ANGLE_COS(i)     (US_CSR_ANGLE_COS_SIN + 8u * (i))
+#define US_CSR_ANGLE_SIN(i)     (US_CSR_ANGLE_COS_SIN + 8u * (i) + 4u)
+#define US_TX_THETA_MAX_MDEG    21000   /* |theta| <= 21.0 deg, millidegrees    */
 
 /* CONTROL bits */
 #define US_CTRL_ENABLE          (1u << 0)   /* release datapath                */

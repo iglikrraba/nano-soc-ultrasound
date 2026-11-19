@@ -10,6 +10,7 @@ Layout this reader understands, per track:
     tracks/track_0/scan/polar_angles    (n_ang,)  radians
     tracks/track_0/scan/initial_times   (n_ang,)  seconds
     tracks/track_0/scan/t0_delays       (n_ang, n_el)  seconds
+    tracks/track_0/scan/focus_distances (n_ang,)  metres, optional
     probe/probe_geometry                (n_el, 3)  metres
     probe/name, probe/element_width
 
@@ -23,6 +24,16 @@ The RF time base is **sample 0 = wavefront at z = 0**; ``initial_times`` is the
 non-negative element firing offset, not an acquisition delay. Beamforming therefore
 uses no per-angle offset. See ``docs/architecture/cpcw-datapath.md`` and the
 three-way test in ``host/inspect_picmus.py``.
+
+Mixed acquisitions
+------------------
+A clinical ``zea`` track may interleave focused and plane-wave transmits in one
+``raw_data`` axis. ``tue-carotid`` does: 149 events = 128 focused (0.0197 m) + 21
+plane waves (0°…±18°). ``focus_distances`` is the discriminator — ``0`` or ``+inf``
+is a plane wave, a positive finite value is a focused transmit, a negative value is
+a diverging (virtual-source) transmit. Those rows are *not* interchangeable: the
+delay law assumes ``z·cosθ + x·sinθ``, which a focused transmit does not obey.
+``open_zea(..., tx=…)`` filters, and ``Dataset.is_plane_wave`` exposes the mask.
 """
 
 from __future__ import annotations
@@ -76,6 +87,9 @@ class Dataset:
     samples
         ``(n_ang, n_ax, n_el)`` raw RF in the file's native dtype (float32 for
         PICMUS, int16 for the carotid set), sample-major.
+    focus_distances
+        ``(n_ang,)`` transmit focus distance [m] as recorded, or ``None`` when the
+        file has no such dataset. ``0`` and ``+inf`` mark plane waves.
     notes
         Human-readable record of any derived (rather than read) field.
     """
@@ -90,6 +104,7 @@ class Dataset:
     t0_delays: np.ndarray
     initial_times: np.ndarray
     samples: np.ndarray
+    focus_distances: np.ndarray | None = None
     notes: tuple[str, ...] = field(default_factory=tuple)
 
     def __post_init__(self) -> None:
@@ -111,6 +126,10 @@ class Dataset:
             )
         if self.fs <= 0 or self.c <= 0 or self.fc <= 0:
             raise ValueError("fs, fc and c must be positive")
+        if self.focus_distances is not None and self.focus_distances.shape != (n_ang,):
+            raise ValueError(
+                f"focus_distances must be ({n_ang},), got {self.focus_distances.shape}"
+            )
 
     # -- derived quantities ------------------------------------------------------
     @property
@@ -151,6 +170,54 @@ class Dataset:
         """One angle's RF as ``(n_ax, n_el)`` in ``dtype`` (a copy)."""
         return np.asarray(self.samples[angle], dtype=dtype)
 
+    # -- transmit classification -------------------------------------------------
+    @property
+    def is_plane_wave(self) -> np.ndarray:
+        """``(n_ang,)`` bool: which transmits the plane-wave delay law applies to.
+
+        ``True`` when ``focus_distances`` says ``0`` or ``+inf``. With no
+        ``focus_distances`` dataset every transmit is treated as a plane wave, which
+        is what PICMUS and every single-acquisition export is.
+        """
+        if self.focus_distances is None:
+            return np.ones(self.n_ang, dtype=bool)
+        fd = np.asarray(self.focus_distances, dtype=np.float64)
+        return (fd == 0.0) | np.isposinf(fd)
+
+    @property
+    def is_focused(self) -> np.ndarray:
+        """``(n_ang,)`` bool: negative (diverging) or positive finite focus."""
+        if self.focus_distances is None:
+            return np.zeros(self.n_ang, dtype=bool)
+        fd = np.asarray(self.focus_distances, dtype=np.float64)
+        return np.isfinite(fd) & (fd != 0.0)
+
+    @property
+    def is_mixed(self) -> bool:
+        """Both focused and plane-wave transmits in one ``raw_data`` axis."""
+        return bool(self.is_plane_wave.any() and self.is_focused.any())
+
+    def t0_model_error(self, *, remove_constant: bool = True) -> np.ndarray:
+        """``(n_ang,)`` max ``|t0_delays - model|`` in seconds.
+
+        The model is ``initial_times + x·sinθ/c``. ``remove_constant`` subtracts the
+        per-angle mean of the residual first: a vendor may store the transmit delays
+        referenced to the *leading element* (``tue-carotid`` does — every value is
+        offset so the earliest element fires at 0), which is a constant per angle and
+        does not change any delay *difference*. Focused transmits have no plane-wave
+        model, so compare only the plane-wave rows.
+        """
+        model = (
+            np.asarray(self.initial_times, np.float64)[:, None]
+            + np.asarray(self.element_x, np.float64)[None, :]
+            * np.sin(np.asarray(self.angles, np.float64))[:, None]
+            / self.c
+        )
+        err = np.asarray(self.t0_delays, np.float64) - model
+        if remove_constant:
+            err = err - err.mean(axis=1, keepdims=True)
+        return np.abs(err).max(axis=1)
+
     # -- views ------------------------------------------------------------------
     def slice_samples(self, n_ax: int) -> "Dataset":
         """Truncate the record to the first ``n_ax`` samples per channel."""
@@ -171,8 +238,24 @@ class Dataset:
             angles=self.angles[idx],
             t0_delays=self.t0_delays[idx],
             initial_times=self.initial_times[idx],
+            focus_distances=(
+                None if self.focus_distances is None else self.focus_distances[idx]
+            ),
             notes=self.notes + (f"angle subset of {idx.size}",),
         )
+
+    def plane_waves(self) -> "Dataset":
+        """The plane-wave transmits only, in file order.
+
+        Raises if the file has none, rather than silently beamforming a focused
+        transmit with the plane-wave delay law.
+        """
+        mask = self.is_plane_wave
+        if not mask.all():
+            if not mask.any():
+                raise ValueError(f"{self.name}: no plane-wave transmits to select")
+            return self.select_angles(np.flatnonzero(mask))
+        return self
 
 
 def open_zea(
@@ -181,14 +264,31 @@ def open_zea(
     track: int = 0,
     frame: int = 0,
     c: float | None = None,
+    tx: str = "auto",
 ) -> Dataset:
     """Read one frame of one track from a ``zea``-format HDF5 file.
+
+    ``tx`` selects which transmit events to keep:
+
+    ``"auto"``
+        Plane waves only when the track mixes focused and plane-wave transmits
+        (``tue-carotid``: 128 focused + 21 PW); everything when it does not.
+    ``"plane_wave"``
+        Plane waves only (``focus_distances`` 0 or ``+inf``); raises if there are
+        none.
+    ``"all"``
+        The whole ``raw_data`` axis, mixed or not. The caller then owns the mask
+        (``Dataset.is_plane_wave``); a focused transmit through the plane-wave
+        delay law is a wrong image, not a rounding error.
 
     Missing ``t0_delays`` / ``initial_times`` are derived from the plane-wave model
     (``t0 = initial + x·sinθ/c``, ``initial = (L/2)|sinθ|/c``) and recorded in
     ``Dataset.notes``. Everything else must be present.
     """
     import h5py
+
+    if tx not in ("auto", "plane_wave", "all"):
+        raise ValueError(f"tx must be 'auto', 'plane_wave' or 'all', got {tx!r}")
 
     try:  # registers the Blosc filter (32001) used by zea exports
         import hdf5plugin  # noqa: F401
@@ -247,6 +347,11 @@ def open_zea(
             init = np.asarray(f[f"{scan}/initial_times"][()], dtype=np.float64)
         else:
             init = None
+        focus = (
+            np.asarray(f[f"{scan}/focus_distances"][()], dtype=np.float64)
+            if f"{scan}/focus_distances" in f
+            else None
+        )
         if init is None:
             init = np.abs(element_x).max() * np.abs(np.sin(angles)) / c_used
             notes.append("initial_times derived as (L/2)|sinθ|/c")
@@ -259,7 +364,7 @@ def open_zea(
     if data.shape[0] != angles.size:
         raise ValueError(f"raw_data has {data.shape[0]} angles, polar_angles {angles.size}")
 
-    return Dataset(
+    ds = Dataset(
         name=path.name,
         probe=probe,
         fs=fs,
@@ -270,5 +375,54 @@ def open_zea(
         t0_delays=t0,
         initial_times=init,
         samples=data,
+        focus_distances=focus,
         notes=tuple(notes),
     )
+    ds = _describe_transmits(ds)
+    if tx == "all":
+        return ds
+    if tx == "plane_wave" or (tx == "auto" and ds.is_mixed):
+        return ds.plane_waves()
+    return ds
+
+
+def _describe_transmits(ds: Dataset) -> Dataset:
+    """Annotate the transmit mix and check the recorded ``t0_delays``.
+
+    The check is on *differences*: the delay law only ever uses ``t0[e] - t0[e']``,
+    so a per-angle constant (a vendor's leading-edge reference) is harmless and is
+    reported as such. A nonzero residual means the recorded delays do not follow
+    ``x·sinθ/c``, which is the plane-wave law the fabric implements.
+    """
+    if ds.focus_distances is None:
+        return ds
+    notes = list(ds.notes)
+    n_pw = int(ds.is_plane_wave.sum())
+    n_focus = int(ds.is_focused.sum())
+    if ds.is_mixed:
+        notes.append(
+            f"{ds.n_ang} transmits: {n_focus} focused "
+            f"(focus {np.unique(ds.focus_distances[ds.is_focused])[:3]} m) + "
+            f"{n_pw} plane wave"
+        )
+    pw = ds.is_plane_wave
+    err = ds.t0_model_error()[pw]
+    if err.size and err.max() > 2.0 / ds.fs:
+        notes.append("t0_delays do not follow x·sinθ/c (max residual "
+                     f"{err.max() * 1e9:.1f} ns); the plane-wave delay law does not apply")
+        return replace(ds, notes=tuple(notes))
+    model = (
+        ds.initial_times[:, None]
+        + ds.element_x[None, :] * np.sin(ds.angles)[:, None] / ds.c
+    )
+    offset = (np.asarray(ds.t0_delays, np.float64) - model)[pw]
+    if offset.size:
+        common = float(np.median(offset))
+        if abs(common) > 1.0 / ds.fs:
+            notes.append(
+                f"t0_delays carry a per-angle constant offset (median "
+                f"{common * 1e9:+.1f} ns, a leading-edge TX reference); "
+                "delay differences match the model and the offset is not applied"
+            )
+    return replace(ds, notes=tuple(notes))
+

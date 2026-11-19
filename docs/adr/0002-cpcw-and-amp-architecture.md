@@ -13,14 +13,18 @@ The DE0-Nano-SoC is a Cyclone V SE **A4**: 40K LE, 15,880 ALM, 270 M10K (2,764,8
 84 DSP blocks (168 × 18×18 multipliers). Memory is 1 GiB DDR3 shared with the HPS.
 
 The reference dataset is `tue-carotid` (`zeahub/zea-carotid-2023`), acquired with a
-Verasonics **L11-5v**: 128 elements, **1,536 samples per channel per transmit event**,
-`fs = 31.25 MHz`, `fc = 7.8125 MHz` (= `fs/4`), `c = 1540 m/s`. At 31.25 MHz the record
-is 49.15 µs, i.e. 37.85 mm of round-trip depth, so the 5–35 mm ROI sits inside it.
+Verasonics **L11-5v**: 128 elements, **2,176 samples per channel per transmit event
+delivered, sliced to 1,792 for the fabric**, `fs = 31.25 MHz`, `fc = 7.8125 MHz`
+(= `fs/4`), `c = 1540 m/s`. (The original 1,536-sample figure is superseded — see
+*Amendment*: it is 2 samples short, −0.13 %, at the worst corner.) At 31.25 MHz the
+1,792-sample slice is 57.34 µs, i.e. 44.15 mm of round-trip depth, so the 5–35 mm ROI
+sits inside it with a 9.15 mm tail.
 
-Array storage is `(n_ax, n_el) = (1536, 128)` in C/NumPy row-major order: `n_ax` is the
+Array storage is `(n_ax, n_el)` in C/NumPy row-major order: `n_ax` is the
 outer axis and `n_el` is the inner, **contiguous** one. One depth slice is 128
-contiguous int16 = 256 B = 16 × 64-bit beats, which is why the `F2S_0` read needs no
-transpose. Treating the file as A-line-major would put a 128-stride scatter on every
+contiguous int16 = 256 B = 32 × 64-bit beats = **two 16-beat AXI3 bursts** (AXI3 caps
+a burst at 16 beats), which is why the `F2S_0` read needs no transpose. Treating the
+file as A-line-major would put a 128-stride scatter on every
 beat and is wrong.
 
 Plane-wave compounding is configurable: `N_pw ∈ {1, 3, 5}` angles, selected by CSR. It
@@ -51,16 +55,28 @@ Constraints that shaped the decision:
    `dz = 30 mm / 768 = 39.06 µm`. At `fc = 7.8125 MHz`, `λ = 197.1 µm` and
    `λ/4 = 49.3 µm`, so `dz <= λ/4` holds with 1.26× margin (and would hold up to
    9.86 MHz). Lateral pitch is set by the L11-5v, not by this document.
-2. **Front end.** 16 DAS lanes, one output sample per lane per clock, each lane costing
-   **5 multipliers per clock** (`dx²`, `d·fs/c`, interpolation, `|dx|·2F#/z` apodisation
-   aperture, `sample·apod`) = 80 multipliers = **40 of 84 DSP blocks**. Each lane has a
-   **17-stage pipelined `sqrt`** (integer square root, one result per clock, no stalls).
-   Fractional delays use 2-tap linear interpolation; weight and apodisation are Q1.15.
+2. **Front end.** 16 parallel DAS lanes, **one channel contribution per lane per
+   clock** (8 channels per lane). All 16 lanes collaborate on one shared pixel
+   `(x_p, z)` over 8 clocks, summing through a 16-to-1 tree, so the array emits
+   **1 beamformed pixel every 8 clocks** (`16 × 100 MHz / 128 = 12.5 Mpix/s →
+   15.73 ms/angle`). Each lane costs **5 multipliers per clock** — `dx²`,
+   `|dx|·2F#`, `·1/z`, `frac·Δ`, `rf_i·row_apod` — and in Cyclone V
+   `18×18`/`18×19` mode (two multipliers per block) that is **2.5 blocks per lane,
+   40 of 84**. The shared `18×25` steering multiplies, the Hilbert and the envelope
+   fit in the remaining 44. Each lane has a **17-stage pipelined `sqrt`** with
+   `LATENCY = ROOT_BITS + 1 = 18` clocks (`LAG = 17`), one result per clock, no
+   stalls. Fractional delays use 2-tap linear interpolation at `rf_i` Q15.3;
+   weight and apodisation are Q1.15.
 3. **RF ring.** 128 M10K blocks: **int16, no truncation, no duplication.**
    Odd/Even is *interleaving* — even-indexed samples in the Even blocks, odd in the
    Odd — so an interpolation pair is always in two different banks and the write port
    never contends with the DAS read port. Per lane: 8 channels × 512 samples × 16 bit
    in 4 Even + 4 Odd blocks (2048 × 4 mode); 16 lanes × 8 = 128 blocks, 128 KiB of RF.
+   The ring is addressed circularly: `k[8:0]` selects the sample and `k[8:1]` the
+   Even/Odd row, and the interpolator's second address is `(j + 1) mod 256` — never a
+   clamp. A per-row, two-sided monotonic watermark
+   (`floor(row_max[z]) + 1 <= write_k <= floor(row_min[z]) + 511`) is the fill
+   contract (ADR-0003 / *Ring watermark*).
 4. **Post-DAS.** 15-tap Hilbert with Q1.15 coefficients, envelope (`sqrt(I² + Q²)`), then
    `log2` LUT to 8-bit at 0.235 dB/LSB (59.9 dB clinical range, plus a 0.47 dB/LSB
    debug mode), both CSR-selectable. The Hilbert runs **only on the final angle**, in a
@@ -76,13 +92,14 @@ Constraints that shaped the decision:
    accumulator, `F2S_2` writes the accumulator and the log-compressed uint8 pixel frame.
    A **`BVALID` barrier** separates compounded angles: the next angle's accumulator
    access is not issued until the final `BRESP` of the previous write returns. `WLAST`
-   is not a completion point. At 5 angles / 12.7 FPS the total is ~105 MB/s, ~22 % of
-   one port's sustainable bandwidth.
+   is not a completion point. At 5 angles / 12.72 FPS the total is **111.67 MB/s**,
+   ~23 % of one port's sustainable bandwidth.
 7. **Timing budget.** 100 MHz fabric clock. `N_pw ∈ {1, 3, 5}` → 63.6 / 21.2 / 12.7 FPS
    at 256 × 768. The frame rate is derived from the lane count, never assumed.
 8. **Host ingest.** The probe emulator and the real front end send MTU-1500 UDP
-   (1,472 B payload). The HPS receiver uses `recvmmsg()` over a preallocated `mmsghdr`
-   batch; no jumbo frames, no per-packet allocation, no `SIGIO`.
+   (1,472 B of application data: a 32 B header plus 1,440 B of RF). The HPS receiver
+   uses `recvmmsg()` over a preallocated `mmsghdr` batch; no jumbo frames, no
+   per-packet allocation, no `SIGIO`.
 9. **AMP split.** Core 0 runs Linux and owns the probe, the UI and storage. Core 1 runs
    FreeRTOS from 64 KB OCRAM at `0xFFFF0000`, booted by a U-Boot `WFE` spin loop;
    Linux never writes `cpu1startaddr`, and Core 1 never writes `ICDDCR`. Interrupts are
@@ -96,12 +113,16 @@ Constraints that shaped the decision:
 
 The resource budget closes with margin:
 
-- **DAS.** 25.17 M sample-channels per angle. 16 lanes × 100 MHz = 1.6 G/s →
-  15.73 ms/angle → 63.6 FPS (1 PW), 21.2 FPS (3 angles), 12.7 FPS (5 angles).
-  DSP: 80 of 168 multipliers, so 44 DSP blocks remain for Hilbert, envelope and `log2`.
+- **DAS.** 25.17 M sample-channels per angle. 16 lanes × 100 MHz × 1 channel = 1.6 G/s
+  → 15.73 ms/angle → 63.6 FPS (1 PW), 21.2 FPS (3 angles), 12.7 FPS (5 angles).
+  DSP: 80 lane multipliers in `18×18`/`18×19` mode = 40 of 84 blocks; the shared
+  steering (2 × `18×25`), Hilbert (4) and envelope (1) bring the total to 47, leaving
+  37. Logic: the 16 `sqrt` pipes are ≈20 k registers against a **60,376-FF** device
+  budget (Quartus `5CSEMA4U23C6`), i.e. ~33 % — the first fit-gate risk, see
+  `docs/plans/pre-rtl-master-plan.md` 3.5.
 - **M10K.** Ring 128 of 270 blocks; Hilbert line buffer ~16; 126 blocks remain for
   staging, TGC and any later feature.
-- **DDR3.** ~105 MB/s at 5 angles / 12.7 FPS against ~480 MB/s sustainable per port.
+- **DDR3.** 111.67 MB/s at 5 angles / 12.72 FPS against ~480 MB/s sustainable per port.
 - **Consequences that are settled:** the delay/apodisation/Hilbert formats are frozen by
   this ADR; changing any Q format or bus width requires a superseding ADR. The `BVALID`
   barrier is mandatory and cannot be relaxed to `WLAST` for throughput. The 100 MHz
@@ -189,4 +210,51 @@ Also ratified from measurement: the depth slab is **128 rows**. At 31.25 MHz a
 128-row slab spans 448 of the 512 ring samples with the ±16° tilt included; 192 rows
 needs 547 and would clip. The 33-bit radicand / 17-bit root / 17-stage `sqrt` is
 unchanged and, at 1/64 sample, remains the accuracy limit.
+
+## Amendment 3 — 2026-11-19: lane semantics, DSP modes and the Q-format contract
+
+This amendment resolves the review items D10.3/D10.4/D16.2/D16.4 and D8/C3/C16.5.
+It changes no interface: the shapes, widths and bus roles stay as decided above.
+
+1. **Lane throughput, stated once.** 16 parallel lanes, **one channel contribution
+   per lane per clock** (8 channels per lane); all 16 lanes collaborate on **one
+   shared pixel `(x_p, z)` over 8 clocks**, summing through a 16-to-1 tree, so the
+   array emits **1 beamformed pixel every 8 clocks**: `16 × 100 MHz / 128 =
+   12.5 Mpix/s → 15.73 ms/angle`. "One output sample per lane per clock" was never
+   buildable: it implies 8 channel contributions per lane per clock, 640 multipliers
+   and 320 DSP blocks. `sqrt_pipe` has `LATENCY = ROOT_BITS + 1 = 18` clocks from
+   `valid_in` to `valid_out`, so a consumer must use `LAG = 17`, not 18.
+
+2. **The lane's five multipliers.** The stale `d·fs/c` term does not exist: geometry
+   is already in RF samples, so range→sample is a reinterpretation. The implemented
+   set, with the Cyclone V `5CSEMA4` DSP modes (an A4 block holds two `18×18`
+   multipliers; `18×18`/`18×19` = 2 per block, `18×25`, `20×24` and `27×27` = 1 per
+   block):
+
+   | # | Multiply | Operands | Mode | Blocks/lane |
+   | --- | --- | --- | --- | --- |
+   | 1 | `dx²` | 17×17 signed | `18×18` | 0.5 |
+   | 2 | `\|dx\|·2F#` | 16×14 unsigned | `18×18` | 0.5 |
+   | 3 | `(·)·inv_z` | 18×19 (index needs 7 bits) | `18×19` | 0.5 |
+   | 4 | `frac·Δ` | 6×17 signed | `18×18` | 0.5 |
+   | 5 | `rf_i·row_apod` | 19×16 (Q15.3 × Q1.15) | `18×19` | 0.5 |
+   | | | | **total** | **2.5** |
+
+   16 lanes × 2.5 = **40 of 84 blocks**. Two multipliers are *shared*, not per lane:
+   the `tx` leg's `z·cosθ` and `(x_p−x_c)·sinθ` need 16×22 operands, so they are
+   `18×25` mode, one block each. Choosing **19-bit Q15.3 `rf_i`** (rather than 20-bit
+   Q15.4) is what keeps multiply 5 in `18×19`; Q15.4 would force `20×24` and +8
+   blocks. Precomputing `row_apod[0..63] = (hann[i]·z_gain) >> 15` per row removes
+   the second apodisation multiply and saves another **8 blocks**; it is a 64-entry
+   shadow LUT refreshed at row rate (~1–2 MLAB), not a 768-row table.
+
+3. **One sign convention, one rounding rule.** `Qm.n` is signed two's complement
+   (`1 + m + n` bits); `UQm.n` is unsigned (`m + n` bits). The table is
+   `dx` 17-bit `Q10.6`, `|dx|` 16-bit `UQ10.6`, `r²` 33-bit `UQ21.12`, `r` 17-bit
+   `UQ11.6`, `tx` 18-bit `Q11.6`, `env_pow` 36-bit `[35:0]`, `env_mag` 18-bit
+   `[17:0]`. Rounding is `shift_right(signed_val + 2**(s-1), s)` on the two's-
+   complement value, i.e. **ties toward +∞**; never away from zero, never to even.
+   `interp_q4` adds `+2` before its `>>2`, a deterministic `+0.125 LSB` (2/16) bias
+   of the Q15.0 input; the RTL must add the same constant or parity drifts by a
+   fraction of a code everywhere.
 

@@ -8,18 +8,21 @@
  *     On-chip RAM Address Range; also linux-socfpga
  *     arch/arm/boot/dts/intel/socfpga/socfpga.dtsi:785 sram@ffff0000,
  *     reg = <0xffff0000 0x10000>).
- *   - Kernel, vectors and ISRs stay inside 0xFFFF0000-0xFFFFFCFF. The top
- *     768 B (0xFFFFFD00-0xFFFFFFFF) are deliberately left out of the image:
- *     an overrun hits a hole and faults instead of silently overwriting the
- *     OCRAM top.
+ *   - Kernel, vectors and ISRs stay inside 0xFFFF0000-0xFFFFFBFF, the window
+ *     the Linux loader owns. 0xFFFFFC00 is the stack top, 0xFFFFFCC0 the GO
+ *     word, and 0xFFFFFE00-0xFFFFFFFF the immutable release stub. The stub is
+ *     a separate image (core1_stub.ld); the loader never writes above
+ *     0xFFFFFBFF, so a runaway image cannot corrupt the release path.
  *
  *  0xFFFF0000  .text.boot     _start, WFE/GO handshake
  *  0xFFFF0400  .vectors       VBAR (32-byte aligned per the A9)
  *  0xFFFF0800  .text .rodata .data .bss ...
  *  ...
+ *  0xFFFFFBFF  end of the loader window (MEMORY length 0xFC00)
+ *  0xFFFFFC00  __stack_top   192 B below the GO word
  *  0xFFFFFCC0  __go_word      4 B, written by Core 0 before SEV
- *  0xFFFFFCFF  end of the permitted window
- *  0xFFFFFD00  guard, outside the image
+ *  0xFFFFFCC4  end of the permitted window
+ *  0xFFFFFE00  release stub  U-Boot-owned, immutable
  *
  * The stack is not an output section: __stack_top is fixed at 0xFFFFFC00 and
  * the stack grows down towards .bss. The ASSERT below guarantees at least
@@ -32,8 +35,8 @@ ENTRY(_start)
 
 MEMORY
 {
-    /* 0xFD00 bytes = 64 KiB minus the 768 B guard at the top. */
-    OCRAM (rwx) : ORIGIN = 0xFFFF0000, LENGTH = 0xFD00
+    /* 0xFC00 bytes = 64 KiB minus stack, GO word and the top 512 B stub. */
+    OCRAM (rwx) : ORIGIN = 0xFFFF0000, LENGTH = 0xFC00
 }
 
 __go_word   = 0xFFFFFCC0;   /* CORE1_GO_WORD_ADDR, see core1_boot.h        */
@@ -73,9 +76,12 @@ SECTIONS
     __bss_end = .;
     __image_end = .;
 
-    /* Nothing may be emitted past the end of the 0xFD00 window. */
-    ASSERT(__image_end <= 0xFFFFFCC0, "Core 1 image runs into the GO word / guard")
+    /* Nothing may be emitted past the loader window (0xFFFF0000-0xFFFFFBFF).
+     * 0xFFFFFC00 is __stack_top and 0xFFFFFCC0 the GO word; the stub sits at
+     * 0xFFFFFE00, so an overrun must fail here rather than at run time. */
+    ASSERT(__image_end <= 0xFFFFFC00, "Core 1 image runs past the loader window")
     ASSERT(__bss_end <= __stack_top - 0x1000, "OCRAM: less than 4 KiB left for the stack")
+    ASSERT(__stack_top < 0xFFFFFCC0, "stack would grow into the GO word")
     ASSERT((__vectors_start & 0x1F) == 0, "VBAR must be 32-byte aligned")
 
     /DISCARD/ : {

@@ -1,0 +1,62 @@
+# Quartus Prime Standard project for the DE0-Nano-SoC fabric.
+#
+# Pin and clock assignments live here *and* in docs/board/README.md; this file is
+# the source of truth (AGENTS.md). The device is the A4 (5CSEMA4U23C6), not the
+# DE10-Nano A6.
+#
+#   quartus_sh --flow compile quartus/nano_soc_us
+#
+set_global_assignment -name FAMILY "Cyclone V"
+set_global_assignment -name DEVICE 5CSEMA4U23C6
+set_global_assignment -name DEVICE_FILTER_PACKAGE FBGA
+set_global_assignment -name DEVICE_FILTER_PIN_COUNT 672
+set_global_assignment -name ORIGINAL_QUARTUS_VERSION 25.1
+set_global_assignment -name LAST_QUARTUS_VERSION "25.1std.0 Lite Edition"
+set_global_assignment -name PROJECT_OUTPUT_DIRECTORY output_files
+set_global_assignment -name MIN_CORE_JUNCTION_TEMP 0
+set_global_assignment -name MAX_CORE_JUNCTION_TEMP 85
+set_global_assignment -name NOMINAL_CORE_SUPPLY_VOLTAGE 1.1V
+
+# Bring-up sanity design. Replace with the rtl/ top when the datapath lands.
+set_global_assignment -name TOP_LEVEL_ENTITY blink_top
+set_global_assignment -name VHDL_INPUT_VERSION VHDL_2008
+set_global_assignment -name VHDL_FILE top/blink_top.vhd
+
+# One SDC for the whole revision: 50 MHz input, derived PLL clocks, uncertainty.
+set_global_assignment -name SDC_FILE nano_soc_us.sdc
+
+# Unused fabric pins must not be driven: the board has level shifters and HPS
+# nets on them. Inputs tri-stated is the safe default for a half-built design.
+set_global_assignment -name RESERVE_ALL_UNUSED_PINS "AS INPUT TRI-STATED"
+set_global_assignment -name CYCLONEII_RESERVE_NCEO_AFTER_CONFIGURATION "USE AS REGULAR IO"
+
+# ---------------------------------------------------------------------------
+# Clocks. FPGA_CLK1_50 is PIN_V11 in bank 3B; the fitter defaults to 2.5 V, the
+# board drives 3.3 V, so the standard is set explicitly.
+# Source: de0-nano-soc-manual/03-... p.22 (Table 3-5), bank read back from fit.
+# ---------------------------------------------------------------------------
+set_location_assignment PIN_V11 -to FPGA_CLK1_50
+set_instance_assignment -name IO_STANDARD "3.3-V LVTTL" -to FPGA_CLK1_50
+
+# ---------------------------------------------------------------------------
+# User push-button KEY0 (PIN_AH17) and the eight user LEDs (LED[0] = PIN_W15).
+# Active low, 3.3 V. Source: 03-using-the-de0-nano-soc-board.md p.25
+# (Tables 3-6 and 3-8). Drive strength and slew rate are stated explicitly:
+# left implicit, the fitter reports "incomplete I/O assignments".
+# ---------------------------------------------------------------------------
+set_location_assignment PIN_AH17 -to KEY0
+set_instance_assignment -name IO_STANDARD "3.3-V LVTTL" -to KEY0
+
+set_location_assignment PIN_W15  -to LED[0]
+set_location_assignment PIN_AA24 -to LED[1]
+set_location_assignment PIN_V16  -to LED[2]
+set_location_assignment PIN_V15  -to LED[3]
+set_location_assignment PIN_AF26 -to LED[4]
+set_location_assignment PIN_AE26 -to LED[5]
+set_location_assignment PIN_Y16  -to LED[6]
+set_location_assignment PIN_AA23 -to LED[7]
+set_instance_assignment -name IO_STANDARD "3.3-V LVTTL" -to LED[*]
+set_instance_assignment -name CURRENT_STRENGTH_NEW "8MA" -to LED[*]
+set_instance_assignment -name SLEW_RATE 0 -to LED[*]
+
+set_global_assignment -name RESERVE_ALL_UNUSED_PINS_NO_OUTPUT_GND "AS INPUT TRI-STATED"

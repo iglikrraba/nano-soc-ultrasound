@@ -1,0 +1,5 @@
+QUARTUS_VERSION = "25.1"
+DATE = "19:00:00  November 19, 2026"
+
+# Revisions to restore or back up when the project is opened.
+PROJECT_REVISION = "nano_soc_us"

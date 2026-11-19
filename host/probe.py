@@ -1,52 +1,54 @@
 """MTU-1500 UDP probe emulator and the reference receiver that proves it.
 
-The real front end will hand the HPS one RF angle at a time, sample-major, over
-plain UDP on a 1,500-byte MTU. This module is the *other* end: it turns a
+The real front end hands the HPS one RF angle at a time, sample-major, over plain
+UDP on a 1,500-byte MTU. This module is the *other* end: it turns a
 ``(n_ax, n_el)`` int16 angle into datagrams, paces them against the 16-lane
 compute rate, and reassembles them again so the wire format can be verified on
 loopback before any hardware exists.
 
-Packet format (v1, 32-byte header, little-endian)
+The wire format is **not defined here**: it is ``us::RfPktHdr`` in
+``sw/hps/app/udp_ingest.hpp``, which is what the Core 0 receiver actually parses.
+This module mirrors that struct byte for byte, network byte order, and
+``host/tests/test_probe.py`` compiles a translation unit against the real header
+to prove the two never drift apart.
+
+Packet format (``RfPktHdr`` v1, 32 B, network byte order)
+--------------------------------------------------------
+
+======  ====  =============  ==================================================
+offset  size  field          meaning
+======  ====  =============  ==================================================
+0       4     ``magic``      ``0x55535246`` → bytes ``55 53 52 46`` = ``"USRF"``
+4       2     ``version``    1
+6       2     ``flags``      bit 0 = last angle of the frame, bit 1 = last
+                             datagram of this angle
+8       4     ``frame_seq``  monotonic frame counter, wraps
+12      1     ``angle``      0 … ``n_pw``-1
+13      1     ``n_pw``       ``N_pw`` ∈ {1, 3, 5}
+14      2     ``pkt_index``  0 … ``pkt_count``-1
+16      2     ``pkt_count``  ceil(``n_ax``·``n_el``·2 / 1,440)
+18      2     ``payload_len`` bytes that follow, ≤ 1,440
+20      4     ``byte_offset`` offset of this payload in the angle buffer
+24      2     ``n_ax``       depth rows in the whole angle (1,792 today)
+26      2     ``n_el``       channels per depth row (row stride = 2·``n_el``)
+28      4     ``reserved``   must be 0
+======  ====  =============  ==================================================
+
+The payload is a **byte range** of the angle's contiguous sample-major buffer, so
+a datagram never needs to align to a row and the MTU is used exactly: the 32 B
+header plus 1,440 B of data fill the 1,472 B UDP payload (1,500 − 20 IPv4 − 8
+UDP). One 1,792-sample angle is 128 × 1,792 × 2 = 458,752 B → **319 datagrams**,
+the last one 832 B. (Chunking to whole 256 B rows would be 5 rows = 1,280 B and
+358 datagrams: 12 % more packets for no gain, because the receiver memcpy()s at a
+byte offset anyway.)
+
+What the header deliberately does **not** carry
 ------------------------------------------------
-
-=====================  ====  ==================================================
-offset  size  field      type  meaning
-=====================  ====  ==================================================
-0       2     magic      u16   ``0x5250`` -> bytes ``50 52`` = ``"PR"``
-2       1     version    u8    1
-3       1     hdr_bytes  u8    32 (fixed; a future version may grow it)
-4       4     frame_id   u32   monotonic frame counter, wraps
-8       4     byte_offset u32  byte offset of this payload in the angle buffer
-12      2     payload_bytes u16  bytes of payload that follow, <= 1472
-14      2     n_el       u16   channels per depth row (row stride = 2*n_el)
-16      2     n_ax       u16   depth rows in the whole angle (<= 1,792 today)
-18      2     slab_rows  u16   depth rows per ring refill, 128 (ADR-0002)
-20      1     angle_index u8   0 .. n_angles-1
-21      1     n_angles   u8    N_pw in {1, 3, 5}
-22      1     flags      u8    bit 0 = last datagram of this angle
-23      1     reserved   u8    must be 0
-24      4     cos_q21    i32   cos(theta), Q2.21 (CSR-programmed coefficient)
-28      4     sin_q21    i32   sin(theta), Q2.21
-=====================  ====  ==================================================
-
-The payload is a **byte range** of the angle's contiguous sample-major buffer,
-so a datagram never needs to align to a row and the 1,472-byte MTU is used
-exactly: 458,752 B / 1,472 = **312 datagrams** per 1,792-sample angle, the last
-one 960 B. The receiver memcpy()s at ``byte_offset``; there is no per-packet
-allocation and no header datagram to lose.
-
-Why the payload is addressed in bytes, not rows
------------------------------------------------
-A depth row is 2·128 = 256 B, so 1,472 B is 5.75 rows. Chunking to whole rows
-would drop to 5 rows (1,280 B) and cost 359 datagrams per angle — 15 % more
-packets for no gain, because the HPS receiver lands the bytes in its ring
-staging buffer at a byte offset anyway. ``sample_offset``, ``n_samples`` and
-``slab_index`` are therefore *derived* properties of the header, not duplicate
-fields that could disagree with ``byte_offset``.
-
-Q2.21 is carried in every datagram, not in a separate control packet: a datagram
-then arrives self-contained, and losing one never loses the angle coefficients.
-Eight bytes of 1,480 is 0.5 % overhead.
+The Q2.21 ``cosθ``/``sinθ`` pair is *not* in the datagram. It is a per-angle CSR
+write from the driver (``sw/hps/driver``) into the fabric's angle register, not
+ingest metadata: a lost packet must not be able to lose a coefficient, and the
+receiver has no use for one. ``sample_offset``, ``n_samples`` and
+``slab_index`` are likewise derived from ``byte_offset`` rather than duplicated.
 
 Pacing
 ------
@@ -57,14 +59,13 @@ FPS for ``N_pw`` = 1 / 3 / 5. Deadlines are absolute
 (``t0 + slot * angle_period``) on ``time.perf_counter_ns()``, so one late send
 does not shift every later one; the last 200 µs of each wait is a spin.
 
-Command line (loopback self-test, ~0.1 s of pacing + a synthetic or PICMUS frame)::
+Command line (loopback self-test, ~0.1 s of pacing + a synthetic or real frame)::
 
     uv run python -m host.probe --self-test --angles 5
 """
 
 from __future__ import annotations
 
-import math
 import socket
 import struct
 import sys
@@ -79,20 +80,28 @@ __all__ = [
     "MAGIC",
     "VERSION",
     "HEADER_BYTES",
+    "UDP_PAYLOAD_MAX",
     "MAX_PAYLOAD_BYTES",
+    "SAMPLE_BYTES",
+    "N_AX",
+    "N_EL",
+    "ANGLE_BYTES",
+    "DATAGRAMS_PER_ANGLE",
+    "SLAB_ROWS",
     "PROBE_PORT",
-    "FLAG_LAST",
+    "FLAG_FRAME_END",
+    "FLAG_LAST_PKT",
     "ANGLE_PERIOD_NS",
     "N_PW_MODES",
     "PacketError",
     "IncompleteTransfer",
-    "PacketHeader",
+    "RfPktHdr",
     "datagram",
     "make_datagrams",
-    "angle_coeffs_q21",
     "n_pw_fps",
     "FramePacer",
     "PacerStats",
+    "packets_per_angle",
     "send_frame",
     "ReceivedAngle",
     "ReceivedFrame",
@@ -100,27 +109,48 @@ __all__ = [
     "ProbeReceiver",
 ]
 
-MAGIC = 0x5250                     # little-endian bytes 0x50 0x52 = "PR"
+#: ``us::kRfMagic`` — 'USRF' in network byte order.
+MAGIC = 0x55535246
+#: ``us::kRfVersion``.
 VERSION = 1
+#: ``us::kRfHdrLen``.
 HEADER_BYTES = 32
-MAX_PAYLOAD_BYTES = 1472           # 1500 MTU - 20 IPv4 - 8 UDP; no jumbo frames
-PROBE_PORT = 15000                 # default bind port; overridable everywhere
-FLAG_LAST = 0x01                   # final datagram of this angle
+#: IPv4 + UDP on a 1,500 B MTU: 1,500 − 20 − 8.
+UDP_PAYLOAD_MAX = 1472
+#: ``us::kRfDataMax`` — 1,472 − 32. No jumbo frames.
+MAX_PAYLOAD_BYTES = 1_440
+SAMPLE_BYTES = 2
+#: One angle at the fabric slice: ``n_ax`` = 1,792 of the 2,176-sample record.
+N_AX = 1_792
+N_EL = 128
+ANGLE_BYTES = N_AX * N_EL * SAMPLE_BYTES                  # 458,752
+#: Ring refill granularity per channel — derived, never on the wire.
+SLAB_ROWS = 128
+PROBE_PORT = 15000
+
+#: ``us::kFlagFrameEnd`` / ``us::kFlagLastPkt``.
+FLAG_FRAME_END = 1 << 0
+FLAG_LAST_PKT = 1 << 1
 
 #: 25.17 M sample-channels per angle / (16 lanes x 100 MHz) = 15.73 ms.
 ANGLE_PERIOD_NS = 15_730_000
 #: Frame rate derived from the angle slot, not assumed (ADR-0002 / datapath doc).
 N_PW_MODES = (1, 3, 5)
-#: The five stored angles the parity tests score, as the emulator's mode sets.
-_MODE_ANGLES_DEG = {
-    1: (0.0,),
-    3: (-8.0, 0.0, 8.0),
-    5: (-16.0, -8.0, 0.0, 8.0, 16.0),
-}
 
-_HEADER = struct.Struct("<HBBIIHHHHBBBBii")
+_HEADER = struct.Struct(">IHHIBBHHHIHHI")
 
 assert _HEADER.size == HEADER_BYTES, _HEADER.size
+
+
+def packets_per_angle(n_ax: int, n_el: int,
+                      max_payload: int = MAX_PAYLOAD_BYTES) -> int:
+    """Datagram count for one angle: ``ceil(n_ax·n_el·2 / max_payload)``."""
+    total = int(n_ax) * int(n_el) * SAMPLE_BYTES
+    return -(-total // int(max_payload))
+
+
+#: ``us::kPktPerAngle`` at the fabric geometry: ceil(458,752 / 1,440) = 319.
+DATAGRAMS_PER_ANGLE = packets_per_angle(N_AX, N_EL)
 
 
 class PacketError(ValueError):
@@ -140,118 +170,116 @@ class IncompleteTransfer(RuntimeError):
             super().__init__(what)
 
 
-def angle_coeffs_q21(theta: float) -> tuple[int, int]:
-    """``cos``/``sin`` as Q2.21 integers — the CSR values the HPS programs.
-
-    Q1.15 is not enough here: 1 LSB of a 15-bit cosine is 3·10⁻⁵, which at 1,000
-    samples of delay is 0.03 samples, twice the 1/64-sample lattice, and it lands
-    as a systematic range bias (``ref_fixed._angle_q21``).
-    """
-    q = 1 << 21
-    return int(round(math.cos(theta) * q)), int(round(math.sin(theta) * q))
-
-
 # ---------------------------------------------------------------------- header
 @dataclass(frozen=True, slots=True)
-class PacketHeader:
-    """One datagram's 32-byte header, validated against the v1 contract."""
+class RfPktHdr:
+    """One datagram's 32-byte header, validated against ``us::RfPktHdr`` v1.
 
-    frame_id: int
-    angle_index: int
-    n_angles: int
+    Field names and widths are the C++ struct's, so a diff between this class and
+    ``sw/hps/app/udp_ingest.hpp`` is readable without a translation table.
+    """
+
+    frame_seq: int
+    angle: int
+    n_pw: int
+    pkt_index: int
+    payload_len: int
     byte_offset: int
-    payload_bytes: int
-    n_el: int
     n_ax: int
-    cos_q21: int
-    sin_q21: int
-    slab_rows: int = 128
+    n_el: int
     flags: int = 0
+    pkt_count: int = 0        # 0 = derive from n_ax/n_el (encoding convenience)
+    reserved: int = 0
 
     def __post_init__(self) -> None:
-        if not 0 <= self.frame_id <= 0xFFFFFFFF:
-            raise PacketError(f"frame_id {self.frame_id} does not fit u32")
-        if not 1 <= self.n_angles <= 0xFF:
-            raise PacketError(f"n_angles {self.n_angles} does not fit u8")
-        if not 0 <= self.angle_index < self.n_angles:
-            raise PacketError(
-                f"angle_index {self.angle_index} outside 0..{self.n_angles - 1}")
-        if not 0 < self.payload_bytes <= MAX_PAYLOAD_BYTES:
-            raise PacketError(
-                f"payload_bytes {self.payload_bytes} outside 1..{MAX_PAYLOAD_BYTES}")
-        if not 0 < self.n_el <= 0xFFFF:
-            raise PacketError(f"n_el {self.n_el} does not fit u16")
-        if not 0 < self.n_ax <= 0xFFFF:
+        if not 0 <= self.frame_seq <= 0xFFFFFFFF:
+            raise PacketError(f"frame_seq {self.frame_seq} does not fit u32")
+        if self.n_pw not in N_PW_MODES:
+            raise PacketError(f"n_pw must be one of {N_PW_MODES}, got {self.n_pw}")
+        if not 0 <= self.angle < self.n_pw:
+            raise PacketError(f"angle {self.angle} outside 0..{self.n_pw - 1}")
+        if not 1 <= self.n_ax <= 0xFFFF:
             raise PacketError(f"n_ax {self.n_ax} does not fit u16")
-        if not 0 < self.slab_rows <= 0xFFFF:
-            raise PacketError(f"slab_rows {self.slab_rows} does not fit u16")
-        if not 0 <= self.flags <= 0xFF:
-            raise PacketError(f"flags {self.flags} does not fit u8")
+        if not 1 <= self.n_el <= 0xFFFF:
+            raise PacketError(f"n_el {self.n_el} does not fit u16")
+        if not self.byte_offset % SAMPLE_BYTES == 0:
+            raise PacketError(
+                f"byte_offset {self.byte_offset} is not a whole int16 sample")
         if not 0 <= self.byte_offset <= 0xFFFFFFFF:
             raise PacketError(f"byte_offset {self.byte_offset} does not fit u32")
-        if self.total_bytes > 0xFFFFFFFF:
-            raise PacketError("angle buffer does not fit a u32 byte offset")
-        if self.byte_offset + self.payload_bytes > self.total_bytes:
+        if not 0 < self.payload_len <= MAX_PAYLOAD_BYTES:
             raise PacketError(
-                f"chunk {self.byte_offset}+{self.payload_bytes} runs past the "
+                f"payload_len {self.payload_len} outside 1..{MAX_PAYLOAD_BYTES}")
+        if self.byte_offset + self.payload_len > self.total_bytes:
+            raise PacketError(
+                f"chunk {self.byte_offset}+{self.payload_len} runs past the "
                 f"{self.total_bytes}-byte angle buffer")
-        q = 1 << 21
-        if not -q <= self.cos_q21 <= q or not -q <= self.sin_q21 <= q:
+        want = self.total_packets
+        if self.pkt_count:
+            if self.pkt_count != want:
+                raise PacketError(
+                    f"pkt_count {self.pkt_count} disagrees with n_ax/n_el "
+                    f"({want})")
+        else:
+            object.__setattr__(self, "pkt_count", want)   # frozen dataclass
+        if not 0 <= self.pkt_index < self.pkt_count:
             raise PacketError(
-                f"angle coefficient ({self.cos_q21}, {self.sin_q21}) outside Q2.21 ±1.0")
+                f"pkt_index {self.pkt_index} outside 0..{self.pkt_count - 1}")
+        if not 0 <= self.flags <= 0xFFFF:
+            raise PacketError(f"flags {self.flags} does not fit u16")
+        if self.reserved != 0:
+            raise PacketError(f"reserved word {self.reserved} must be zero")
 
     # -- wire -------------------------------------------------------------------
     def pack(self) -> bytes:
         return _HEADER.pack(
-            MAGIC, VERSION, HEADER_BYTES, self.frame_id, self.byte_offset,
-            self.payload_bytes, self.n_el, self.n_ax, self.slab_rows,
-            self.angle_index, self.n_angles, self.flags, 0,
-            self.cos_q21, self.sin_q21,
+            MAGIC, VERSION, self.flags, self.frame_seq, self.angle, self.n_pw,
+            self.pkt_index, self.pkt_count, self.payload_len, self.byte_offset,
+            self.n_ax, self.n_el, self.reserved,
         )
 
     @classmethod
-    def unpack_header(cls, buf: bytes | bytearray | memoryview) -> "PacketHeader":
+    def unpack_header(cls, buf: bytes | bytearray | memoryview) -> "RfPktHdr":
         """Parse a header without requiring the payload to be present."""
         if len(buf) < HEADER_BYTES:
             raise PacketError(f"datagram is {len(buf)} B, header needs {HEADER_BYTES}")
-        (magic, version, hdr_bytes, frame_id, byte_offset, payload_bytes, n_el,
-         n_ax, slab_rows, angle_index, n_angles, flags, reserved,
-         cos_q21, sin_q21) = _HEADER.unpack_from(buf, 0)
+        (magic, version, flags, frame_seq, angle, n_pw, pkt_index, pkt_count,
+         payload_len, byte_offset, n_ax, n_el, reserved) = _HEADER.unpack_from(buf, 0)
         if magic != MAGIC:
-            raise PacketError(f"bad magic 0x{magic:04X}, expected 0x{MAGIC:04X}")
+            raise PacketError(f"bad magic 0x{magic:08X}, expected 0x{MAGIC:08X}")
         if version != VERSION:
             raise PacketError(f"unsupported version {version}")
-        if hdr_bytes != HEADER_BYTES:
-            raise PacketError(f"hdr_bytes {hdr_bytes}, expected {HEADER_BYTES}")
-        if reserved != 0:
-            raise PacketError(f"reserved byte {reserved} must be zero")
         return cls(
-            frame_id=frame_id, angle_index=angle_index, n_angles=n_angles,
-            byte_offset=byte_offset, payload_bytes=payload_bytes, n_el=n_el,
-            n_ax=n_ax, cos_q21=cos_q21, sin_q21=sin_q21,
-            slab_rows=slab_rows, flags=flags,
+            frame_seq=frame_seq, angle=angle, n_pw=n_pw, pkt_index=pkt_index,
+            pkt_count=pkt_count, payload_len=payload_len, byte_offset=byte_offset,
+            n_ax=n_ax, n_el=n_el, flags=flags, reserved=reserved,
         )
 
     @classmethod
-    def unpack(cls, buf: bytes | bytearray | memoryview) -> "PacketHeader":
+    def unpack(cls, buf: bytes | bytearray | memoryview) -> "RfPktHdr":
         """Parse a complete datagram and check its length against the header."""
         h = cls.unpack_header(buf)
-        if len(buf) != HEADER_BYTES + h.payload_bytes:
+        if len(buf) != HEADER_BYTES + h.payload_len:
             raise PacketError(
                 f"datagram is {len(buf)} B, header declares "
-                f"{HEADER_BYTES + h.payload_bytes} B")
+                f"{HEADER_BYTES + h.payload_len} B")
         return h
 
     # -- derived ----------------------------------------------------------------
     @property
-    def row_bytes(self) -> int:
-        """Bytes in one sample-major depth row: ``n_el`` contiguous int16."""
-        return 2 * self.n_el
-
-    @property
     def total_bytes(self) -> int:
         """Size of the whole angle buffer, all rows."""
         return self.n_ax * self.row_bytes
+
+    @property
+    def row_bytes(self) -> int:
+        """Bytes in one sample-major depth row: ``n_el`` contiguous int16."""
+        return SAMPLE_BYTES * self.n_el
+
+    @property
+    def total_packets(self) -> int:
+        """``us::kPktPerAngle`` for this geometry."""
+        return packets_per_angle(self.n_ax, self.n_el)
 
     @property
     def sample_offset(self) -> int:
@@ -266,44 +294,37 @@ class PacketHeader:
     @property
     def n_samples(self) -> int:
         """Depth rows the payload touches (a partial row counts as one)."""
-        span = self.byte_in_row + self.payload_bytes
+        span = self.byte_in_row + self.payload_len
         return -(-span // self.row_bytes)
 
     @property
     def slab_index(self) -> int:
         """128-row slab containing the first payload byte (ring refill granularity)."""
-        return self.sample_offset // self.slab_rows
+        return self.sample_offset // SLAB_ROWS
 
     @property
     def is_last(self) -> bool:
-        return bool(self.flags & FLAG_LAST)
+        """Last datagram of this angle (``kFlagLastPkt``)."""
+        return bool(self.flags & FLAG_LAST_PKT)
 
     @property
-    def theta(self) -> float:
-        """Steering angle in radians, recovered from the Q2.21 pair."""
-        return math.atan2(self.sin_q21, self.cos_q21)
-
-    @property
-    def cos(self) -> float:
-        return self.cos_q21 / float(1 << 21)
-
-    @property
-    def sin(self) -> float:
-        return self.sin_q21 / float(1 << 21)
+    def is_frame_end(self) -> bool:
+        """Last angle of the frame (``kFlagFrameEnd``)."""
+        return bool(self.flags & FLAG_FRAME_END)
 
 
-def datagram(header: PacketHeader, payload: bytes | bytearray | memoryview) -> bytes:
+def datagram(header: RfPktHdr, payload: bytes | bytearray | memoryview) -> bytes:
     """Concatenate a header and its payload, checking the declared length."""
-    if len(payload) != header.payload_bytes:
+    if len(payload) != header.payload_len:
         raise PacketError(
-            f"payload is {len(payload)} B, header declares {header.payload_bytes} B")
+            f"payload is {len(payload)} B, header declares {header.payload_len} B")
     return header.pack() + bytes(payload)
 
 
 # -------------------------------------------------------------------- transmit
-def make_datagrams(samples, *, frame_id: int, angle_index: int, n_angles: int,
-                   theta: float, slab_rows: int = 128,
-                   max_payload: int = MAX_PAYLOAD_BYTES) -> list[bytes]:
+def make_datagrams(samples, *, frame_seq: int, angle: int, n_pw: int,
+                   max_payload: int = MAX_PAYLOAD_BYTES,
+                   frame_end: bool | None = None) -> list[bytes]:
     """Split one ``(n_ax, n_el)`` int16 angle into ready-to-send datagrams.
 
     The payload is the raw little-endian sample-major bytes, so reassembly is a
@@ -323,22 +344,30 @@ def make_datagrams(samples, *, frame_id: int, angle_index: int, n_angles: int,
         raise ValueError(f"empty angle {a.shape}")
     if a.dtype.byteorder not in ("<", "|"):
         a = a.astype(a.dtype.newbyteorder("<"))
+    if frame_end is None:
+        frame_end = angle == n_pw - 1
     raw = a.tobytes()
-    cos_q21, sin_q21 = angle_coeffs_q21(theta)
+    count = packets_per_angle(n_ax, n_el, max_payload)
 
     out: list[bytes] = []
     off = 0
+    index = 0
     while off < len(raw):
         n = min(max_payload, len(raw) - off)
-        last = off + n == len(raw)
-        h = PacketHeader(
-            frame_id=frame_id, angle_index=angle_index, n_angles=n_angles,
-            byte_offset=off, payload_bytes=n, n_el=n_el, n_ax=n_ax,
-            cos_q21=cos_q21, sin_q21=sin_q21, slab_rows=slab_rows,
-            flags=FLAG_LAST if last else 0,
+        last = index == count - 1
+        flags = 0
+        if last:
+            flags |= FLAG_LAST_PKT
+        if frame_end:
+            flags |= FLAG_FRAME_END
+        h = RfPktHdr(
+            frame_seq=frame_seq, angle=angle, n_pw=n_pw, pkt_index=index,
+            pkt_count=count, payload_len=n, byte_offset=off, n_ax=n_ax,
+            n_el=n_el, flags=flags,
         )
         out.append(h.pack() + raw[off:off + n])
         off += n
+        index += 1
     return out
 
 
@@ -382,7 +411,7 @@ class PacerStats:
 class FramePacer:
     """Absolute-deadline scheduler for angle slots at the 16-lane compute rate.
 
-    ``slot = frame_id * n_angles + angle_index`` and
+    ``slot = frame_seq * n_pw + angle`` and
     ``deadline = t0 + slot * angle_period_ns``. Because the deadline is computed
     from ``t0`` and never from "now + period", a late send costs one slot of
     jitter instead of shifting the whole stream. The last ``spin_ns`` of each
@@ -416,18 +445,18 @@ class FramePacer:
     def fps(self) -> float:
         return 1e9 / self.frame_period_ns
 
-    def slot_of(self, frame_id: int, angle_index: int = 0) -> int:
-        if not 0 <= angle_index < self.n_angles:
-            raise ValueError(f"angle_index {angle_index} outside 0..{self.n_angles - 1}")
-        return frame_id * self.n_angles + angle_index
+    def slot_of(self, frame_seq: int, angle: int = 0) -> int:
+        if not 0 <= angle < self.n_angles:
+            raise ValueError(f"angle {angle} outside 0..{self.n_angles - 1}")
+        return frame_seq * self.n_angles + angle
 
-    def wait_angle(self, frame_id: int, angle_index: int) -> int:
+    def wait_angle(self, frame_seq: int, angle: int) -> int:
         """Block until this angle's slot; return its lateness in ns."""
-        return self.wait_slot(self.slot_of(frame_id, angle_index))
+        return self.wait_slot(self.slot_of(frame_seq, angle))
 
-    def wait_frame(self, frame_id: int) -> int:
+    def wait_frame(self, frame_seq: int) -> int:
         """Block until the first slot of a frame; return its lateness in ns."""
-        return self.wait_slot(self.slot_of(frame_id, 0))
+        return self.wait_slot(self.slot_of(frame_seq, 0))
 
     def wait_slot(self, slot: int) -> int:
         if slot < self._next_slot:
@@ -448,40 +477,38 @@ class FramePacer:
         return late
 
 
-def send_frame(sock, address, samples, *, frame_id: int = 0, angles=None,
-               pacer: FramePacer | None = None, slab_rows: int = 128,
-               max_payload: int = MAX_PAYLOAD_BYTES,
-               burst: int | None = None, burst_gap_s: float = 0.0) -> int:
-    """Stream a ``(n_angles, n_ax, n_el)`` int16 frame; return bytes sent.
+def send_frame(sock, address, samples, *, frame_seq: int = 0, pacer=None,
+               max_payload: int = MAX_PAYLOAD_BYTES, burst: int | None = None,
+               burst_gap_s: float = 0.0) -> int:
+    """Stream a ``(n_pw, n_ax, n_el)`` int16 frame; return bytes sent.
 
-    Pacing is per angle, before the angle's datagrams leave, so the receiver sees
-    the same inter-angle spacing the fabric will. ``burst``/``burst_gap_s`` add a
+    ``N_pw`` is the angle count, and the packet header carries it: the receiver
+    checks it against ``us::kMaxAngles`` and its own frame slots. Pacing is per
+    angle, before the angle's datagrams leave, so the receiver sees the same
+    inter-angle spacing the fabric will. ``burst``/``burst_gap_s`` add a
     scheduling point every ``burst`` datagrams; the default of ``None`` sends at
     full line rate, which is what the HPS ``recvmmsg()`` path is sized for, while
-    a userspace reference receiver needs the gap to avoid overrunning a
-    212 KB socket buffer.
+    a userspace reference receiver needs the gap to avoid overrunning a socket
+    buffer.
     """
     a = np.asarray(samples)
     if a.ndim != 3:
-        raise ValueError(f"samples must be (n_angles, n_ax, n_el), got {a.shape}")
-    n_angles = a.shape[0]
-    if angles is None:
-        angles = np.zeros(n_angles, np.float64)
-    ang = np.asarray(angles, np.float64)
-    if ang.shape != (n_angles,):
-        raise ValueError(f"angles must be ({n_angles},), got {ang.shape}")
-    if pacer is not None and pacer.n_angles != n_angles:
+        raise ValueError(f"samples must be (n_pw, n_ax, n_el), got {a.shape}")
+    n_pw = a.shape[0]
+    if n_pw not in N_PW_MODES:
+        raise ValueError(f"N_pw must be one of {N_PW_MODES}, got {n_pw}")
+    if pacer is not None and pacer.n_angles != n_pw:
         raise ValueError(
-            f"pacer schedules {pacer.n_angles} angles, frame has {n_angles}")
+            f"pacer schedules {pacer.n_angles} angles, frame has {n_pw}")
     if burst is not None and burst < 1:
         raise ValueError(f"burst must be a positive datagram count, got {burst}")
     sent = 0
-    for i in range(n_angles):
+    for i in range(n_pw):
         if pacer is not None:
-            pacer.wait_angle(frame_id, i)
+            pacer.wait_angle(frame_seq, i)
         for k, dg in enumerate(make_datagrams(
-                a[i], frame_id=frame_id, angle_index=i, n_angles=n_angles,
-                theta=float(ang[i]), slab_rows=slab_rows, max_payload=max_payload)):
+                a[i], frame_seq=frame_seq, angle=i, n_pw=n_pw,
+                max_payload=max_payload)):
             sock.sendto(dg, address)
             sent += len(dg)
             if burst is not None and burst_gap_s > 0.0 and (k + 1) % burst == 0:
@@ -496,13 +523,11 @@ def send_frame(sock, address, samples, *, frame_id: int = 0, angles=None,
 class ReceivedAngle:
     """One reassembled angle, plus the evidence of how it arrived."""
 
-    frame_id: int
-    angle_index: int
-    n_angles: int
+    frame_seq: int
+    angle: int
+    n_pw: int
     n_el: int
     n_ax: int
-    cos_q21: int
-    sin_q21: int
     samples: np.ndarray                     # (n_ax, n_el) int16, sample-major
     datagrams: int = 0
     duplicates: int = 0
@@ -514,17 +539,13 @@ class ReceivedAngle:
         return not self.missing
 
     @property
-    def theta(self) -> float:
-        return math.atan2(self.sin_q21, self.cos_q21)
-
-    @property
     def bytes_missing(self) -> int:
         return sum(n for _, n in self.missing)
 
     def require_complete(self) -> "ReceivedAngle":
         if self.missing:
             raise IncompleteTransfer(
-                f"frame {self.frame_id} angle {self.angle_index}", self.missing)
+                f"frame {self.frame_seq} angle {self.angle}", self.missing)
         return self
 
 
@@ -532,26 +553,25 @@ class ReceivedAngle:
 class ReceivedFrame:
     """All angles of one frame, in angle order."""
 
-    frame_id: int
-    n_angles: int
-    angles: np.ndarray                      # (n_angles,) rad, from Q2.21
-    samples: np.ndarray                     # (n_angles, n_ax, n_el) int16
+    frame_seq: int
+    n_pw: int
+    samples: np.ndarray                     # (n_pw, n_ax, n_el) int16
     per_angle: list[ReceivedAngle]
 
     @property
     def complete(self) -> bool:
-        return len(self.per_angle) == self.n_angles and all(
+        return len(self.per_angle) == self.n_pw and all(
             a.complete for a in self.per_angle)
 
     @property
     def missing(self) -> dict[int, list[tuple[int, int]]]:
-        return {a.angle_index: a.missing for a in self.per_angle if a.missing}
+        return {a.angle: a.missing for a in self.per_angle if a.missing}
 
     @property
     def absent(self) -> list[int]:
         """Angle indices that never arrived at all."""
-        seen = {a.angle_index for a in self.per_angle}
-        return [i for i in range(self.n_angles) if i not in seen]
+        seen = {a.angle for a in self.per_angle}
+        return [i for i in range(self.n_pw) if i not in seen]
 
     @property
     def datagrams(self) -> int:
@@ -568,7 +588,7 @@ class ReceivedFrame:
     def require_complete(self) -> "ReceivedFrame":
         if self.absent:
             raise IncompleteTransfer(
-                f"frame {self.frame_id}: angle(s) {self.absent} never arrived", [])
+                f"frame {self.frame_seq}: angle(s) {self.absent} never arrived", [])
         for a in self.per_angle:
             a.require_complete()
         return self
@@ -584,7 +604,7 @@ class AngleAssembler:
     """
 
     def __init__(self) -> None:
-        self._header: PacketHeader | None = None
+        self._header: RfPktHdr | None = None
         self._buf: bytearray | None = None
         self._spans: list[tuple[int, int]] = []
         self._covered = 0
@@ -594,7 +614,7 @@ class AngleAssembler:
         self.out_of_order = 0
 
     @property
-    def header(self) -> PacketHeader | None:
+    def header(self) -> RfPktHdr | None:
         return self._header
 
     @property
@@ -624,26 +644,25 @@ class AngleAssembler:
             gaps.append((pos, self.total_bytes - pos))
         return gaps
 
-    def add(self, header: PacketHeader,
-            payload: bytes | bytearray | memoryview) -> PacketHeader:
-        if len(payload) != header.payload_bytes:
+    def add(self, header: RfPktHdr,
+            payload: bytes | bytearray | memoryview) -> RfPktHdr:
+        if len(payload) != header.payload_len:
             raise PacketError(
                 f"payload is {len(payload)} B, header declares "
-                f"{header.payload_bytes} B")
+                f"{header.payload_len} B")
         if self._header is None:
             self._header = header
             self._buf = bytearray(header.total_bytes)
         else:
             ref = self._header
-            for name in ("frame_id", "angle_index", "n_angles", "n_el", "n_ax",
-                         "cos_q21", "sin_q21", "slab_rows"):
+            for name in ("frame_seq", "angle", "n_pw", "n_el", "n_ax"):
                 if getattr(header, name) != getattr(ref, name):
                     raise PacketError(
                         f"{name} {getattr(header, name)} does not match "
                         f"{getattr(ref, name)} for this angle")
         assert self._buf is not None
         start = header.byte_offset
-        end = start + header.payload_bytes
+        end = start + header.payload_len
         self._buf[start:end] = payload
         if start >= self._high_water:
             # In-order and never seen: no overlap is possible, so the common path
@@ -652,11 +671,11 @@ class AngleAssembler:
                 self._spans[-1] = (self._spans[-1][0], end)
             else:
                 self._spans.append((start, end))
-            self._covered += header.payload_bytes
+            self._covered += header.payload_len
         else:
             overlap = sum(max(0, min(e, end) - max(s, start))
                           for s, e in self._spans)
-            if overlap == header.payload_bytes:
+            if overlap == header.payload_len:
                 self.duplicates += 1
             else:
                 self.out_of_order += 1
@@ -673,8 +692,8 @@ class AngleAssembler:
         h = self._header
         samples = np.frombuffer(bytes(self._buf), dtype=np.dtype("<i2"))
         return ReceivedAngle(
-            frame_id=h.frame_id, angle_index=h.angle_index, n_angles=h.n_angles,
-            n_el=h.n_el, n_ax=h.n_ax, cos_q21=h.cos_q21, sin_q21=h.sin_q21,
+            frame_seq=h.frame_seq, angle=h.angle, n_pw=h.n_pw,
+            n_el=h.n_el, n_ax=h.n_ax,
             samples=samples.reshape(h.n_ax, h.n_el).astype(np.int16, copy=True),
             datagrams=self.datagrams, duplicates=self.duplicates,
             out_of_order=self.out_of_order, missing=self.missing,
@@ -733,8 +752,8 @@ class ProbeReceiver:
         data, _ = self._sock.recvfrom(65535)
         return data
 
-    def recv_angle(self, *, frame_id: int | None = None,
-                   angle_index: int | None = None,
+    def recv_angle(self, *, frame_seq: int | None = None,
+                   angle: int | None = None,
                    timeout: float | None = None) -> ReceivedAngle:
         """Collect one angle's datagrams, ignoring other frames/angles.
 
@@ -752,27 +771,27 @@ class ProbeReceiver:
                 dg = self.recv_datagram()
             except socket.timeout:
                 continue
-            h = PacketHeader.unpack(dg)
-            if frame_id is not None and h.frame_id != frame_id:
+            h = RfPktHdr.unpack(dg)
+            if frame_seq is not None and h.frame_seq != frame_seq:
                 continue
-            if angle_index is not None and h.angle_index != angle_index:
+            if angle is not None and h.angle != angle:
                 continue
             asm.add(h, dg[HEADER_BYTES:])
         return asm.result()
 
-    def recv_frame(self, *, frame_id: int | None = None,
+    def recv_frame(self, *, frame_seq: int | None = None,
                    timeout: float | None = None) -> ReceivedFrame:
-        """Collect every angle of one frame, keyed by (frame_id, angle_index)."""
+        """Collect every angle of one frame, keyed by (frame_seq, angle)."""
         deadline = time.monotonic() + (self.timeout if timeout is None else timeout)
         asm: dict[tuple[int, int], AngleAssembler] = {}
-        want_frame = frame_id
-        n_angles = 0
+        want_frame = frame_seq
+        n_pw = 0
         while True:
             if asm:
                 complete = (
-                    n_angles > 0
+                    n_pw > 0
                     and all((want_frame, i) in asm and asm[(want_frame, i)].complete
-                            for i in range(n_angles))
+                            for i in range(n_pw))
                 )
                 if complete:
                     break
@@ -784,23 +803,23 @@ class ProbeReceiver:
                 dg = self.recv_datagram()
             except socket.timeout:
                 continue
-            h = PacketHeader.unpack(dg)
-            if want_frame is not None and h.frame_id != want_frame:
+            h = RfPktHdr.unpack(dg)
+            if want_frame is not None and h.frame_seq != want_frame:
                 continue
             if want_frame is None:
-                want_frame = h.frame_id
-            if n_angles == 0:
-                n_angles = h.n_angles
-            elif h.n_angles != n_angles and h.frame_id == want_frame:
+                want_frame = h.frame_seq
+            if n_pw == 0:
+                n_pw = h.n_pw
+            elif h.n_pw != n_pw and h.frame_seq == want_frame:
                 raise PacketError(
-                    f"frame {h.frame_id}: n_angles changed {n_angles} -> {h.n_angles}")
-            asm.setdefault((h.frame_id, h.angle_index), AngleAssembler()).add(
+                    f"frame {h.frame_seq}: n_pw changed {n_pw} -> {h.n_pw}")
+            asm.setdefault((h.frame_seq, h.angle), AngleAssembler()).add(
                 h, dg[HEADER_BYTES:])
 
-        if want_frame is None or n_angles == 0:
-            raise IncompleteTransfer(f"frame {frame_id}: no datagrams arrived", [])
+        if want_frame is None or n_pw == 0:
+            raise IncompleteTransfer(f"frame {frame_seq}: no datagrams arrived", [])
         parts: list[ReceivedAngle] = []
-        for i in range(n_angles):
+        for i in range(n_pw):
             a = asm.get((want_frame, i))
             if a is not None:
                 parts.append(a.result())
@@ -808,17 +827,15 @@ class ProbeReceiver:
             raise IncompleteTransfer(f"frame {want_frame}: no datagrams arrived", [])
         n_el = parts[0].n_el
         n_ax = parts[0].n_ax
-        samples = np.zeros((n_angles, n_ax, n_el), np.int16)
-        angles = np.zeros(n_angles, np.float64)
+        samples = np.zeros((n_pw, n_ax, n_el), np.int16)
         for p in parts:
             if p.n_el != n_el or p.n_ax != n_ax:
                 raise PacketError(
-                    f"frame {want_frame} angle {p.angle_index} is "
+                    f"frame {want_frame} angle {p.angle} is "
                     f"({p.n_ax}, {p.n_el}), expected ({n_ax}, {n_el})")
-            samples[p.angle_index] = p.samples
-            angles[p.angle_index] = p.theta
-        return ReceivedFrame(frame_id=want_frame, n_angles=n_angles, angles=angles,
-                             samples=samples, per_angle=parts)
+            samples[p.angle] = p.samples
+        return ReceivedFrame(frame_seq=want_frame, n_pw=n_pw, samples=samples,
+                             per_angle=parts)
 
 
 # ------------------------------------------------------------------ self-test
@@ -827,24 +844,30 @@ def _loopback_self_test(n_angles: int, frame: int = 0) -> int:
     from host import ref_fixed as fx
     from host.dataset import Dataset, open_zea
 
+    carotid = Path("data/tue_carotid/7_long_bifur_R_0000.hdf5")
     picmus = Path("data/picmus/contrast_speckle_expe_dataset_rf.hdf5")
-    want = _MODE_ANGLES_DEG[n_angles]
-    if picmus.exists():
+    mode_deg = {1: (0.0,), 3: (-3.6, 0.0, 3.6), 5: (-7.2, -3.6, 0.0, 3.6, 7.2)}
+    want = mode_deg[n_angles]
+    if carotid.exists():
+        ds = open_zea(carotid, frame=frame).slice_samples(N_AX)
+        near = lambda deg: int(np.argmin(np.abs(np.degrees(ds.angles) - deg)))  # noqa: E731
+        ds = ds.select_angles([near(d) for d in want])
+        source = f"{carotid.name} frame {frame}"
+    elif picmus.exists():
         ds = open_zea(picmus, frame=frame)
         near = lambda deg: int(np.argmin(np.abs(np.degrees(ds.angles) - deg)))  # noqa: E731
-        ds = ds.select_angles([near(d) for d in want]).slice_samples(1792)
+        ds = ds.select_angles([near(d) for d in want]).slice_samples(N_AX)
         source = picmus.name
     else:
         rng = np.random.default_rng(20261118)
-        n_el = 128
         ds = Dataset(
             name="synthetic-probe", probe="synthetic", fs=31.25e6, fc=7.8125e6,
             c=1540.0,
-            element_x=(np.arange(n_el) - (n_el - 1) / 2) * 0.3e-3,
+            element_x=(np.arange(N_EL) - (N_EL - 1) / 2) * 0.3e-3,
             angles=np.radians(want),
-            t0_delays=np.zeros((n_angles, n_el)),
+            t0_delays=np.zeros((n_angles, N_EL)),
             initial_times=np.zeros(n_angles),
-            samples=rng.integers(-20000, 20000, (n_angles, 1792, n_el), dtype=np.int16),
+            samples=rng.integers(-20000, 20000, (n_angles, N_AX, N_EL), dtype=np.int16),
         )
         source = "synthetic"
     rf = fx.quantize_rf_int16(ds.samples)
@@ -853,7 +876,7 @@ def _loopback_self_test(n_angles: int, frame: int = 0) -> int:
         box: dict[str, ReceivedFrame] = {}
 
         def run() -> None:
-            box["frame"] = rx.recv_frame(frame_id=frame, timeout=10.0)
+            box["frame"] = rx.recv_frame(frame_seq=frame, timeout=10.0)
 
         worker = threading.Thread(target=run, daemon=True)
         worker.start()
@@ -861,8 +884,7 @@ def _loopback_self_test(n_angles: int, frame: int = 0) -> int:
             tx.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 8 << 20)
             pacer = FramePacer(n_angles)
             t0 = time.perf_counter()
-            sent = send_frame(tx, rx.address, rf, frame_id=frame,
-                              angles=ds.angles, pacer=pacer,
+            sent = send_frame(tx, rx.address, rf, frame_seq=frame, pacer=pacer,
                               burst=32, burst_gap_s=2e-4)
             elapsed = time.perf_counter() - t0
         worker.join(timeout=15.0)
@@ -874,8 +896,8 @@ def _loopback_self_test(n_angles: int, frame: int = 0) -> int:
     identical = np.array_equal(got.samples, rf)
     st = pacer.stats
     print(f"source            {source}: {ds.n_ang} angles x {ds.n_ax} x {ds.n_el} int16")
-    print(f"datagrams         {got.datagrams} ({got.datagrams // n_angles} per angle), "
-          f"{sent} B on the wire")
+    print(f"datagrams         {got.datagrams} ({got.datagrams // n_angles} per angle, "
+          f"{DATAGRAMS_PER_ANGLE} expected), {sent} B on the wire")
     print(f"pacing            {pacer.fps:.2f} FPS target, {elapsed * 1e3:.1f} ms for "
           f"{st.slots} slots; lateness mean {st.mean_late_ns / 1e6:.2f} ms, "
           f"max {st.max_late_ns / 1e6:.2f} ms, overruns {st.overruns}")
@@ -901,9 +923,14 @@ def main(argv: list[str]) -> int:
     args = ap.parse_args(argv[1:])
     if args.self_test:
         return _loopback_self_test(args.angles)
+    print(f"wire format       RfPktHdr v{VERSION}, {HEADER_BYTES} B header + "
+          f"{MAX_PAYLOAD_BYTES} B payload = {UDP_PAYLOAD_MAX} B UDP")
+    print(f"angle             {N_AX} x {N_EL} int16 = {ANGLE_BYTES} B -> "
+          f"{DATAGRAMS_PER_ANGLE} datagrams")
     for mode in N_PW_MODES:
         print(f"N_pw={mode}: {n_pw_fps(mode):.2f} FPS, "
-              f"{mode * ANGLE_PERIOD_NS / 1e6:.2f} ms per frame")
+              f"{mode * ANGLE_PERIOD_NS / 1e6:.2f} ms per frame, "
+              f"{mode * DATAGRAMS_PER_ANGLE} datagrams per frame")
     return 0
 
 

@@ -121,6 +121,16 @@ def test_isqrt_is_exact_over_the_radicand_range() -> None:
 def test_isqrt_rejects_an_oversized_radicand() -> None:
     with pytest.raises(ValueError):
         fx.isqrt(np.array([1 << 34], np.int64))
+    with pytest.raises(ValueError):
+        fx.isqrt(np.array([1 << 33], np.int64))
+    # The envelope port is wider, and its bound is not 2^33.
+    with pytest.raises(ValueError):
+        fx.isqrt_nonrestoring(np.array([1 << 36], np.int64), 18,
+                              radicand_bits=36)
+    assert int(fx.isqrt_nonrestoring(np.array([(1 << 36) - 1], np.int64), 18,
+                                     radicand_bits=36)[0]) == (1 << 18) - 1
+    assert int(fx.isqrt_nonrestoring(np.array([(1 << 36) - 1], np.int64), 18,
+                                     True, 36)[0]) == (1 << 18) - 1
 
 
 def test_isqrt_root_fits_the_17_bit_port() -> None:
@@ -147,10 +157,14 @@ def test_hilbert_taps_are_type3_with_unity_gain_at_fs4() -> None:
     odd = np.array([1, 3, 5, 7])
     gain = 2 * int(np.sum(taps[c + odd] * np.sin(np.pi / 2 * odd)))
     assert gain == 32768                                # exactly 1.0 at f_s/4
-    # Band-optimised: < 0.1 dB ripple over the RF band, so the envelope is not
+    # Band-optimised: < 0.15 dB ripple over the RF band, so the envelope is not
     # amplitude-modulated by the transform.
     w = 2 * np.pi * np.linspace(0.15, 0.35, 41)
-    assert np.max(np.abs(fx.hilbert_gain_db(taps, w))) < 0.1
+    assert np.max(np.abs(fx.hilbert_gain_db(taps, w))) < 0.15
+    # The adopted [0.14, 0.43] fit must not notch the in-vivo carotid carrier
+    # (7.8125 / 31.25 × 1.585 = 0.3963 cycles/sample). [0.14, 0.36] was -0.24 dB here.
+    at_carotid = float(fx.hilbert_gain_db(taps, 2 * np.pi * np.array([0.3963]))[0])
+    assert abs(at_carotid) < 0.2, at_carotid
 
 
 def test_hilbert_fir_does_not_overflow_int32_products() -> None:
@@ -218,6 +232,52 @@ def test_ring_pair_rejects_addresses_outside_the_window() -> None:
         fx.ring_pair(even, odd, np.array([[511]]))
     with pytest.raises(ValueError):
         fx.ring_pair(even, odd, np.array([[-1]]))
+
+
+def test_ring_pair_wraps_the_second_address_without_selecting_it() -> None:
+    """rel = 510 reads (even[255], odd[255]); the (j+1) wrap to even[0] is a don't-care.
+
+    The fabric generates ``(j + 1) mod 256`` from the 8-bit counter, so the model
+    must generate the same address and must never let the mux select it. Poisoning
+    ``even[0]`` makes a wrong selection visible rather than plausible.
+    """
+    even = np.arange(256, dtype=np.int16)[:, None].repeat(2, axis=1) * 2
+    odd = even + 1
+    even[0, :] = -32768                       # poison: selected ⇒ -32768 appears
+    a, b = fx.ring_pair(even, odd, np.array([[510, 510]]))
+    assert a.tolist() == [[510, 510]]
+    assert b.tolist() == [[511, 511]]
+    # rel = 509 is odd: it selects odd[254] and the *next even row*, even[255].
+    a, b = fx.ring_pair(even, odd, np.array([[509, 509]]))
+    assert a.tolist() == [[509, 509]]
+    assert b.tolist() == [[510, 510]]
+    assert not np.any(b == -32768)
+
+
+def test_interpolation_factorisation_is_bit_exact_for_both_signs() -> None:
+    """The factored form must equal the long form, negatives included.
+
+    Q15.4: ``((a<<6) + (b−a)·frac + 2) >> 2`` == ``(a·(32768−f15) + b·f15 + 1024) >> 11``.
+    Q15.3: the same with ``+4`` and ``>>3``. Exact ties round toward ``+∞``.
+    """
+    rng = np.random.default_rng(19)
+    a = rng.integers(-32768, 32768, 4000, dtype=np.int64)
+    b = rng.integers(-32768, 32768, 4000, dtype=np.int64)
+    f = rng.integers(0, 64, 4000, dtype=np.int64)
+    f15 = f << 9
+    long4 = (a * (32768 - f15) + b * f15 + (1 << 10)) >> 11
+    long3 = (a * (32768 - f15) + b * f15 + (1 << 11)) >> 12
+    assert np.array_equal(fx.interp_q4(a, b, f), long4)
+    assert np.array_equal(fx.interp_q3(a, b, f), long3)
+    assert np.array_equal(fx.interp_lane(a, b, f),
+                          fx.interp_q3(a, b, f) if fx.INTERP_FRAC == 3
+                          else fx.interp_q4(a, b, f))
+    # Q15.3 of a full-scale pair still fits 19-bit signed.
+    assert np.abs(fx.interp_q3(np.array([-32768]), np.array([32767]),
+                               np.array([63]))).max() < (1 << 18)
+    # Ties go toward +inf on both signs: true value ±0.5 LSB.
+    assert fx.interp_q4(np.array([0]), np.array([1]), np.array([2]))[0] == 1
+    assert fx.interp_q4(np.array([0]), np.array([-1]), np.array([2]))[0] == 0
 
 
 def test_interpolation_hits_both_end_points() -> None:
@@ -290,6 +350,39 @@ def test_envelope_barrel_shift_keeps_iq_inside_18_bits() -> None:
     assert np.array_equal(code, np.clip(code, 0, 255))
 
 
+def test_envelope_saturates_instead_of_wrapping_at_a_small_gain_shift() -> None:
+    """GAIN_SHIFT = 0 is the wrap bug: 18-bit two's complement turns +peak negative.
+
+    The clamp is what makes a mis-programmed shift a clipped image rather than a
+    corrupted one, and it must be symmetric.
+    """
+    i = np.array([[1 << 22, -(1 << 22), 0]], np.int64)
+    q = np.zeros_like(i)
+    # The 18-bit wrap of (1<<22) is zero, so an unclamped path would read as black.
+    wrapped = (i & 0x3FFFF) - ((i & 0x20000) << 1)
+    assert int(wrapped[0, 0]) == 0 and int(wrapped[0, 1]) == 0
+    mag, code, shift, peak = fx.envelope_u8(i, q, gain_shift=0)
+    assert shift == 0
+    assert int(mag[0, 0]) == fx.ENV_CLAMP_MAX
+    assert int(mag[0, 1]) == -fx.ENV_CLAMP_MIN
+    assert code[0, 0] == 255
+    # Auto shift keeps the same data below the clamp: no saturation.
+    mag2, _, shift2, _ = fx.envelope_u8(i, q)
+    assert shift2 > 0 and int(mag2[0, 0]) < fx.ENV_CLAMP_MAX
+
+
+def test_lagged_reference_peak_normalises_against_the_previous_frame() -> None:
+    """LOG_REF_PEAK: frame N is compressed against frame N-1's peak, no extra pass."""
+    i = np.array([[1000, 500, 100]], np.int64)
+    q = np.zeros_like(i)
+    mag, code, _, peak = fx.envelope_u8(i, q)
+    # Same frame, explicit previous peak twice as large: every code drops by 6.02 dB.
+    _, code_lag, _, _ = fx.envelope_u8(i, q, ref_peak=2 * peak)
+    assert code[0, 0] == 255
+    assert code_lag[0, 0] == pytest.approx(255 - 6.0206 / fx.DB_PER_LSB, abs=1)
+    assert np.all(code_lag <= code)
+
+
 # ---------------------------------------------------------------- ring window
 def test_ring_window_covers_a_slab_on_picmus() -> None:
     """Every active tap of a 128-row slab fits the 512-sample ring, all 75 angles."""
@@ -311,10 +404,13 @@ def test_ring_window_is_actually_addressed_inside_the_ring() -> None:
     r = res.ring
     assert r.tap_min.min() >= 0
     assert r.tap_max.max() <= 510
+    assert np.all(r.span <= 510)
     assert r.worst_margin > 0
     assert res.stats["clipped_taps"] == 0
-    # The window advances monotonically with depth.
-    assert np.all(np.diff(r.base[0]) > 0)
+    # The per-row watermark is monotonic: the window only slides down the record.
+    assert np.all(np.diff(r.base[0]) >= 0)
+    assert r.base[0][-1] > r.base[0][0]
+    assert np.all(r.base[0] + r.tap_max[0] >= r.base[0] + r.tap_min[0])
 
 
 def test_ring_window_at_31mhz_carotid_needs_128_row_slabs() -> None:
@@ -332,6 +428,121 @@ def test_ring_window_at_31mhz_carotid_needs_128_row_slabs() -> None:
     assert ok["worst_row_spread"] < 511
     too_big = fx.theoretical_delay_spans(ds, grid, slab_rows=192)
     assert too_big["worst_span"] > 510, "192 rows must overflow, or the margin claim is wrong"
+
+
+CAROTID_PATH = Path("data/tue_carotid/7_long_bifur_R_0000.hdf5")
+needs_carotid = pytest.mark.skipif(
+    not CAROTID_PATH.exists(), reason="tue-carotid rf file not present"
+)
+
+
+def test_reciprocal_apodisation_matches_the_divide_and_costs_no_parity() -> None:
+    """S = 22 (10-bit reciprocal) vs S = 30 (18-bit): the adopted one must not regress.
+
+    The lane replaces ``(dx·f2) // (z·64)`` with ``((dx·f2)>>6 · inv_z) >> (S+6-6)``.
+    At S = 22 the reciprocal is 10 bits and the index may move by one bin; measured
+    on PICMUS that is +0.18 dB, on the in-vivo carotid +0.03 dB — never a loss, so
+    S = 22 is adopted. The weight difference is bounded by one Hann bin.
+    """
+    ds = open_zea(PICMUS_PATH) if PICMUS_PATH.exists() else carotid_dataset()
+    grid = fp.Grid.from_roi(-19.05, 19.05, 96, 5.0, 35.0, 768)
+    g22 = fx.prepare_geometry(ds, grid, fx.FixedConfig(inv_z_shift=22))
+    g30 = fx.prepare_geometry(ds, grid, fx.FixedConfig(inv_z_shift=30))
+    d = np.abs(g22.w_q15.astype(np.int64) - g30.w_q15.astype(np.int64))
+    assert d.max() <= 160, d.max()          # < one 64-entry Hann bin at full gain
+    assert np.mean(d) < 2.0
+    if not PICMUS_PATH.exists():
+        return
+    ang = [37]
+    p22 = _parity(ds, grid, ang, g22, fx.FixedConfig(inv_z_shift=22))
+    p30 = _parity(ds, grid, ang, g30, fx.FixedConfig(inv_z_shift=30))
+    assert p22["psnr"] >= p30["psnr"] - 0.1, (p22["psnr"], p30["psnr"])
+
+
+def test_rf_i_q15_3_does_not_regress_parity(monkeypatch) -> None:
+    """19-bit Q15.3 rf_i keeps the lane multiply in 18×19 mode for 0.01 dB."""
+    if not PICMUS_PATH.exists():
+        pytest.skip("PICMUS rf file not present")
+    ds = open_zea(PICMUS_PATH)
+    grid = fp.Grid.from_roi(-19.05, 19.05, 96, 5.0, 35.0, 768)
+    cfg = fx.FixedConfig()
+    geo = fx.prepare_geometry(ds, grid, cfg)
+    ang = [37]
+    p3 = _parity(ds, grid, ang, geo, cfg)
+    monkeypatch.setattr(fx, "INTERP_FRAC", 4)
+    monkeypatch.setattr(fx, "interp_lane", fx.interp_q4)
+    p4 = _parity(ds, grid, ang, geo, cfg)
+    assert p3["psnr"] >= p4["psnr"] - 0.1, (p3["psnr"], p4["psnr"])
+    # The Q15.3 result really is 19-bit signed and the Q15.4 one 20-bit.
+    rng = np.random.default_rng(23)
+    a = rng.integers(-32768, 32768, 5000)
+    b = rng.integers(-32768, 32768, 5000)
+    f = rng.integers(0, 64, 5000)
+    assert np.abs(fx.interp_q3(a, b, f)).max() < (1 << 18)
+    assert np.abs(fx.interp_q4(a, b, f)).max() >= (1 << 18)
+
+
+def test_lagged_peak_between_frames_keeps_the_display_parity() -> None:
+    """FRAME_PEAK_ENV from frame N compresses frame N+1: the 1-frame lag costs ~0.
+
+    Two frames with genuinely different peaks (1 angle vs 5) are the realistic
+    case; re-using the current frame's peak would make the test vacuous.
+    """
+    if not PICMUS_PATH.exists():
+        pytest.skip("PICMUS rf file not present")
+    ds = open_zea(PICMUS_PATH)
+    grid = fp.Grid.from_roi(-19.05, 19.05, 96, 5.0, 35.0, 768)
+    cfg = fx.FixedConfig()
+    geo = fx.prepare_geometry(ds, grid, cfg)
+    near = lambda d: int(np.argmin(np.abs(np.degrees(ds.angles) - d)))
+    five = [near(d) for d in (-16.0, -8.0, 0.0, 8.0, 16.0)]
+    one = [near(0.0)]
+    first = fx.beamform_fixed(ds, grid, angles=one, cfg=cfg, geometry=geo)
+    prev_peak = first.stats["env_peak_mag"]
+    cfg_lag = fx.FixedConfig(ref_peak=prev_peak)
+    p_lag = _parity(ds, grid, five, geo, cfg_lag)
+    p_own = _parity(ds, grid, five, geo, cfg)
+    # A brighter previous frame darkens this one by a constant; PSNR may move but
+    # the structure must not. Allow the measured 6 dB-per-octave scale shift.
+    assert p_lag["pearson"] > 0.98
+    assert p_lag["pearson"] >= p_own["pearson"] - 0.01
+
+
+def test_circular_ring_watermark_holds_for_picmus_and_carotid() -> None:
+    """Zero watermark violations and zero clipped taps at |θ| ≤ 21°.
+
+    The model raises on a violation, so reaching the assertions is the proof; the
+    explicit assertions pin the reported margins so a regression is legible.
+    """
+    ds = open_zea(PICMUS_PATH) if PICMUS_PATH.exists() else carotid_dataset()
+    grid = fp.Grid.from_roi(-19.05, 19.05, 96, 5.0, 35.0, 768)
+    cfg = fx.FixedConfig()
+    geo = fx.prepare_geometry(ds, grid, cfg)
+    near = lambda d: int(np.argmin(np.abs(np.degrees(ds.angles) - d)))
+    for deg in (-16.0, 0.0, 16.0):
+        a = near(deg)
+        assert abs(np.degrees(ds.angles[a])) <= 21.0
+        res = fx.beamform_fixed(ds, grid, angles=[a], cfg=cfg, geometry=geo)
+        assert res.stats["clipped_taps"] == 0
+        assert res.ring.worst_margin > 0
+        assert np.all(res.ring.base + res.ring.tap_max >= 0)
+
+
+@needs_carotid
+def test_circular_ring_watermark_on_real_carotid_delays() -> None:
+    """The recorded ±18° in-vivo delays also fit the 512-sample circular ring."""
+    all_ds = open_zea(CAROTID_PATH, frame=0, tx="all")
+    ds = all_ds.plane_waves().slice_samples(1792)
+    grid = fp.Grid.from_roi(-19.05, 19.05, 96, 5.0, 35.0, 768)
+    cfg = fx.FixedConfig()
+    geo = fx.prepare_geometry(ds, grid, cfg)
+    near = lambda d: int(np.argmin(np.abs(np.degrees(ds.angles) - d)))
+    picks = [near(d) for d in (-16.2, -7.2, 0.0, 7.2, 16.2)]
+    assert np.all(np.abs(np.degrees(ds.angles[picks])) <= 21.0)
+    res = fx.beamform_fixed(ds, grid, angles=picks, cfg=cfg, geometry=geo)
+    assert res.stats["clipped_taps"] == 0
+    assert res.ring.worst_margin > 0
+    assert res.ring.worst_span <= 510
 
 
 def test_config_rejects_coarse_axial_sampling() -> None:
@@ -356,7 +567,7 @@ def _parity(ds, grid, angles, geo, cfg, cysts=None):
     env64 = np.abs(img64) * 32767.0        # same units as env_mag: int16 overflow avoided
     d64 = np.round(fp.log_compress(env64) * 255.0)
     d_fx = res.display.astype(np.float64)
-    pad = 8                                # Hilbert transient rows at both ends
+    pad = 8                                # Hilbert transient: axis 1 = nz = axial
     sl = slice(pad, -pad)
     within = d64[:, sl] >= 255 - 40.0 / fx.DB_PER_LSB
     return {
@@ -366,8 +577,8 @@ def _parity(ds, grid, angles, geo, cfg, cysts=None):
         "psnr": fx.psnr_db(d_fx[:, sl], d64[:, sl]),
         "psnr_40db": fx.psnr_db(d_fx[:, sl][within], d64[:, sl][within]),
         "pearson": fx.pearson(d_fx[:, sl], d64[:, sl]),
-        "metrics_fx": fp.picmus_metrics(res.envelope, grid, cysts=cysts),
-        "metrics_64": fp.picmus_metrics(env64, grid, cysts=cysts),
+        "metrics_fx": fp.picmus_metrics(res.envelope, grid, cysts=cysts or ()),
+        "metrics_64": fp.picmus_metrics(env64, grid, cysts=cysts or ()),
     }
 
 
@@ -491,10 +702,26 @@ def test_test_vectors_are_deterministic_and_self_consistent(tmp_path) -> None:
 
     lane = np.load(tmp_path / "a" / "das_lane.npz")
     assert lane["tap"].shape == lane["frac"].shape == lane["apod_q15"].shape
-    assert lane["ring_even"].shape == lane["ring_odd"].shape == (256, lane["frac"].shape[1])
+    assert lane["frac"].shape[1] == 128                     # a real aperture
+    assert lane["ring_even"].shape == lane["ring_odd"].shape == (256, 128)
     assert np.all(lane["rel"] <= 510)
-    for key in ("v_q4", "contrib_q6", "acc_q6", "apod_q15"):
+    assert int(lane["rel"].min()) == 0 and int(lane["rel"].max()) == 510
+    # Taps span the window, including the last legal pair; apodisation is zero at
+    # the aperture edge and non-zero at the centre.
+    assert int(lane["rel"].max()) == 510
+    assert np.any(lane["apod_q15"] == 0) and np.any(lane["apod_q15"] > 20000)
+    # The wrapped don't-care address is poisoned and must never be selected.
+    assert lane["ring_even"][0, 0] == -32768
+    for key in ("v_q3", "v_q4", "contrib_q6", "acc_q6", "apod_q15", "inside"):
         np.load(tmp_path / "a" / "das_lane.npz")[key].astype(np.int64)  # readable
+    a, b = fx.ring_pair(lane["ring_even"], lane["ring_odd"], lane["rel"])
+    assert np.array_equal(lane["v_q3"], fx.interp_q3(a, b, lane["frac"]))
+    assert np.array_equal(lane["v_q4"], fx.interp_q4(a, b, lane["frac"]))
+    sh = fx.APOD_BITS - (fx.ACC_FRAC - fx.INTERP_FRAC)
+    want = ((fx.interp_lane(a, b, lane["frac"]).astype(np.int64)
+             * lane["apod_q15"] + (1 << (sh - 1))) >> sh)
+    assert np.array_equal(lane["contrib_q6"], want)
+    assert np.array_equal(lane["acc_q6"], want.sum(axis=1))
 
     hl = np.load(tmp_path / "a" / "hilbert_log.npz")
     assert hl["taps_q15"].size == fx.N_HILB

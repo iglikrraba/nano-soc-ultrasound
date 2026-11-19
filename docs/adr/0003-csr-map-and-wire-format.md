@@ -63,31 +63,37 @@ the single W1C register and is the only one whose read and write meanings differ
 | `0x00C` | `IRQ_STATUS` | **W1C** | `FRAME_DONE_CORE1` (GIC 72), `FRAME_DONE_CORE0` (GIC 73), `ERROR` |
 | `0x010` | `IRQ_ENABLE` | RW | Same bit assignment as `IRQ_STATUS` |
 | `0x014` | `N_PW` | RW | Compounding depth, ∈ {1, 3, 5}; anything else is a bug |
-| `0x018` | `FRAME_SEQ` | RO | Completed compounded frames, free-running |
+| `0x018` | `FRAME_SEQ` | RO | Snapshot of `FRAME_COUNT` for the frame in `PIXEL_POOL` |
 | `0x01C` | `ANGLE_SEQ` | RO | Angle index in flight |
-| `0x020`–`0x033` | `ANGLE_TABLE` | RW | 5 × u32: steer angle **θ in Q1.15 radians** |
+| `0x020`–`0x033` | `ANGLE_TABLE` | RW | 5 × u32: steer angle **θ in Q1.15 radians** (kept for logging/back-compat) |
+| `0x034` | — | — | Reserved, reads 0 (closes the 4-byte gap before `GAIN_SHIFT`) |
 | `0x038` | `GAIN_SHIFT` | RW | Envelope pre-`sqrt` barrel shift (0–31) |
 | `0x03C` | `LOG_MODE` | RW | 0 = 0.235 dB/LSB, 1 = 0.47 dB/LSB |
 | `0x040` | `LATERAL` | RO | 256 |
 | `0x044` | `DEPTH` | RO | 768 |
 | `0x048` | `ELEMENTS` | RO | 128 |
 | `0x04C` | `SAMPLES` | RO | **1,792** (`n_ax`) |
-| `0x050` | `RF_POOL` | RW | Physical base of the RF pool (F2S_0 source) |
+| `0x050` | `RF_POOL` | RW | Base of the RF bank for the **next** frame (F2S_0 source), latched at frame start |
 | `0x054` | `ACC_POOL` | RW | Physical base of the int32 accumulator (F2S_1/F2S_2) |
-| `0x058` | `PIXEL_POOL` | RW | Physical base of the uint8 pixel frame (F2S_2) |
-| `0x05C` | `FRAME_COUNT` | RO | Monotonic frame counter (driver telemetry) |
+| `0x058` | `PIXEL_POOL` | RW | Base of the PIX bank for the **next** frame (F2S_2), latched at frame start |
+| `0x05C` | `FRAME_COUNT` | RO | Monotonic count of completed compounded frames |
 | `0x060` | `DROP_COUNT` | RW | Host-ingest drops reported by software for the last frame |
 | `0x064` | `SCRATCH` | RW | Liveness / W1C probe, no datapath meaning |
-| `0x068`–`0x0FF` | — | — | Reserved; reads 0, writes ignored |
+| `0x068`–`0x06F` | — | — | Reserved; reads 0 |
+| `0x070`–`0x097` | `ANGLE_COS_SIN` | RW | 10 × int32 **Q2.21**: `cos[0], sin[0] … cos[4], sin[4]` |
+| `0x098` | `LOG_REF_PEAK` | RW | Reference envelope peak for `log2(m/peak)`, Q0; 0 = in-frame peak (debug) |
+| `0x09C` | `FRAME_PEAK_ENV` | RO | Peak envelope of the frame just completed, Q0 (18-bit) |
+| `0x0A0`–`0x0FF` | — | — | Reserved; reads 0, writes ignored |
 
-The angle table holds the *angle*, not its cosine: θ is a Q1.15 radian value
-(±1.0 rad, comfortably wider than the ±16° sweep) because that is what the UAPI
-and the driver already program, and because a 16-bit angle is exact enough that
-the fabric can derive `cosθ`/`sinθ` at the ratified **Q2.21** with no loss that
-matters — one Q1.15 LSB is 3·10⁻⁵ rad, i.e. 0.004 samples of transmit delay at
-1,000 samples. The Q2.21 restriction in `cpcw-datapath.md` applies to the
-coefficients the delay engine *multiplies with*, not to the register that carries
-the angle.
+The angle table holds the *angle* (Q1.15 radians, ±1.0 rad) **and** the coefficient
+pair the delay engine actually multiplies with, in **Q2.21**. The fabric does **not**
+derive `cosθ`/`sinθ`: a Q1.15 coefficient is 3·10⁻⁵ rad coarse, i.e. 0.03 samples of
+transmit delay at 1,000 samples, which was measured as a −0.011 sample range bias. The
+kernel computes the pair in integer CORDIC (`sw/include/us_angle_q21.h`, no kernel
+floating point) and enforces the **`|θ| <= 21.0°`** bound the geometry closes over
+(`±21°` is the widest steering whose slab span still fits the 512-sample ring). The
+Q1.15 `ANGLE_TABLE` stays for logging and for a fabric that still wants to recompute
+the pair itself.
 
 `IRQ_STATUS` bit 0 is `f2h_irq0[0]` → GIC 72 → CPU1 (Core 1), bit 1 is
 `f2h_irq0[1]` → GIC 73 → CPU0 (Linux). GIC IDs 72/73 are SPIs 40/41 (ID = 32 +
@@ -108,21 +114,53 @@ The fabric slice is `n_ax = 1,792` samples per channel per angle
 
 The pools live in **one 8 MiB `no-map` carve-out at `0x3F000000`**
 (`US_POOL_SPAN = 0x00800000`), which is inside the 1 GiB DDR3 the MPU sees from
-`0x00000000`. 8 MiB rather than the minimum 3.2 MiB keeps the carve-out a power
+`0x00000000`. 8 MiB rather than the minimum 5.27 MiB (two RF banks, the
+accumulator, two pixel banks and the Core 1 tables) keeps the carve-out a power
 of two so it can be described, aligned and (if ever needed) mapped with a single
 1 MiB section; the cost is address space, not bandwidth. The layout is fixed:
 
 | Offset | Size | Use |
 | --- | --- | --- |
-| `0x000000` | `0x230000` (2,293,760 B) | RF, 5 angles × 1,792 × 128 int16, sample-major |
-| `0x230000` | `0x0C0000` (786,432 B) | int32 accumulator, 256 × 768 Q28.4 |
-| `0x2F0000` | `0x030000` (196,608 B) | uint8 pixel frame, 256 × 768, 0.235 dB/LSB |
-| `0x320000` | `0x004000` (16 KiB) | Core 1 L1 translation table, 16 KiB aligned |
-| `0x324000` | `0x000400` (1 KiB) | Core 1 L2 table for the top 1 MiB |
-| `0x330000` | `0x001000` (4 KiB) | `struct core1_shared` telemetry |
-| `0x331000`–`0x7FFFFF` | — | unused, inside the carve-out |
+| `0x000000` | `0x230000` (2,293,760 B) | **RF_A**, 5 angles × 1,792 × 128 int16, sample-major |
+| `0x230000` | `0x230000` (2,293,760 B) | **RF_B**, second RF bank, same geometry |
+| `0x460000` | `0x0C0000` (786,432 B) | int32 accumulator, 256 × 768 Q28.4 |
+| `0x520000` | `0x030000` (196,608 B) | **PIX_A**, uint8 pixel frame, 256 × 768, 0.235 dB/LSB |
+| `0x550000` | `0x030000` (196,608 B) | **PIX_B**, second pixel bank |
+| `0x580000` | `0x004000` (16 KiB) | Core 1 L1 translation table, 16 KiB aligned |
+| `0x584000` | `0x000400` (1 KiB) | Core 1 L2 table for the top 1 MiB |
+| `0x585000` | `0x001000` (4 KiB) | `struct core1_shared` telemetry |
+| `0x586000`–`0x7FFFFF` | — | unused, inside the carve-out |
 
-The pools are `no-map` and are never reached through `dma_alloc_coherent()`:
+`US_POOL_RF_BANK_BYTES` and `US_POOL_PIX_BANK_BYTES` are the bank strides; a bank
+is selected by **`FRAME_SEQ & 1`** (`US_BANK_FROM_FRAME_SEQ`), never by an ad-hoc
+pointer. The accumulator is not banked: the fabric overwrites it angle by angle
+and the host never reads it concurrently with a frame.
+
+#### 2.1 Double buffering and the frame-boundary latch
+
+`RF_POOL` and `PIXEL_POOL` name the bank for the **next** frame, not the one in
+flight. The fabric samples all three pool registers (RF, ACC, PIX) at **frame
+start** and uses that snapshot for the whole frame. That makes the bank switch
+atomic with respect to a frame: a register write can never tear a frame that has
+already begun, and it takes effect at the next frame boundary.
+
+Software drives the pair in lockstep:
+
+- The kernel programs bank 0 (`RF_A`/`PIX_A`) on `START`, then flips to bank 1
+  and back on every `FRAME_DONE` (`0x3F000000` / `0x3F230000`, and
+  `0x3F520000` / `0x3F550000`). `ACC_POOL` stays at `0x3F460000`.
+- User space fills the RF bank for frame `n + 1` while the fabric reads the bank
+  for frame `n`, and reads the PIX bank for frame `n` (completed) while the
+  fabric writes the bank for frame `n + 1`.
+- `FRAME_SEQ` is the frame whose pixels are in PIX bank `FRAME_SEQ & 1`.
+  `US_IOCTL_WAIT_FRAME` therefore gives the consumer both the sequence number
+  and, implicitly, which PIX window to read.
+
+The fabric must not begin a new frame before the driver's post-`FRAME_DONE`
+pool write lands. `SINGLE_SHOT` exists for that gate; the per-frame `BVALID`
+barrier (ADR-0002 #3) is what makes `FRAME_DONE` a safe point to flip.
+
+#### 2.2 `no-map` and cache behaviour
 the fabric is a bus master with no coherency with the A9s (ADR-0002 #2), so they
 are mapped write-combining in the kernel and in user space and non-cacheable on
 Core 1. There are no `dma_sync_*()` calls anywhere, by construction.
@@ -141,20 +179,28 @@ slice as the fabric or the RF pool offsets shift by 64 KiB per angle.
 | --- | --- |
 | `struct us_frame_info` | 24 B (`frame_seq`, `n_pw`, `angle_mask`, `drops`, `timestamp_ns`) |
 | `struct us_stats` | 48 B (six u64 counters) |
-| `struct us_angle` | 8 B (`int16_t theta_q15` + reserved) |
+| `struct us_angle` | 8 B (`int32_t theta_q21` + reserved) |
 | `struct us_info` | 64 B, 8-byte aligned, `samples = 1792` |
-| ioctl magic | `'B'`, commands 1–12, no gaps |
+| ioctl magic | `'B'`, commands 1–13, no gaps |
 | mmap window | **4 MiB** (`0x400000`), one selector per arena |
+| mmap selectors | `0x000000` RF_A, `0x400000` RF_B, `0x800000` ACC, `0xC00000` PIX_A/PIX_B |
+| `struct us_info` extras | `rf_bank_stride`, `pixel_bank_stride`, `n_banks = 2` |
 
-mmap selectors are `0x000000` (RF), `0x400000` (accumulator), `0x800000` (pixel
-frame). A selector must be a multiple of the window size, because the driver
-selects the arena with `offset & ~(US_MMAP_WINDOW_SIZE - 1)`; `0x200000` would
-therefore alias the RF window instead of the accumulator. The window is 4 MiB,
-not 2 MiB, because the five-angle RF arena is 2,240 KiB: a 2 MiB window cannot
-hold a full multi-angle frame and would have silently truncated to four angles.
-The accumulator (768 KiB) and the pixel frame (192 KiB) are far smaller; they
+Each selector is a multiple of the window size, because the driver selects the
+arena with `offset & ~(US_MMAP_WINDOW_SIZE - 1)`; `0x200000` would therefore
+alias the RF_A window instead of selecting RF_B. The window is 4 MiB, not
+2 MiB, because one RF bank is 2,240 KiB: a 2 MiB window cannot hold a full
+multi-angle frame and would have silently truncated to four angles. The
+accumulator (768 KiB) and the pixel banks (192 KiB each) are far smaller; they
 keep their own windows so that user space cannot map one arena at another's
 offset by accident.
+
+`PIX_B` is deliberately **not** window-aligned: `US_MMAP_PIXEL_B` is
+`0xC30000`, inside the PIX window. The mask maps it to `0xC00000` and the
+relative offset becomes `US_POOL_PIX_B_OFFSET - US_POOL_PIX_A_OFFSET`, so the
+caller can map either pixel bank directly while PIX_A and PIX_B remain
+contiguous. Every other selector must stay window-aligned; `uapi_abi_test`
+asserts both properties.
 
 ### 4. Host wire format
 
@@ -270,3 +316,61 @@ datagram, so a mislabelled angle cannot land in another angle's slot.
 - The 32-byte header, its exact field offsets and the coverage mask are
   implemented in `sw/hps/app/udp_ingest.hpp`/`.cpp` and exercised by
   `sw/hps/app/udp_ingest_test.cpp` over a real loopback socket.
+
+## Amendment — 2026-11-19: Q2.21 coefficients, lagged peak, `F2S_2` ordering
+
+`US_CSR_VERSION` moves to **`0x020000`** (major 2, minor 0, patch 0). This is a major
+bump on purpose: a driver written against version 1 writes only `ANGLE_TABLE` in Q1.15
+and the fabric now multiplies with `ANGLE_COS_SIN` in Q2.21. The version register is
+the handshake that makes that a refusal rather than a wrong image.
+
+1. **`ANGLE_COS_SIN` replaces fabric CORDIC.** Core 0 (and Core 1) write ten `int32`
+   Q2.21 values at `0x070`–`0x097`: `cosθ_a` at `0x070 + 8a`, `sinθ_a` at
+   `0x074 + 8a`. The bound `|θ| <= 21.0°` is enforced in the kernel
+   (`theta_q15` in `[-12011, +12011]`); it is the widest steering whose active-tap
+   span still fits the 512-sample ring. The conversion is integer CORDIC in
+   `sw/include/us_angle_q21.h` — no floating point in the kernel — and is unit-tested
+   against the host model.
+
+2. **`LOG_REF_PEAK` / `FRAME_PEAK_ENV` (1-frame lagged normalisation).** A single-pass
+   `log2(m/peak)` is not causal: the frame peak is known only after the last pixel.
+   The locked option is to keep `PIXEL_POOL` at **192 KiB `uint8`** and add two
+   registers rather than a second DDR3 pass or a 16-bit pool:
+   - `FRAME_PEAK_ENV` (RO, `0x09C`) latches the envelope peak of the frame just
+     completed.
+   - `LOG_REF_PEAK` (RW, `0x098`) is the peak the fabric compresses the *next* frame
+     against. The driver writes the previous `FRAME_PEAK_ENV` on `FRAME_DONE`
+     (`auto_peak=1`, the default), or user space sets it explicitly with
+     `US_IOCTL_SET_LOG_REF` (command 13).
+   `LOG_REF_PEAK = 0` means "use this frame's own peak" and exists for debug/single
+   frame captures only. Measured parity with the lagged peak is unchanged (Δ +0.00 dB
+   on PICMUS and carotid).
+
+3. **`FRAME_SEQ` vs `FRAME_COUNT`.** They were documented as the same counter. They are
+   now distinct: `FRAME_COUNT` is the free-running monotonic count of completed frames
+   (driver telemetry), while `FRAME_SEQ` is the **snapshot of it belonging to the
+   frame currently in `PIXEL_POOL`**, so it stays stable while software reads the pool.
+   In an error-free stream `FRAME_SEQ` equals the latest completed frame's index;
+   `FRAME_COUNT - FRAME_SEQ` is the number of frames completed since that one.
+
+4. **`F2S_2` carries two streams, in order.** The port writes int32 `ACC_POOL` during
+   angles 1…K−1 (16-beat bursts) and `uint8 PIXEL_POOL` on the final angle (256 B per
+   row = two 16-beat bursts). The contract:
+   1. the write engine is drained at every stream switch — the next `AWVALID`/`WVALID`
+      waits for the previous burst's `BVALID`, so the two streams never interleave;
+   2. angle *a+1* issues no `F2S_1` read until every `ACC_POOL` write of angle *a* has
+      returned its final `BRESP` (the `BVALID` barrier; `WLAST` is not completion);
+   3. the final angle issues no pixel write until its last `F2S_1` read has returned
+      `RLAST` and no ACC write is outstanding;
+   4. `FRAME_DONE_CORE1`/`_CORE0` assert only after the final `PIXEL_POOL` `BVALID`.
+   This is a scheduling rule, not a bandwidth one: both streams already fit, but the
+   ordering is what makes the barrier meaningful when two burst lengths share a port.
+
+5. **`struct us_angle` keeps its 8-byte size** but `theta_q15` becomes
+   **`theta_q21`** (Q2.21 radians, `int32`). The ioctl numbers are unchanged, and
+   `US_IOCTL_SET_LOG_REF` is added as command 13, so the range becomes 1–13 with no
+   gaps. The Q2.21 angle is what makes the Q2.21 coefficient meaningful: a Q1.15
+   angle is 3.05e-5 rad, i.e. 0.03 samples of delay at 1,000 samples — twice the
+   1/64-sample lattice — so deriving a 24-bit coefficient from it would have bought
+   nothing. At Q2.21 the angle contributes 5e-4 sample, and the CORDIC adds <1.2 LSB
+   (measured worst case 5.5e-7 rad over ±21°).

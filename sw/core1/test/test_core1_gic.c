@@ -204,6 +204,12 @@ static void test_ack_eoi(void)
 	/* The whole value goes back, CPU-ID included: writing only the ID is a
 	 * common GICv2 bug that can end the wrong interrupt. */
 	CHECK(gicc32()[GICC_EOIR / 4] == iar);
+
+	/* The return is the raw IAR, not a pre-masked ID. The caller masks, and
+	 * 1023 is the spurious value it must ignore. */
+	gicc32()[GICC_IAR / 4] = US_GIC_ID_SPURIOUS;
+	CHECK(core1_gic_ack(&gic) == US_GIC_ID_SPURIOUS);
+	CHECK((core1_gic_ack(&gic) & 0x3FFu) == US_GIC_ID_SPURIOUS);
 }
 
 int main(void)

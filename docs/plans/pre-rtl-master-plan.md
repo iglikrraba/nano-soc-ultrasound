@@ -1,0 +1,66 @@
+# Master Engineering Plan: nano-soc-ultrasound Pre-RTL & Integration Fixes
+
+**Agent Execution Constraint (Ground Truth):** Follow the authority order:
+`Measurement > host/ref_fixed.py > host/ref_fp64.py > docs/architecture/cpcw-datapath.md + ADR-0002 + ADR-0003 > AGENTS.md / comments`.
+1. Prove the bug before fixing it — write/run a failing test before patching.
+2. Interface changes require updating `docs/adr/` and `docs/architecture/` before landing code.
+3. End every session by updating `docs/PROJECT_STATE.md` and `docs/journal/YYYY-MM-DD.md`.
+
+## Phase 0 — Branch Merges & Build Verification ([BLOCKER])
+- [x] 0.1 Merge `feat/sw-sync-and-cross` (`1f9817a`) into `main` (`3531525`), verify `C16.10` (`4 MiB` window + shifted selectors), remove `kSamples` rewrite in `test_probe.py` (`C16.15`).
+- [x] 0.2 Merge `feat/rtl-sqrt-pipe` (`0d4d7dd`) into `main` (`ROOT_BITS=18`, `ENV_LATENCY=19`).
+- [x] 0.3 Verify ARM Cross-Builds & NEON Baseline (`sw/core1` ELF = 20.3 KB `< 0xFFFFFCC0`, `us_beamformer.ko` = 231 KB, `.dtbo` = 1.1 KB verified in Step 1; complete `sw/hps/app`, `cpwc_neon.arm`, and `qemu-arm` NEON execution with newly installed `g++-arm-linux-gnueabihf` + `qemu-user`).
+
+## Phase 1 — Architecture & Documentation Fixes
+- [x] 1.1 Fix Lane Throughput Semantics (`AGENTS.md` #4, `ADR-0002` Decision 2, `D10.3`, `D16.2`): 16 parallel lanes, 1 channel/lane/clock, 16-to-1 tree emits 1 pixel every 8 clocks (`12.5 Mpix/s -> 15.73 ms/angle`), `sqrt_pipe` `LATENCY = ROOT_BITS + 1 = 18` (`LAG = 17`).
+- [x] 1.2 Replace Stale 5-Multiplier List (`AGENTS.md` #4, `cpcw-datapath.md`, `ADR-0002`, `D10.4`, `D16.4`): remove `d·fs/c`; document exact `5CSEMA4` DSP modes (`18×18/18×19` [2/blk], `18×25`, `20×24`/`27×27` [1/blk]), per-lane vs. shared multipliers, and `row_apod` optimization.
+- [x] 1.3 Standardize Fixed-Point Q-Format Labels, Bit Widths & Rounding Contract (`D8`, `C3`, `C16.5`, `cpcw-datapath.md`, RTL Invariant #9): unified sign-bit convention; `dx` 17b signed `Q10.6`, `|dx|` 16b `UQ10.6`, `r²` 33b `UQ21.12`, `r` 17b `UQ11.6`, `tx` 18b `Q11.6`, `env_pow` 36b `[35:0]`, `env_mag` 18b `[17:0]`; specify two's-complement arithmetic-shift rounding toward `+∞` + `interp_q4` `+0.125 LSB` tie bias.
+- [x] 1.4 Fix Remaining Document Contradictions & Arithmetic Errors: `256 B = 32 beats = two 16-beat bursts` (`D2.4`); `tx_delay_offset` watermark prose (`D2.3`); ROI vs. record `sqrt` bounds (`D8.1`); parity axis (`C2`); `ref_fp64.py` docstring (`C16.16`); `111.67 MB/s` (`D12.1`); `447.6 / 450 / 472.3` ring spans (`D7.2`); `ADR-0002` Context inline strike (`D16.14`); `-0.13% / +8.19% / +16.51%` margins (`D6`); `-49 dB` code `46.5` / `2–7` codes (`C17`); `60,376` FF limit (`D3`/`D10.5`); `KEY0`/`KEY[0]`, `FRAME_SEQ`/`FRAME_COUNT`, `0x034` gap, `1.875 MiB` `udp_ingest.cpp` comment.
+
+## Phase 2 — Fixed-Point, Mathematical & Signal-Processing Fixes
+- [x] 2.1 Eliminate Fabric CORDIC & `Q1.15` Angle Error (`§15.2` vs `§15.4`, `D14`): Core 0/1 writes `Q2.21` `ANGLE_COS_SIN[0..9]` (`10 × int32`) at `0x070..0x097` (preserving `0x038..0x064`), enforce `|θ| <= 21.0°`.
+- [x] 2.2 Specify Hardware Apodisation `/(z * 64)` & `z_gain` Realization: per-row `inv_z` (`S=22` vs `S=30`) + 768-entry row table (`~4 M10Ks`).
+- [x] 2.3 Factor `interp_q4` (`((a<<6)+(b-a)*frac+2)>>2`), resolve `rf_i * w'` (`19b Q15.3` vs `20×16` DSP), precompute `row_apod[0..63]` per row into M10K shadow LUTs (-8 DSPs).
+- [x] 2.4 Fix `sqrt_pipe.vhd` rounding overflow at `2^(2N)-1`, parameterize `isqrt()` radicand guard (`33` DAS / `36` env), clean `edges` duplicate (`fc164b8`).
+- [x] 2.5 Add explicit symmetric saturation clamp (`[-131072, +131071]`) to `env_pre` and require `GAIN_SHIFT >= 5` for full-scale safety.
+- [x] 2.6 Resolve Single-Pass `log2(m/peak)` Causality (Locked Option B): add `LOG_REF_PEAK` (`0x098`) + `FRAME_PEAK_ENV` (`0x09C`) CSRs for 1-frame lagged peak normalization; keep Core 1 tracking on pre-log `ACC_POOL`/envelope.
+- [x] 2.7 Address Spatial Hilbert Frequency Mismatch (`0.3963 cyc/px`): test re-fitting 15-tap Type-III LS passband `[0.14, 0.43]` at 0 extra hardware cost vs. `[0.14, 0.36]`.
+
+## Phase 3 — Ring Buffer, CSR & RTL Datapath Architecture
+- [x] 3.1 Fix Cross-Slab Prefetch Impossibility & Circular `k[8:0]` / `(j+1) mod 256` Wrap (Locked Option A): two-sided monotonic per-row watermark `floor(row_max[z]) + 1 <= write_k <= floor(row_min[z]) + 511`, remove `j+1` clamp, enforce `|θ| <= 21.0°`; expand `das_lane` exported vectors (`C16.7`) to 128 channels.
+- [ ] 3.2 Prevent VHDL `0 * 'X' = 'X'` Poisoning on Inactive Taps (gate `inside='0'` taps before mult/accum + initialize ring M10Ks).
+- [ ] 3.3 Partition Hilbert Line Buffer (16 row banks or 8+8 Even/Odd parity banks + `x[n+7]` bypass) & add 7-row flush (`+14,336` clocks).
+- [ ] 3.4 Enforce MLAB Lane Delays (~32 MLABs) & Pre-`sqrt` Pipeline Registers (`dx²+z²`, DSP MREG/PREG).
+- [ ] 3.5 Execute Mandatory Pre-RTL Quartus `5CSEMA4U23C6` Skeleton Fit Gate (`16× sqrt_pipe` + DSPs + MLABs + ring/Hann M10Ks + Qsys HPS bridges, `<= 15,880` ALMs, `<= 60,376` FFs, 100 MHz `WNS >= 0`, `WHS >= 0`).
+
+## Phase 4 — HPS-FPGA, DDR3 Pools, U-Boot, Core 1 Boot, GIC, DT & UDP Ingest
+- [ ] 4.1 Double-Buffer `RF_POOL` (`RF_A/B`) and `PIXEL_POOL` (`PIX_A/B`) inside `8 MiB` `0x3F000000` carve-out with non-aliasing `mmap` selectors (`4 MiB` window or `8 MiB` window) & atomic CSR frame latching.
+- [ ] 4.2 Enforce `F2S_0` two 16-beat bursts/row, `F2S_2` `ACC_POOL`->`PIXEL_POOL` `BVALID` barriers, and `FRAME_DONE` IRQ only after final `PIXEL_POOL` `BVALID`.
+- [ ] 4.3 Specify U-Boot `.rbf` + `APPLYCFG` (from OCRAM while DDR3 idle) + `FPGAPORTRST` sequence, direct `clk_100` bridges, native `altera_pll`, and `pll_locked`-gated reset.
+- [ ] 4.4 Fix Core 1 Boot Live-Fetch Race & BootROM `0x0` Remap Bug (Locked Option B: `0xFFFFFE00` U-Boot `WFE` stub + `DSB` + `CORE1_GO_MAGIC` + `SEV` + `ICIALLU; DSB; ISB`, stack strictly `< 0xFFFFFCC0`).
+- [ ] 4.5 Fix Linux Device Tree Overlay (`&ocram` disabled, `ocram-ecc` disabled, `cpu@1` disabled / `maxcpus=1`, `0x3F000000` 8 MiB `no-map`, EMAC1 `0xFF702000`, `f2h_irq0[0..1]` `<0 40 4>` / `<0 41 4>`).
+- [x] 4.6 Harden Core 1 GIC Driver (`dsb` before `EOIR`, raw `IAR` contract in `core1_gic.h`); verify Core 0 ownership of `GICD_ICFGR4` / `ITARGETSR18` on hardware.
+- [x] 4.7 Fix `udp_ingest.cpp` `C16.1`/`C16.9`/`C16.11` (`13/13` tests passing; `sysctl net.core.rmem_max >= 4194304` + `SCHED_FIFO` target rootfs hardening pending hardware bring-up).
+
+## Step 2 evidence (2026-11-19)
+
+| Check | Result |
+| --- | --- |
+| 0.3 `sw/hps/app` | cross-builds with `CXX=arm-linux-gnueabihf-g++`; ARM ELF32, `PASS uapi_abi` under `qemu-arm` |
+| 0.3 `neon_baseline` | `make arm` → `cpwc_neon.arm`; `cpwc_neon_test.arm` under `qemu-arm`: **10/10 PASS**, checksum `48df73abf7c806f0` |
+| 0.3 NEON parity | ARM NEON checksum == x86-64 scalar checksum (bit-identical) |
+| 0.3 driver | `us_beamformer.ko` 239,068 B; `.dtbo` 1,127 B |
+| 1.1 lane semantics | 16 lanes × 1 channel/clock, 1 pixel / 8 clocks → 12.5 Mpix/s, 15.73 ms/angle; `LATENCY=18`, `LAG=17` in AGENTS, ADR-0002 A3, datapath |
+| 1.2 DSP | 5 per-lane multiplies = 2.5 blocks/lane = 40/84; +2 shared 18×25, +4 Hilbert, +1 envelope = 47/84, 37 free |
+| 1.3 Q formats | `dx` 17b Q10.6, `|dx|` 16b UQ10.6, `r²` 33b UQ21.12, `r` 17b UQ11.6, `tx` 18b Q11.6, `env_pow` 36b, `env_mag` 18b; rounding ties→+∞ documented and tested |
+| 1.4 contradictions | 32 beats/two bursts, 111.67 MB/s, −0.13/+8.19/+16.51 %, 60,376 FF, 0x034 closed, FRAME_SEQ/FRAME_COUNT split, parity axis = axial, docstring fixed, 21° bound |
+| 2.1 angles | Q2.21 `ANGLE_COS_SIN` @0x070..0x097; integer CORDIC (worst 5.5e-7 rad); `|θ|≤21.0°` rejected not clamped |
+| 2.2 `inv_z` | `S=22` adopted: 10-bit reciprocal, <1 index bin, parity **+0.18 dB** PICMUS / **+0.03 dB** carotid |
+| 2.3 `row_apod` / `interp` | `row_apod` bit-exact, −8 blocks; factored interp bit-exact incl. negatives; `rf_i` Q15.3 loses **0.01 dB**, −8 blocks |
+| 2.5 saturation | `env_pre` clamped `[-131072,+131071]`; wrap at `GAIN_SHIFT=0` proved then removed; `GAIN_SHIFT>=5` documented |
+| 2.6 lagged peak | `LOG_REF_PEAK` 0x098 + `FRAME_PEAK_ENV` 0x09C; driver auto re-arm; parity Δ **+0.00 dB** |
+| 2.7 Hilbert | `[0.14,0.43]` adopted: carotid **39.19 → 39.83 dB**, PICMUS −0.08 dB, gain@0.3963 **−0.240 → +0.143 dB** |
+| 3.1 ring | `(j+1) mod 256`; watermark `floor(row_max)+1 ≤ write_k ≤ floor(row_min)+511`; 0 violations PICMUS + carotid; ±21° span 508.7/510 |
+| 4.2 `F2S_2` spec | dual-stream order specified (ADR-0003 §5, datapath, AGENTS #3); RTL enforcement is still open |
+| C16.7 vectors | `das_lane` 8 × 128, rel 0…510, poisoned `even[0]`, apod 0 edges, negative RF |
+| regression | `uv run pytest` **106 passed**; `sim/sqrt_pipe` 6/6; `sim/smoke` 3/3; `make -C sw/hps/app check` PASS |

@@ -17,6 +17,8 @@
 
 #include <arpa/inet.h>
 #include <netinet/in.h>
+#include <pthread.h>
+#include <sched.h>
 #include <sys/socket.h>
 #include <unistd.h>
 
@@ -69,6 +71,17 @@ struct SendPlan {
 	bool duplicate_first_angle = false;
 	/* Skip frame sequence numbers, to simulate whole missing frames. */
 	std::vector<int> skip_frames;
+	/* Send every datagram with payload_len = 0: a pkt_index-complete
+	 * stream that carries no bytes at all. */
+	bool zero_payload = false;
+	/* Send every datagram with byte_offset = index * kRfDataMax + 2:
+	 * every index arrives, but not at the bytes it claims. */
+	bool wrong_offset = false;
+	/* First frame_seq emitted. Lets a test start at UINT32_MAX and wrap. */
+	uint32_t frame_base = 0;
+	/* Receive-side deadline. Cases that must publish nothing use a short
+	 * one; a clean multi-frame burst keeps the generous default. */
+	int timeout_ms = 8000;
 	/* Pause between datagrams, microseconds. 20 us gives the receiver time to
 	 * drain the 319-datagram (470 KiB) angle, so a clean run measures the
 	 * ingest path rather than the kernel's drop policy. At 5 angles that is
@@ -111,7 +124,8 @@ public:
 		std::vector<uint8_t> pkt(us::kUdpPayloadMax + 64);
 
 		for (int f = 0; f < plan.frames; ++f) {
-			uint32_t frame_seq = static_cast<uint32_t>(f);
+			uint32_t frame_seq =
+				plan.frame_base + static_cast<uint32_t>(f);
 			bool skip = false;
 
 			for (int s : plan.skip_frames)
@@ -147,22 +161,34 @@ public:
 					h.pkt_index = static_cast<uint16_t>(idx);
 					h.pkt_count = static_cast<uint16_t>(
 						us::kPktPerAngle);
-					h.byte_offset = static_cast<uint32_t>(
-						idx * us::kRfDataMax);
-					h.payload_len = static_cast<uint16_t>(
-						std::min(us::kRfDataMax,
-							 us::kRfBytesPerAngle -
-								 h.byte_offset));
+					const size_t data_offset =
+						idx * us::kRfDataMax;
+					const size_t data_len = std::min(
+						us::kRfDataMax,
+						us::kRfBytesPerAngle -
+							data_offset);
+					h.byte_offset = plan.wrong_offset ?
+								static_cast<uint32_t>(
+									data_offset +
+									2u) :
+								static_cast<uint32_t>(
+									data_offset);
+					h.payload_len = plan.zero_payload ?
+								0u :
+								static_cast<uint16_t>(
+									data_len);
 					h.n_ax = us::kSamples;
 					h.n_el = us::kElements;
 
 					size_t len = us::kRfHdrLen + h.payload_len;
 					std::memcpy(pkt.data(), &h,
 						    sizeof(h));
-					std::memcpy(pkt.data() + us::kRfHdrLen,
-						    angle_buf.data() +
-							    h.byte_offset,
-						    h.payload_len);
+					if (h.payload_len)
+						std::memcpy(pkt.data() +
+								    us::kRfHdrLen,
+							    angle_buf.data() +
+								    data_offset,
+							    h.payload_len);
 
 					us::rf_hdr_hton(
 						reinterpret_cast<us::RfPktHdr *>(
@@ -188,6 +214,19 @@ public:
 				}
 			}
 		}
+	}
+
+	/* One hand-built datagram, for the validation and poll-count cases. */
+	void send_datagram(const us::RfPktHdr &h, const uint8_t *payload,
+			   size_t len)
+	{
+		std::vector<uint8_t> pkt(us::kRfHdrLen + len);
+
+		std::memcpy(pkt.data(), &h, sizeof(h));
+		if (len)
+			std::memcpy(pkt.data() + us::kRfHdrLen, payload, len);
+		us::rf_hdr_hton(reinterpret_cast<us::RfPktHdr *>(pkt.data()));
+		send_one(pkt.data(), pkt.size());
 	}
 
 private:
@@ -227,11 +266,14 @@ struct Captured {
 	bool copy_valid = false;
 	std::vector<uint8_t> bytes;	/* concatenated per-angle RF, sample-major */
 	std::vector<uint32_t> missing;
+	std::vector<const void *> slot_data;	/* what the callback handed out */
 };
 
-/* Run one sender plan against one receiver and return what the callback saw. */
+/* Run one sender plan against one receiver and return what the callback saw.
+ * When rf_a/rf_b are non-null the receiver is attached to that fake arena. */
 std::vector<Captured> run_case(const SendPlan &plan, us::UdpRfReceiver::Stats *out,
-			       int rcvbuf = 8 << 20, int batch = 32)
+			       int rcvbuf = 8 << 20, int batch = 32,
+			       uint8_t *rf_a = nullptr, uint8_t *rf_b = nullptr)
 {
 	us::UdpRfReceiver rx;
 	us::UdpRfReceiver::Config cfg;
@@ -248,6 +290,8 @@ std::vector<Captured> run_case(const SendPlan &plan, us::UdpRfReceiver::Stats *o
 		g_failures++;
 		return {};
 	}
+	if (rf_a && rf_b)
+		rx.attach_arena(rf_a, rf_b);
 
 	std::vector<Captured> got;
 	std::mutex mu;
@@ -264,6 +308,7 @@ std::vector<Captured> run_case(const SendPlan &plan, us::UdpRfReceiver::Stats *o
 			if (!f.slot[a].complete)
 				c.complete = false;
 			c.missing.push_back(f.slot[a].missing);
+			c.slot_data.push_back(f.slot[a].data);
 			std::memcpy(c.bytes.data() + a * us::kRfBytesPerAngle,
 				    f.slot[a].data, us::kRfBytesPerAngle);
 		}
@@ -294,8 +339,8 @@ std::vector<Captured> run_case(const SendPlan &plan, us::UdpRfReceiver::Stats *o
 	/* The receiver is the thread under test, so it runs here and the sender
 	 * runs in the background. Stop when the sender is finished and every
 	 * frame has been published, or after a generous deadline. */
-	auto deadline =
-		std::chrono::steady_clock::now() + std::chrono::seconds(8);
+	auto deadline = std::chrono::steady_clock::now() +
+			std::chrono::milliseconds(plan.timeout_ms);
 	size_t expected_published = static_cast<size_t>(plan.frames) -
 				    plan.skip_frames.size();
 
@@ -339,6 +384,135 @@ void test_wire_constants()
 	/* "sample-major" means one depth slice is 128 contiguous int16 = 256 B,
 	 * which is 16 AXI beats at 64 bit - the property F2S_0 relies on. */
 	CHECK_EQ(us::kElements * sizeof(int16_t), 256u);
+}
+
+void test_zero_length_datagrams_do_not_complete()
+{
+	/* A stream can name all 319 indices and still carry no RF. Index
+	 * completeness is not byte completeness; this angle must never publish. */
+	SendPlan plan;
+	plan.frames = 1;
+	plan.n_pw = 1;
+	plan.zero_payload = true;
+	plan.timeout_ms = 400;
+
+	us::UdpRfReceiver::Stats st {};
+	auto got = run_case(plan, &st);
+
+	CHECK_EQ(got.size(), 0u);
+	CHECK_EQ(st.angles_complete, 0u);
+	CHECK_EQ(st.frames_complete, 0u);
+	CHECK_EQ(st.packets, 0u);
+	CHECK_EQ(st.payload_bytes, 0u);
+	CHECK_EQ(st.bad, us::kPktPerAngle);
+}
+
+void test_wrong_byte_offset_does_not_complete()
+{
+	/* Every pkt_index arrives, but every datagram claims offset 0: the
+	 * indices are a lie about coverage, so the angle must not publish. */
+	SendPlan plan;
+	plan.frames = 1;
+	plan.n_pw = 1;
+	plan.wrong_offset = true;
+	plan.timeout_ms = 400;
+
+	us::UdpRfReceiver::Stats st {};
+	auto got = run_case(plan, &st);
+
+	CHECK_EQ(got.size(), 0u);
+	CHECK_EQ(st.angles_complete, 0u);
+	CHECK_EQ(st.frames_complete, 0u);
+	CHECK_EQ(st.packets, 0u);
+	CHECK_EQ(st.bad, us::kPktPerAngle);
+}
+
+void test_poll_once_counts_only_accepted()
+{
+	/* poll_once() documents "datagrams accepted"; a rejected one is not an
+	 * accepted one. Send one good and one malformed datagram, then drain. */
+	us::UdpRfReceiver rx;
+	us::UdpRfReceiver::Config cfg;
+
+	cfg.bind_addr = "127.0.0.1";
+	cfg.port = 0;
+	cfg.batch = 8;
+	cfg.rcvbuf = 1 << 20;
+	cfg.poll_timeout_ms = 20;
+
+	std::string err;
+	if (!rx.open(cfg, &err)) {
+		std::printf("  open failed: %s\n", err.c_str());
+		g_failures++;
+		return;
+	}
+
+	Sender tx;
+	if (!tx.open("127.0.0.1", rx.port())) {
+		std::printf("  sender open failed\n");
+		g_failures++;
+		return;
+	}
+
+	us::RfPktHdr good {};
+	good.magic = us::kRfMagic;
+	good.version = us::kRfVersion;
+	good.frame_seq = 0;
+	good.angle = 0;
+	good.n_pw = 1;
+	good.pkt_index = 0;
+	good.pkt_count = static_cast<uint16_t>(us::kPktPerAngle);
+	good.byte_offset = 0;
+	good.payload_len = us::kRfDataMax;
+	good.n_ax = us::kSamples;
+	good.n_el = us::kElements;
+
+	std::vector<uint8_t> payload(us::kRfDataMax, 0x5a);
+	tx.send_datagram(good, payload.data(), payload.size());
+
+	/* Valid index and offset, but the payload length the format requires
+	 * for that offset is 1,440, not 0. */
+	us::RfPktHdr bad = good;
+	bad.pkt_index = 1;
+	bad.byte_offset = us::kRfDataMax;
+	bad.payload_len = 0;
+	tx.send_datagram(bad, nullptr, 0);
+
+	int returned = 0;
+	auto deadline = std::chrono::steady_clock::now() +
+			std::chrono::milliseconds(300);
+	while (std::chrono::steady_clock::now() < deadline)
+		returned += rx.poll_once();
+
+	CHECK_EQ(rx.stats().packets, 1u);
+	CHECK_EQ(rx.stats().bad, 1u);
+	CHECK_EQ(returned, 1);
+}
+
+void test_frame_sequence_wraps()
+{
+	/* UINT32_MAX is followed by 1 with frame 0 skipped. Serial-number
+	 * arithmetic sees a forward jump of 2; plain `>` sees a regression and
+	 * turns the whole frame into late_packets. */
+	SendPlan plan;
+	plan.frames = 3;
+	plan.n_pw = 1;
+	plan.frame_base = 0xFFFFFFFFu;
+	plan.skip_frames = {1};
+	plan.timeout_ms = 1500;
+
+	us::UdpRfReceiver::Stats st {};
+	auto got = run_case(plan, &st);
+
+	CHECK_EQ(got.size(), 2u);
+	CHECK_EQ(st.frames_complete, 2u);
+	CHECK_EQ(st.frames_incomplete, 0u);
+	CHECK_EQ(st.frames_dropped, 1u);
+	CHECK_EQ(st.late_packets, 0u);
+	if (got.size() == 2) {
+		CHECK_EQ(got[0].frame_seq, 0xFFFFFFFFu);
+		CHECK_EQ(got[1].frame_seq, 1u);
+	}
 }
 
 void test_clean_frames()
@@ -583,12 +757,88 @@ void test_batch_sizes()
 	}
 }
 
+void test_direct_arena()
+{
+	/* Attach the receiver to two fake RF banks and prove that the callback
+	 * hands out pointers into the bank for frame_seq & 1, with no staging
+	 * copy in between. */
+	const size_t bank = us::kRfBytesPerAngle * us::kMaxAngles;
+	std::vector<uint8_t> rf_a(bank, 0xEE);
+	std::vector<uint8_t> rf_b(bank, 0xEE);
+
+	SendPlan plan;
+	plan.frames = 3;
+	plan.n_pw = 5;
+
+	us::UdpRfReceiver::Stats st {};
+	auto got = run_case(plan, &st, 8 << 20, 32, rf_a.data(), rf_b.data());
+
+	CHECK_EQ(st.frames_complete, 3u);
+	CHECK_EQ(got.size(), 3u);
+	for (const auto &c : got) {
+		uint8_t *want = (c.frame_seq & 1u) ? rf_b.data() : rf_a.data();
+
+		CHECK_EQ(c.slot_data.size(), static_cast<size_t>(c.n_pw));
+		CHECK_EQ(c.complete, true);
+		for (uint32_t a = 0; a < c.n_pw; ++a) {
+			std::vector<uint8_t> expect(us::kRfBytesPerAngle);
+
+			us::make_test_pattern(c.frame_seq,
+					      static_cast<uint8_t>(a),
+					      expect.data());
+			CHECK(c.slot_data[a] ==
+			      want + static_cast<size_t>(a) *
+					     us::kRfBytesPerAngle);
+			CHECK(std::memcmp(c.bytes.data() +
+						  a * us::kRfBytesPerAngle,
+					  expect.data(),
+					  us::kRfBytesPerAngle) == 0);
+		}
+	}
+}
+
+void test_realtime_fallback()
+{
+	/* 0 is a no-op, >99 is rejected, and a real request either succeeds or
+	 * falls back to SCHED_OTHER without failing the bring-up. The test runs
+	 * unprivileged in CI, so it must not assume CAP_SYS_NICE. */
+	std::string err;
+
+	CHECK_EQ(us::set_realtime_priority(0, &err), 0);
+	CHECK(err.empty());
+
+	err.clear();
+	CHECK_EQ(us::set_realtime_priority(100, &err), 0);
+	CHECK(!err.empty());
+
+	err.clear();
+	int applied = us::set_realtime_priority(80, &err);
+	CHECK(applied == 0 || applied == 80);
+	CHECK((applied == 0) == !err.empty());
+
+	/* Do not leave the test thread RT: the sender thread runs SCHED_OTHER
+	 * and the throughput case must not measure priority inversion. */
+	struct sched_param sp;
+	std::memset(&sp, 0, sizeof(sp));
+	(void)pthread_setschedparam(pthread_self(), SCHED_OTHER, &sp);
+}
+
 }  // namespace
 
 int main()
 {
 	std::printf("== wire constants\n");
 	test_wire_constants();
+
+	std::printf("== completeness is byte coverage, not pkt_index\n");
+	test_zero_length_datagrams_do_not_complete();
+	test_wrong_byte_offset_does_not_complete();
+
+	std::printf("== poll_once() counts accepted datagrams only\n");
+	test_poll_once_counts_only_accepted();
+
+	std::printf("== frame_seq wraps across UINT32_MAX\n");
+	test_frame_sequence_wraps();
 
 	std::printf("== clean frames (3 x 5 angles)\n");
 	test_clean_frames();
@@ -611,11 +861,17 @@ int main()
 	std::printf("== batch size invariance\n");
 	test_batch_sizes();
 
+	std::printf("== direct RF arena\n");
+	test_direct_arena();
+
+	std::printf("== SCHED_FIFO fallback\n");
+	test_realtime_fallback();
+
 	std::printf("== throughput\n");
 	test_rate();
 
 	if (g_failures == 0) {
-		std::printf("PASS udp_ingest: 9 cases\n");
+		std::printf("PASS udp_ingest: 15 cases\n");
 		return 0;
 	}
 	std::printf("FAILED udp_ingest: %d assertion(s)\n", g_failures);

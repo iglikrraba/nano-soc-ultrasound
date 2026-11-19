@@ -66,6 +66,28 @@ every constraint file must assign `3.3-V LVTTL` explicitly.
 Reset buttons (manual p.20, Table 3-4): `KEY4` = `HPS_RESET_N` (cold reset to HPS,
 Ethernet PHY and USB host), `KEY3` = `HPS_WARM_RST_N` (warm reset, debug domain).
 
+### User I/O (verified)
+
+| Signal | Pin | I/O bank | Note |
+| --- | --- | --- | --- |
+| `KEY[0]` | `AH17` | 4A | active-low push-button, 3.3 V |
+| `KEY[1]` | `AH16` | 4A | active-low push-button, 3.3 V |
+| `LED[0]` | `W15` | 5A | 3.3 V, driven directly from the FPGA |
+| `LED[1]` | `AA24` | 5A | ” |
+| `LED[2]` | `V16` | 5A | ” |
+| `LED[3]` | `V15` | 5A | ” |
+| `LED[4]` | `AF26` | 5A | ” |
+| `LED[5]` | `AE26` | 5A | ” |
+| `LED[6]` | `Y16` | 5A | ” |
+| `LED[7]` | `AA23` | 5A | ” |
+
+Source: `de0-nano-soc-manual/03-using-the-de0-nano-soc-board.md` p.25 (Table 3-7
+for `KEY`, Table 3-8 for `LED`); banks read back from
+`quartus/output_files/nano_soc_us.pin` after a fit. LEDs are **active-high**:
+"driving its associated pin to a high logic level or low level to turn the LED on
+or off, respectively" (same chapter, p.24).
+
+
 ## Configuration and boot (verified)
 
 `MSEL[4:0]` comes from a 6-pin DIP switch, `SW10` (manual p.12–13, Tables 3-1/3-2):

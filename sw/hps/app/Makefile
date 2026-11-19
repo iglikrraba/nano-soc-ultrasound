@@ -13,7 +13,7 @@ CPPFLAGS += -I. -I../../include
 LDFLAGS  +=
 LDLIBS   += -pthread
 
-all: udp_ingest udp_ingest_test uapi_abi_test
+all: udp_ingest udp_ingest_test uapi_abi_test core1_load core1_load_test
 
 udp_ingest: udp_ingest.cpp udp_ingest.hpp
 	$(CXX) $(CXXFLAGS) $(CPPFLAGS) -o $@ udp_ingest.cpp $(LDFLAGS) $(LDLIBS)
@@ -29,11 +29,22 @@ uapi_abi_test: uapi_abi_test.cpp ../../include/us_beamformer_uapi.h \
 		../../include/us_csr_map.h
 	$(CXX) $(CXXFLAGS) $(CPPFLAGS) -o $@ uapi_abi_test.cpp
 
-check: udp_ingest_test uapi_abi_test
+check: udp_ingest_test uapi_abi_test core1_load_test
 	./uapi_abi_test
 	./udp_ingest_test
+	./core1_load_test
+
+# Core 1 image loader. The header constants come from sw/core1/core1_boot.h;
+# -I../../core1 keeps one definition of the OCRAM layout.
+core1_load: core1_loader.cpp core1_loader.hpp ../../core1/core1_boot.h
+	$(CXX) $(CXXFLAGS) $(CPPFLAGS) -I../../core1 -o $@ core1_loader.cpp $(LDFLAGS)
+
+core1_load_test: core1_load_test.cpp core1_loader.cpp core1_loader.hpp \
+		../../core1/core1_boot.h
+	$(CXX) $(CXXFLAGS) $(CPPFLAGS) -I../../core1 -DUS_CORE1_LOADER_NO_MAIN \
+		-o $@ core1_load_test.cpp core1_loader.cpp $(LDFLAGS)
 
 clean:
-	rm -f udp_ingest udp_ingest_test uapi_abi_test
+	rm -f udp_ingest udp_ingest_test uapi_abi_test core1_load core1_load_test
 
 .PHONY: all check clean

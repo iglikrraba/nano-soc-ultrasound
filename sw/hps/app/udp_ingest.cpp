@@ -12,14 +12,24 @@
 
 #include <arpa/inet.h>
 #include <errno.h>
+#include <fcntl.h>
 #include <netinet/in.h>
+#include <pthread.h>
+#include <sched.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/mman.h>
 #include <sys/socket.h>
 #include <unistd.h>
 
+#include <algorithm>
 #include <chrono>
+
+/* Relative on purpose: host/tests/test_probe.py compiles this file with only
+ * `-I sw/hps/app`, and the UAPI header lives in sw/include. Quoted includes
+ * resolve next to this file first, so this is the portable spelling. */
+#include "../../include/us_beamformer_uapi.h"
 
 namespace us {
 
@@ -73,6 +83,35 @@ void make_test_pattern(uint32_t frame_seq, uint8_t angle, uint8_t *dst)
 			p[s * kElements + e] = static_cast<int16_t>(v & 0xFFFFu);
 		}
 	}
+}
+
+int set_realtime_priority(int priority, std::string *err)
+{
+	if (priority <= 0)
+		return 0;
+	if (priority > sched_get_priority_max(SCHED_FIFO)) {
+		if (err)
+			*err = "SCHED_FIFO priority out of range";
+		return 0;
+	}
+
+	struct sched_param sp;
+	memset(&sp, 0, sizeof(sp));
+	sp.sched_priority = priority;
+
+	int rc = pthread_setschedparam(pthread_self(), SCHED_FIFO, &sp);
+	if (rc == 0)
+		return priority;
+
+	/* Unprivileged bring-up is expected to fail here (no CAP_SYS_NICE).
+	 * That is not fatal: drop back to SCHED_OTHER explicitly and say so,
+	 * rather than silently keeping a stale inherited policy. */
+	sp.sched_priority = 0;
+	(void)pthread_setschedparam(pthread_self(), SCHED_OTHER, &sp);
+	if (err)
+		*err = std::string("SCHED_FIFO unavailable: ") + strerror(rc) +
+		       "; running SCHED_OTHER";
+	return 0;
 }
 
 /* --------------------------------------------------------------------- */
@@ -182,12 +221,41 @@ bool UdpRfReceiver::open(const Config &cfg, std::string *err)
 	}
 
 	/* Start from a known-empty pair of staging buffers. */
-	for (auto &f : frames_)
+	for (auto &f : frames_) {
 		memset(&f, 0, sizeof(f));
+		bind_slots(f, 0);
+	}
 	active_ = 0;
 	have_frame_ = false;
 	stats_ = Stats{};
 	return true;
+}
+
+void UdpRfReceiver::attach_arena(uint8_t *rf_a, uint8_t *rf_b)
+{
+	if (!rf_a || !rf_b) {
+		arena_ = nullptr;
+		arena_bank_[0] = arena_bank_[1] = nullptr;
+	} else {
+		arena_ = rf_a;
+		arena_bank_[0] = rf_a;
+		arena_bank_[1] = rf_b;
+	}
+	for (auto &f : frames_)
+		bind_slots(f, f.frame_seq);
+}
+
+void UdpRfReceiver::bind_slots(RfFrame &f, uint32_t frame_seq)
+{
+	uint8_t *bank = arena_ ? arena_bank_[frame_seq & 1u] : nullptr;
+
+	for (int a = 0; a < kMaxAngles; ++a) {
+		if (bank)
+			f.slot[a].data = reinterpret_cast<int16_t *>(
+				bank + static_cast<size_t>(a) * kRfBytesPerAngle);
+		else
+			f.slot[a].data = &f.storage[a][0][0];
+	}
 }
 
 void UdpRfReceiver::close()
@@ -213,23 +281,29 @@ RfAngleSlot *UdpRfReceiver::slot_for(uint32_t frame_seq, uint8_t angle,
 
 	cur = &frames_[active_];
 
-	if (frame_seq == cur->frame_seq) {
+	/* Serial-number arithmetic: a uint32 frame counter wraps at UINT32_MAX,
+	 * so a plain `>` reads the next frame after a wrap as a stale one. The
+	 * signed difference is the distance forward when it is positive and
+	 * within 2^31, which is the usual TCP-style comparison. */
+	const int32_t delta = static_cast<int32_t>(frame_seq - cur->frame_seq);
+
+	if (delta == 0) {
 		/* Same frame. Once published, anything further for it is late. */
 		if (cur->published) {
 			stats_.late_packets++;
 			*last_frame_seq = cur->frame_seq;
 			return nullptr;
 		}
-	} else if (frame_seq == cur->frame_seq + 1u) {
+	} else if (delta == 1) {
 		/* This frame is over, complete or not: publish it and start the
 		 * next one in the *other* buffer, so the callback still sees the
 		 * finished frame while we fill the new one. */
 		finish_frame(cur->angles_done == cur->n_pw && cur->n_pw != 0);
 		start_frame(frame_seq, n_pw);
 		cur = &frames_[active_];
-	} else if (frame_seq > cur->frame_seq) {
+	} else if (delta > 1) {
 		/* Sequence jump: count the frames that nobody delivered. */
-		stats_.frames_dropped += frame_seq - cur->frame_seq - 1u;
+		stats_.frames_dropped += static_cast<uint32_t>(delta - 1);
 		finish_frame(false);
 		start_frame(frame_seq, n_pw);
 		cur = &frames_[active_];
@@ -269,10 +343,13 @@ void UdpRfReceiver::start_frame(uint32_t frame_seq, uint8_t n_pw)
 
 		memset(s.rx_mask, 0, sizeof(s.rx_mask));
 		s.received = 0;
+		s.payload_bytes = 0;
 		s.missing = 0;
 		s.next_expected = 0;
 		s.complete = false;
 	}
+
+	bind_slots(nxt, frame_seq);
 
 	active_ = 1 - active_;
 	have_frame_ = true;
@@ -312,52 +389,64 @@ void UdpRfReceiver::finish_frame(bool complete)
 	}
 }
 
-void UdpRfReceiver::handle_datagram(const uint8_t *buf, size_t len)
+bool UdpRfReceiver::handle_datagram(const uint8_t *buf, size_t len)
 {
 	RfPktHdr h;
 
 	if (len < kRfHdrLen) {
 		stats_.bad++;
-		return;
+		return false;
 	}
 	memcpy(&h, buf, sizeof(h));
 	rf_hdr_ntoh(&h);
 
 	if (h.magic != kRfMagic || h.version != kRfVersion) {
 		stats_.bad++;
-		return;
+		return false;
 	}
-	if (h.payload_len > kRfDataMax ||
+	if (h.payload_len == 0 || h.payload_len > kRfDataMax ||
 	    len < kRfHdrLen + static_cast<size_t>(h.payload_len)) {
 		stats_.bad++;
-		return;
+		return false;
 	}
 	if (h.n_ax != kSamples || h.n_el != kElements) {
 		stats_.bad++;
-		return;
+		return false;
 	}
-	if (h.pkt_count != kPktPerAngle || h.pkt_index >= h.pkt_count ||
+	if (h.pkt_count != kPktPerAngle || h.pkt_index >= h.pkt_count) {
+		stats_.bad++;
+		return false;
+	}
+	/* The index is a coverage claim only if it also names the bytes: the
+	 * wire format fixes chunk i at i * kRfDataMax, with the last chunk
+	 * short. A pkt_index mask over unchecked offsets is not coverage. */
+	const size_t want_offset = static_cast<size_t>(h.pkt_index) * kRfDataMax;
+	const size_t want_len =
+		(want_offset >= kRfBytesPerAngle) ?
+			0 :
+			std::min(kRfDataMax, kRfBytesPerAngle - want_offset);
+	if (h.byte_offset != want_offset || h.payload_len != want_len ||
 	    h.byte_offset % 2u != 0u ||
 	    h.byte_offset + h.payload_len > kRfBytesPerAngle) {
 		stats_.bad++;
-		return;
+		return false;
 	}
 	if (h.n_pw != 1 && h.n_pw != 3 && h.n_pw != 5) {
 		stats_.bad++;
-		return;
+		return false;
 	}
 
 	uint32_t last_frame = 0;
 	RfAngleSlot *slot = slot_for(h.frame_seq, h.angle, h.n_pw, &last_frame);
 	if (!slot) {
-		return;
+		return false;
 	}
 
 	const uint32_t word = h.pkt_index / 64u;
 	const uint64_t bit = 1ull << (h.pkt_index % 64u);
 	if ((slot->rx_mask[word] & bit) != 0u) {
 		stats_.duplicate++;
-		return;
+		return false;
 	}
 	slot->rx_mask[word] |= bit;
 
@@ -373,19 +462,22 @@ void UdpRfReceiver::handle_datagram(const uint8_t *buf, size_t len)
 		stats_.out_of_order++;
 	}
 
-	if (h.payload_len > 0) {
-		/* Straight into the final slot: sample-major wire order, no
-		 * transpose. The header offset is already a byte offset into the
-		 * (1792, 128) int16 image. */
-		memcpy(reinterpret_cast<uint8_t *>(slot->data) + h.byte_offset,
-		       buf + kRfHdrLen, h.payload_len);
-		stats_.payload_bytes += h.payload_len;
-	}
+	/* Straight into the final slot: sample-major wire order, no transpose.
+	 * The header offset is a byte offset into the (1792, 128) int16 image. */
+	memcpy(reinterpret_cast<uint8_t *>(slot->data) + h.byte_offset,
+	       buf + kRfHdrLen, h.payload_len);
+	slot->payload_bytes += h.payload_len;
+	stats_.payload_bytes += h.payload_len;
 
 	slot->received++;
 	stats_.packets++;
 
-	if (slot->received == kPktPerAngle) {
+	/* Both conditions are enforced by validation, but keeping the byte
+	 * total here makes the completeness rule independent of how pkt_count
+	 * was derived: an angle is complete when every byte landed, not when
+	 * 319 indices were named. */
+	if (slot->received == kPktPerAngle &&
+	    slot->payload_bytes == kRfBytesPerAngle) {
 		slot->complete = true;
 		slot->missing = 0;
 		stats_.angles_complete++;
@@ -397,6 +489,7 @@ void UdpRfReceiver::handle_datagram(const uint8_t *buf, size_t len)
 		if (frames_[active_].angles_done == frames_[active_].n_pw)
 			finish_frame(true);
 	}
+	return true;
 }
 
 int UdpRfReceiver::poll_once()
@@ -415,9 +508,10 @@ int UdpRfReceiver::poll_once()
 
 	int accepted = 0;
 	for (int i = 0; i < n; ++i) {
-		handle_datagram(static_cast<const uint8_t *>(iov_[i].iov_base),
-				msgs_[i].msg_len);
-		accepted++;
+		if (handle_datagram(
+			    static_cast<const uint8_t *>(iov_[i].iov_base),
+			    msgs_[i].msg_len))
+			accepted++;
 	}
 	return accepted;
 }
@@ -433,6 +527,7 @@ int main(int argc, char **argv)
 	us::UdpRfReceiver::Config cfg;
 	int frames_wanted = 0;
 	bool quiet = false;
+	bool use_arena = false;
 
 	for (int i = 1; i < argc; ++i) {
 		std::string a = argv[i];
@@ -451,11 +546,15 @@ int main(int argc, char **argv)
 			frames_wanted = atoi(next("--frames"));
 		else if (a == "--batch")
 			cfg.batch = atoi(next("--batch"));
+		else if (a == "--prio")
+			cfg.realtime_priority = atoi(next("--prio"));
+		else if (a == "--arena")
+			use_arena = true;
 		else if (a == "--quiet")
 			quiet = true;
 		else if (a == "--help" || a == "-h") {
 			printf("usage: %s [--port N] [--bind ADDR] [--frames N] "
-			       "[--batch N] [--quiet]\n",
+			       "[--batch N] [--prio N] [--arena] [--quiet]\n",
 			       argv[0]);
 			return 0;
 		} else {
@@ -469,6 +568,56 @@ int main(int argc, char **argv)
 	if (!rx.open(cfg, &err)) {
 		fprintf(stderr, "open failed: %s\n", err.c_str());
 		return 1;
+	}
+
+	/* SCHED_FIFO is best-effort: on the target the app runs as root, on a
+	 * laptop it does not, and an unprivileged bring-up must still receive
+	 * frames. */
+	err.clear();
+	int prio = us::set_realtime_priority(cfg.realtime_priority, &err);
+	if (!quiet) {
+		if (prio)
+			printf("SCHED_FIFO priority %d\n", prio);
+		else if (!err.empty())
+			printf("%s\n", err.c_str());
+	}
+
+	if (rx.rcvbuf_achieved() < us::kRcvbufFloor) {
+		fprintf(stderr,
+			"WARNING: SO_RCVBUF %d B < %d B floor; raise "
+			"net.core.rmem_max (see sw/hps/app/setup_rt_ingest.sh)\n",
+			rx.rcvbuf_achieved(), us::kRcvbufFloor);
+	}
+
+	/* Direct arena: datagrams land in RF_A/RF_B itself, so the callback
+	 * hands the fabric the bank it will read without a second copy. */
+	uint8_t *rf_a = nullptr;
+	uint8_t *rf_b = nullptr;
+	if (use_arena) {
+		int dev = open("/dev/us_beamformer", O_RDWR | O_CLOEXEC);
+		if (dev < 0) {
+			fprintf(stderr, "open /dev/us_beamformer: %s\n",
+				strerror(errno));
+			return 1;
+		}
+		const size_t len =
+			static_cast<size_t>(us::kRfBytesPerAngle) * us::kMaxAngles;
+		rf_a = static_cast<uint8_t *>(mmap(nullptr, len,
+				PROT_READ | PROT_WRITE, MAP_SHARED, dev,
+				US_MMAP_RF_A));
+		rf_b = static_cast<uint8_t *>(mmap(nullptr, len,
+				PROT_READ | PROT_WRITE, MAP_SHARED, dev,
+				US_MMAP_RF_B));
+		close(dev);
+		if (rf_a == MAP_FAILED || rf_b == MAP_FAILED) {
+			fprintf(stderr, "mmap RF banks: %s\n", strerror(errno));
+			return 1;
+		}
+		rx.attach_arena(rf_a, rf_b);
+		if (!quiet)
+			printf("direct RF arena: A=%p B=%p, %zu B/bank\n",
+			       static_cast<void *>(rf_a),
+			       static_cast<void *>(rf_b), len);
 	}
 
 	if (!quiet) {

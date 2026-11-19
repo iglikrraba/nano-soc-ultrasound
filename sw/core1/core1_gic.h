@@ -95,9 +95,26 @@ int core1_gic_enable_spi(const struct core1_gic *gic, uint32_t id,
 void core1_gic_enable_ppi(const struct core1_gic *gic, uint32_t id,
 			  uint8_t priority);
 
-/* Acknowledge / end. Returned IAR value includes the CPU ID field; always pass
- * the whole value back to core1_gic_eoi(). */
+/*
+ * Acknowledge. Returns the raw ICCIAR value: bits 12:10 are the CPU ID of the
+ * acknowledging interface and bits 9:0 are the interrupt ID. The caller MUST
+ * mask before dispatch:
+ *
+ *     uint32_t iar = core1_gic_ack(&gic);
+ *     uint32_t id  = iar & 0x3FFu;
+ *     if (id == US_GIC_ID_SPURIOUS)     // 1023: no interrupt was pending
+ *             return;                   // no EOIR for a spurious read
+ *     ... dispatch(id) ...
+ *     core1_gic_eoi(&gic, iar);         // pass the raw value back
+ *
+ * ID 1023 is not an interrupt; treating it as one dispatches garbage. Pass the
+ * whole raw value to core1_gic_eoi(), not just the masked ID.
+ */
 uint32_t core1_gic_ack(const struct core1_gic *gic);
+
+/* End of interrupt. Includes a DSB before the EOIR write: the handler's device
+ * accesses must be globally visible before the level-sensitive source is
+ * deactivated, or the still-asserted line is taken again immediately. */
 void core1_gic_eoi(const struct core1_gic *gic, uint32_t iar);
 
 /* Number of 32-bit words needed for GICD_ISENABLER covering `id`. */

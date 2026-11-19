@@ -21,8 +21,9 @@ Never `pip install` into the system interpreter (PEP 668). `uv.lock` is committe
 
 | Module | Purpose |
 | --- | --- |
-| `dataset.py` | `zea` HDF5 reader (PICMUS + `tue-carotid`): geometry, angles, `t0_delays`, RF cube |
+| `dataset.py` | `zea` HDF5 reader (PICMUS + `tue-carotid`): geometry, angles, `t0_delays`, RF cube, and the plane-wave filter for mixed focused/PW captures |
 | `inspect_picmus.py` | dataset dump, `t0_delays` model check, transmit-sign and time-base tests |
+| `carotid.py` | in-vivo check on `tue-carotid`: 149-event split, delay law, ring window, `ref_fixed` vs `ref_fp64` |
 | `ref_fp64.py` | float64 delay-and-sum + compounding, the ground truth, and CNR/gCNR metrology |
 | `ref_fixed.py` | integer-only mirror of the fabric datapath (Q formats, ring window, Hilbert, log LUT) + cocotb vectors |
 | `probe.py` | MTU-1500 UDP probe emulator, frame pacer and reference receiver/reassembler |
@@ -34,9 +35,10 @@ Shipped and measured:
 uv run python -m host.inspect_picmus    # host/out/picmus_sign_test.png   (~45 s)
 uv run python -m host.ref_fp64          # host/out/picmus_ref_fp64.png    (~30 s)
 uv run python -m host.ref_fixed         # host/out/picmus_fp64_vs_fixed.png (~15 s)
+uv run python -m host.carotid           # host/out/carotid_fp64_vs_fixed.png (~40 s)
 uv run python -m host.ref_fixed --vectors   # host/out/vectors/ for cocotb
-uv run python -m host.probe --self-test --angles 5   # loopback a PICMUS frame
-uv run pytest                           # host/tests, 80 tests          (~2 min)
+uv run python -m host.probe --self-test --angles 5   # loopback a carotid frame
+uv run pytest                           # host/tests, 97 tests          (~3 min)
 ```
 
 `ref_fixed` is the specification of record for the Q formats and is judged against
@@ -48,16 +50,22 @@ manifest with formats and SHA-256s, so a cocotb test can compare VHDL bit-for-bi
 
 ## Probe emulator (`host/probe.py`)
 
-The wire format is a fixed 32-byte little-endian header + a byte range of the angle's
-sample-major `(n_ax, n_el)` int16 buffer, capped at 1,472 B payload (MTU 1500, no jumbo
-frames). 458,752 B per 1,792-sample angle is **312 datagrams**, 1,560 per 5-angle
-frame; the whole packet table is in the module docstring. `Q2.21` `cosθ`/`sinθ` ride in
-every datagram, so a lost packet never loses the angle coefficients.
+The wire format is **`us::RfPktHdr` from `sw/hps/app/udp_ingest.hpp`**, mirrored byte
+for byte: a 32-byte **network-order** header (`'USRF'`, version, flags, `frame_seq`,
+`angle`, `n_pw`, `pkt_index`, `pkt_count`, `payload_len`, `byte_offset`, `n_ax`,
+`n_el`) plus a 1,440-byte byte range of the angle's sample-major int16 buffer. 32 +
+1,440 = 1,472 B of UDP payload on a 1,500-byte MTU, so one 1,792-sample angle is
+**319 datagrams**, 1,595 per 5-angle frame, the last datagram 832 B. The Q2.21
+`cosθ`/`sinθ` pair is *not* in the datagram: the driver programs the per-angle CSR.
+
+`host/tests/test_probe.py` treats the C++ header as the contract: it compiles a
+translation unit against the real header and compares `sizeof`, every `offsetof` and
+every constant, then builds `udp_ingest` and streams real quantised frames into it.
 
 * `FramePacer` schedules **angle slots** at 15.73 ms — 25.17 M sample-channels / 1.6 G/s
   — so a frame is `N_pw` slots and 63.6 / 21.2 / 12.7 FPS at `N_pw` = 1 / 3 / 5 is
-  derived, not assumed. Deadlines are absolute `t0 + slot·period`; the last 200 µs of
-  each wait is a spin, the rest `time.sleep`.
+  derived, not assumed. Deadlines are absolute on `time.perf_counter_ns()`
+  (`t0 + slot·period`); the last 200 µs of each wait is a spin, the rest `time.sleep`.
 * `ProbeReceiver` reassembles by **coverage**: merged byte spans must reach
   `n_ax·n_el·2`, and a gap is reported as a byte range. A sequence counter cannot be
   trusted after a wrap, a duplicate is counted, and a reversed stream still reassembles.
@@ -87,10 +95,20 @@ PICMUS experimental RF (the convention oracle) is fetched to
 `data/picmus/contrast_speckle_expe_dataset_rf.hdf5` from
 `https://huggingface.co/datasets/zeahub/picmus` (106 MB, `curl -L`).
 
-Two conventions were settled against it and are locked in
+`tue-carotid` (the target, in vivo) is fetched to
+`data/tue_carotid/7_long_bifur_R_0000.hdf5` (4.4 GB, right carotid longitudinal
+bifurcation). It is **not** a single-acquisition file: 149 transmit events per frame,
+128 focused at 19.7 mm plus 21 plane waves at 0° … ±18°. `open_zea` filters on
+`focus_distances` (`tx="auto"` keeps the plane waves when a track mixes the two), and
+its `t0_delays` are leading-edge referenced, so a per-angle constant rides along that
+is deliberately not applied. Both facts are measured, not assumed, by
+`uv run python -m host.carotid`.
+
+Two conventions were settled against PICMUS and are locked in
 `docs/architecture/cpcw-datapath.md`: the transmit delay is an **arrival time**
 (`+(x_p sinθ + z_p cosθ)/c`), and the RF record starts at the **wavefront crossing
-z = 0**, so `initial_times` is *not* added to the delay.
+z = 0**, so `initial_times` is *not* added to the delay. The in-vivo file agrees: with
+`−x` the image collapses into transmit streaks and 11 % of taps clip.
 
 ## Conventions
 

@@ -1,27 +1,37 @@
-# sqrt_pipe: GHDL + cocotb, both instances (33->17 DAS delay, 37->19 envelope).
+# sqrt_pipe: GHDL + cocotb. One harness, three instances:
+#   33 -> 17 DAS delay with ROUND_TO_NEAREST=true and =false (shared inputs),
+#   plus the 37 -> 18 envelope core.
+#
 # Run from the repository root:
 #   uv run make -C sim/sqrt_pipe
+# or with the project virtualenv on PATH:
+#   make -C sim/sqrt_pipe
 SIM ?= ghdl
 TOPLEVEL_LANG = vhdl
 
 .DEFAULT_GOAL := sim
 
-VHDL_SOURCES = $(CURDIR)/../../rtl/dsp/sqrt_pipe.vhd \
-               $(CURDIR)/../../tb/sqrt_pipe_harness.vhd
-TOPLEVEL = sqrt_pipe_harness
+REPO := $(abspath $(CURDIR)/../..)
+
+VHDL_SOURCES = $(REPO)/rtl/dsp/sqrt_pipe.vhd \
+               $(CURDIR)/tb_sqrt_pipe.vhd
+TOPLEVEL = tb_sqrt_pipe
 MODULE = test_sqrt_pipe
 
 GHDL_ARGS += --std=08
 
-# The cocotb module lives with the other testbenches in tb/.
-export PYTHONPATH := $(CURDIR)/../../tb:$(CURDIR)/../..:$(PYTHONPATH)
+# The cocotb module lives next to the harness; the repo root is on the path so
+# the vector generator can be imported.
+export PYTHONPATH := $(CURDIR):$(REPO):$(PYTHONPATH)
 
-# Vectors are generated, not committed (host/out/ is gitignored), so build them
-# on demand. Deterministic: same seed, byte-identical files.
-VECTORS := $(CURDIR)/../../host/out/vectors/isqrt.npz
-$(VECTORS): $(CURDIR)/../../host/ref_fixed.py
-	cd $(CURDIR)/../.. && uv run python -m host.ref_fixed --vectors
+# The 4,366 isqrt vectors are generated, not committed (host/out is
+# gitignored). Keep a copy under sim/ so a worktree needs no writes outside its
+# own sim directory. The test reads $ISQRT_VECTORS, then vectors/, then
+# host/out/vectors/.
+VECTORS := $(CURDIR)/vectors/isqrt.npz
+CUSTOM_SIM_DEPS += $(VECTORS)
+
+$(VECTORS): $(REPO)/host/ref_fixed.py
+	cd $(REPO) && $(PYTHON_BIN) -c "from host.ref_fixed import export_test_vectors; export_test_vectors('sim/sqrt_pipe/vectors')"
 
 include $(shell cocotb-config --makefiles)/Makefile.sim
-
-sim: $(VECTORS)

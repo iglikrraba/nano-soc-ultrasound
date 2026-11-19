@@ -20,13 +20,23 @@ needs a superseding ADR.
 | Array shape | `(n_ax, n_el)`, C/NumPy row-major |
 | Sample container | signed 16-bit |
 | Transmit | plane wave, `N_pw ∈ {1, 3, 5}` angles |
+| Transmit events in the file | **149** = 128 focused (19.712 mm) + 21 plane wave (0°, ±1.8° … ±18°) |
+| Frames per track | 150 |
+
+The 149-event split is the one thing about this file that is easy to get wrong:
+the focused rows do **not** obey `z·cosθ + x·sinθ` and must be filtered out.
+`focus_distances` is the discriminator (`0`/`+inf` = plane wave),
+`host/dataset.py: open_zea(..., tx=…)` filters, and `Dataset.is_plane_wave`
+exposes the mask. Verified 2026-11-19 on `7_long_bifur_R_0000.hdf5`.
+
 
 **Memory order matters.** `(n_ax, n_el)` is *sample-major*: `n_ax` is the outer (slow)
 axis and `n_el` is the inner, contiguous axis. One depth slice is therefore 128
-contiguous int16 = **256 bytes** = 16 × 64-bit beats, which is exactly what `F2S_0`
-wants — a burst lands one whole ring row, never crosses a 4 KB boundary, and no
-transpose is needed in fabric. This is the opposite of "one A-line contiguous", which
-would force a 128-stride scatter per beat.
+contiguous int16 = **256 bytes** = **32 × 64-bit beats = two 16-beat AXI3 bursts**
+(AXI3 caps a burst at 16 beats), which is exactly what `F2S_0` wants — the two bursts
+land one whole ring row, never cross a 4 KB boundary, and no transpose is needed in
+fabric. This is the opposite of "one A-line contiguous", which would force a 128-stride
+scatter per beat.
 
 Depth span of the slice: 1,792 / 31.25 MHz = 57.34 µs → **44.15 mm** round trip at
 1540 m/s, so the 5–35 mm ROI sits inside the record with 9.15 mm of tail.
@@ -44,11 +54,11 @@ tx = 35·cos16° + 19.05·sin16° mm (at x_p = 19.05) = 38.90 mm
 total                                             75.79 mm → 49.21 µs → 1,538 samples
 ```
 
-`1,536` samples (49.15 µs) is **2 samples short at the bottom corners**; the +x corner
-at 35 mm is the first thing to clip. Adding `initial_times` (3.41 µs, 107 samples)
-would raise it to 1,645. Slice to **1,792** (57.34 µs, 11.5 % margin) — or **1,664**
-(53.25 µs, 4.0 % over the no-offset bound, 1.2 % over the `+initial_times` bound) if
-the F2S budget is tight. Both fit the delivered 2,176-sample record.
+`1,536` samples (49.15 µs) is **2 samples short at the bottom corners** (−0.13 %); the
++x corner at 35 mm is the first thing to clip. Adding `initial_times` (3.41 µs, 107
+samples) would raise it to 1,645. Slice to **1,792** (57.34 µs, **+16.51 %** over the
+1,538-sample bound) — or **1,664** (53.25 µs, **+8.19 %**) if the F2S budget is tight.
+Both fit the delivered 2,176-sample record.
 `host/dataset.py` exposes `Dataset.slice_samples(n)` for this; verify the delivered
 `t0_delays` / `initial_times` against the model below when the file is first read.
 The RF ring is unaffected (it holds 512 samples per channel per angle regardless); only
@@ -111,6 +121,42 @@ is our own ring-window register, chosen per angle so the 512-sample window cover
 delays of the depth slab being processed. It is **not** `initial_times` and must be
 derived from the slab, or the first or last depth of the slab clips.
 
+### Target dataset: `tue-carotid`, measured on in-vivo data (2026-11-19)
+
+`host/carotid.py` runs the same checks on `7_long_bifur_R_0000.hdf5` (frame 0, the
+21 plane-wave transmits, 1,792-sample slice). Numbers, not claims:
+
+| Check | Result |
+| --- | --- |
+| `raw_data` | `(150, 149, 2176, 128, 1)` int16 |
+| Transmits | 128 focused @ 0.019712 m + 21 PW, 0°…±18° in 1.8° steps |
+| `t0_delays` vs `initial_times + x·sinθ/c` | max residual **0.69 ps = 0.0004 sample** after removing a per-angle constant |
+| The per-angle constant | −0.64 … +3.18 µs: the rows are **leading-edge referenced** (the earliest element fires at 0). It is constant across the array, so it moves that one angle's image in depth and nothing else — up to 3.8 µs (2.9 mm) between `+18°` and `−18°`, which would smear the compound. It is **not applied** |
+| Tilt per angle (`max−min` `t0` over elements) | 238.9 samples at ±18°, 24.3 at ±1.8° — exactly `span·|sinθ|·fs/c` |
+| Delay-law sign | `+x` sharpness 0.191 vs `−x` 0.014, and −x clips **11.25 %** of taps: the foil collapses into transmit streaks, so positive θ travels toward +x, as on PICMUS |
+| 1,792-sample slice | 57.344 µs → 44.155 mm one-way; ROI 5–35 mm leaves the 9.15 mm ring-window tail |
+| `ref_fixed` vs `ref_fp64`, 192 × 768, `N_pw` 1/3/5 | **41.14 / 39.39 / 39.19 dB** (old band) · **39.83 dB** for `N_pw = 5` with the adopted `[0.14, 0.43]` Hilbert |
+| Ring window, 128-row slab | **450.0 / 510** samples (margin 60), 0 clipped taps |
+| Ring window, 192-row slab | **549.6 / 510** — overflows, as the slab decision requires |
+
+The parity is lower than PICMUS's 47.3 dB and the reason is measurable, not
+mysterious: the deficit is concentrated where the in-vivo record is weak. The vessel
+wall region (x 0…12 mm, z 10…28 mm) matches at **42.0 dB**; the z > 28 mm tail matches
+at 25.3 dB. That tail sits **49 dB below the frame peak**, which at 0.235 dB/LSB is
+**code 46.5 of 255** — not a small code. The genuinely low-code pixels (2–7 of 255)
+are **58.3…59.5 dB** down, at the bottom of the 60 dB clinical window, and the
+15-tap Hilbert's band limit shows there. It is not a delay-lattice error: the
+mid-depth rows differ by 0.8–2.9 codes.
+
+One model bug came out of the real data, and it matters for the RTL: `dx` across the
+full 38.1 mm aperture is **773 samples** at 31.25 MHz, not the 512 the format table
+assumed, so the 17-bit `sqrt` root reaches 1,049.8 samples (67,189 in Q6) — above
+`uint16`. `host/ref_fixed.py` carried `r_q6` as `uint16` and raised
+"sqrt root exceeds uint16" on the first in-vivo frame; it is now `uint32` with the
+check against `ROOT_BITS`. The RTL was already 17-bit wide, so nothing changes in
+fabric — see the corrected bound in *Fixed-point formats*.
+
+
 ## ROI and sampling
 
 | Property | Value | Consequence |
@@ -146,21 +192,22 @@ At θ = 0, x_p = x_e = x_c this is 2z/c, as it must be. There is no separate `z`
 `tau_rx`: the transmit leg is already in `tau_tx`. (An earlier revision of this page had
 `(z + sqrt(...))/c`, which double-counts the axial path by 50 % at broadside.)
 
-`tx_delay_offset` is a **per-angle constant**, referenced to the array centre `x_c`. It
-subtracts the common transmit flight time of the depth slab being processed, so the
-512-sample ring window covers the slab's delay span at every angle. Without it the
-window start would move by ~8 µs from −16° to +16°, i.e. half the ring. It is one
-signed integer per angle, loaded from a register block, not recomputed per pixel, and it
-is **not** the dataset's `initial_times`: the record's time base is already at the
-wavefront (see above), so a nonzero value here would shift the image in depth. Derive it
-from the slab's maximum delay, or the slab's near or far edge clips.
+`tx_delay_offset` is a **per-angle register**, referenced to the array centre `x_c`. It
+removes the common transmit flight time so the 512-sample ring window can cover the
+row's delay span at every angle. Without it the window start would move by ~8 µs from
+−16° to +16°, i.e. half the ring. It is one signed integer per angle, loaded from a
+register block, and it is **not** the dataset's `initial_times`: the record's time base
+is already at the wavefront (see above), so a nonzero value here would shift the image
+in depth. The *ring* window start `base` is a different quantity — it is derived
+per row from the active-tap extremes and the monotonic watermark (see *RF ring*).
 
 The per-pixel `sqrt` is why the DAS lane carries a 17-stage pipelined integer square
 root: `(x_p - x_e)^2 + z^2` is 33-bit, and its root must arrive at one result per clock
-with no stalls. The delay is split into an integer ring address and a 6-bit fraction
-(`UQ12.6`), and that fraction drives the 2-tap linear interpolator through a Q1.15
-weight. The tap pair must satisfy `0 <= tap - base <= 510`, where `base` is the
-per-angle, per-slab window start.
+with no stalls (`LATENCY = ROOT_BITS + 1 = 18`, `LAG = 17`). The delay is split into an
+integer ring address and a 6-bit fraction (`UQ12.6`), and that fraction drives the
+2-tap linear interpolator through a Q1.15 weight. The tap pair must satisfy
+`0 <= (tap - base) mod 512 <= 510`, where `base = write_k - 511` is the per-row window
+start.
 
 ## RF ring: 128 M10K, int16, Odd/Even interleaved
 
@@ -182,42 +229,72 @@ the DAS read port. Storage is 1×, not 2× — 128 KiB of RF in 128 blocks at 80
 efficiency, because the 2048 × 4 aspect ratio is what gives 16 lanes their parallel
 access.
 
+The ring is **circular**: `k[8:0]` selects the sample, `k[8:1]` the Even/Odd row, and
+the interpolator's second address is `(j + 1) mod 256`, never a clamp. Fill is governed
+by a **two-sided, monotonic, per-row watermark**: with `row_min[z]`/`row_max[z]` the
+active-tap extremes of output row `z`,
+
+```
+floor(row_max[z]) + 1  <=  write_k  <=  floor(row_min[z]) + 511
+```
+
+`write_k` is the last sample written and only ever increases, so the window slides
+down the record one row at a time and **no cross-slab prefetch is needed** — the
+earlier design tried to prefetch the next slab before the current one finished, which
+the 512-sample ring cannot hold. `ref_fixed` asserts the watermark for every row of
+every angle and reports `clipped_taps == 0`; measured across PICMUS (75 angles, ±16°)
+and the recorded `tue-carotid` plane waves (±18°) there are zero violations. The
+worst span is **447.6 / 510** at ±16° and **508.7 / 510** at the locked ±21° bound.
+
+The interpolator pair needs `0 <= tap − base <= 510`: address 511 would require
+`even[256]`, which does not exist. `tap = 510` is legal and exercises the wrap: the
+model and the fabric both generate `even[(255 + 1) mod 256] = even[0]`, which the mux
+does not select (an even tap reads `odd[255]` for its second sample). The exported
+`das_lane` vector poisons `even[0]` to prove the wrapped address is never used.
+
+A masked lane does not have to be excluded from address generation: the ring wraps an
+out-of-window address to valid data and the apodisation weight (identically zero
+outside the aperture) kills the contribution. Only *active* taps must be inside the
+window.
+
 ### Window size and depth slab
 
 512 samples cover **512 delay samples**, not 512 depths of output. Measured span per
-128-row slab (`host.ref_fixed.theoretical_delay_spans`, ±16° included):
+128-row slab (`host.ref_fixed.theoretical_delay_spans`; PICMUS at ±16°, the in-vivo
+`tue-carotid` set at ±18°):
 
 | `f_s` | samples per output row | 128-row slab span | 192-row slab span |
 | --- | --- | --- | --- |
-| 20.832 MHz (PICMUS) | 1.057 | 298 / 510 | 431 / 510 |
-| 31.25 MHz (`tue-carotid`) | **1.585** | **448 / 510** | **547 / 510 — overflows** |
+| 20.832 MHz (PICMUS) | 1.057 | 298.0 / 510 | 431.0 / 510 |
+| 31.25 MHz, ±16° synthetic | **1.585** | **447.6 / 510** | **547.3 / 510 — overflows** |
+| 31.25 MHz, ±18° synthetic | 1.585 | **472.3 / 510** | **571.4 / 510 — overflows** |
+| 31.25 MHz, ±18° real in-vivo delays | 1.585 | **450.0 / 510** | **549.6 / 510 — overflows** |
+| 31.25 MHz, ±21° (locked bound) | 1.585 | **508.7 / 510** | **606.9 / 510 — overflows** |
+
+The four 31.25 MHz rows are *different quantities* and are all correct: the synthetic
+±16° grid, the synthetic ±18° grid, the recorded ±18° delays (whose per-angle constant
+changes the tilt slightly) and the locked ±21° steering bound. None is exactly 448, and
+quoting one figure for all of them is what caused the confusion. The ±21° row is why
+the bound is 21.0°: 508.7 is the last steering that still fits 510.
 
 So the slab is **128 rows**, and at 31.25 MHz it is the *tilt*, not the depth, that
 uses the budget: at any fixed row the spread over all pixels and all angles is
-250.6 samples, and the 128-row depth progression adds ~203 more. A 192-row slab at
-31.25 MHz would put 547 samples into a 512-sample ring and clip the far edge of every
-slab. The interpolator pair needs `0 <= tap − base <= 510`: address 511 would require
-`even[256]`, which does not exist.
-
-A delayed lane does not have to be masked out of the address generation: the ring is
-circular, so an out-of-window address wraps to valid data and the apodisation weight
-(identically zero outside the aperture) kills the contribution. Only *active* taps need
-to be inside the window, and `ref_fixed` asserts exactly that for every pixel of every
-slab.
+250.6 samples at ±16° (314.6 at ±21°), and the 128-row depth progression adds ~200
+more.
 
 ## Pipeline
 
 | # | Stage | Depth (cycles) | Notes |
 | --- | --- | --- | --- |
-| 1 | `F2S_0` burst read → ring write | — | 16-beat AXI3 bursts, one 256 B depth row each |
+| 1 | `F2S_0` burst read → ring write | — | two 16-beat AXI3 bursts per 256 B depth row |
 | 2 | Ring Odd/Even write | 2 | interleaved banks, no read/write contention |
-| 3 | Delay generation (`sqrt` + `tx_delay_offset`) | 17 | one lane per clock |
+| 3 | Delay generation (`sqrt` + `tx_delay_offset`) | **18** (`LATENCY = ROOT_BITS + 1`, `LAG = 17`) | one result per clock, no stalls |
 | 4 | Ring read + 2-tap interpolation | 3 | index, index+1, Q1.15 weight |
-| 5 | Apodisation | 1 | Q1.15 window coefficient |
+| 5 | Apodisation | 1 | Q1.15 row window (`row_apod`) |
 | 6 | Per-angle DAS accumulate | 1 | 128 channels, int32 Q26.6 |
 | 7 | `F2S_1` read-modify-write of the accumulator | ~40 | `BVALID` barrier after each write |
 | 8 | **Final angle only:** 15-tap axial Hilbert | 15 | 16-row × 256-col × 32-bit M10K line buffer |
-| 9 | Envelope `sqrt(I² + Q²)` | 17 | CSR gain shift, then shared `sqrt` core |
+| 9 | Envelope `sqrt(I² + Q²)` | **18** | CSR gain shift, then shared `sqrt` core |
 | 10 | `log2` LUT → uint8 | 2 | 0.235 dB/LSB, CSR-selectable range |
 | 11 | `F2S_2` pixel write | — | 256 × 768 bytes per compounded frame |
 
@@ -229,12 +306,24 @@ critical path.
 
 ## Fixed-point formats — ratified
 
-**Status: ratified 2026-11-18 by `host/ref_fixed.py` against `ref_fp64`** (see
-*Measured parity* below). The radix is fixed by the ADC code; downstream stages add
-integer headroom instead of shifting. Every quantisation rounds to nearest: a
-truncating shift is one adder cheaper and costs ~5 dB of parity, because a −½ LSB
-bias becomes a *gain* error as soon as the interpolator's response depends on the
-fractional delay.
+**Status: ratified 2026-11-18 by `host/ref_fixed.py` against `ref_fp64`**, re-verified
+2026-11-19 on in-vivo data (see *Measured parity* below). The radix is fixed by the ADC
+code; downstream stages add integer headroom instead of shifting.
+
+**One sign convention.** `Qm.n` is **signed two's complement** and occupies
+`1 + m + n` bits; `UQm.n` is **unsigned** and occupies `m + n` bits. A table entry that
+says "Q10.6" in a 17-bit field therefore has one sign bit, ten integer bits and six
+fraction bits, and a reader can recover the width from the format.
+
+**One rounding rule.** Every quantisation is
+`shift_right(signed_val + 2**(s-1), s)` on the two's-complement value: an arithmetic
+shift of a value pre-loaded with half an LSB. Ties therefore round **toward +∞**, not
+away from zero and not to even — `(−0.5 LSB) + 0.5 LSB = 0 → 0`. A truncating shift is
+one adder cheaper and costs ~5 dB of parity, because a −½ LSB bias becomes a *gain*
+error as soon as the interpolator's response depends on the fractional delay.
+`interp_q4` carries the same deterministic bias: its `+2` before `>>2` is **+0.125 LSB**
+of the Q15.0 input (2 on the ×16 grid), and the fabric must add the same constant or
+parity drifts by a fraction of a code everywhere.
 
 Geometry is expressed in **RF samples**, not millimetres, so `1 LSB` is a fixed
 fraction of a sample at any `f_s` and the range→sample conversion is a
@@ -245,35 +334,48 @@ reinterpretation rather than a multiply by `f_s/c`.
 | `rf_s` | 16 | Q15.0 | ±32,767 | int16 sample, 12-bit ADC data left-justified |
 | `x` (lateral) | 16 | **Q9.6 signed** | ±511.98 samples | ±19.05 mm ⇒ 386 samples at 31.25 MHz |
 | `z` (depth) | 16 | **UQ10.6 unsigned** | 0 … 1,023.98 samples | 44.15 mm ⇒ 896 samples; *signed* 16-bit stops at ±512 |
-| `r² = dx²+z²` | 33 | UQ20.12 | < 2³³ | 512² + 1,024² samples², no overflow |
-| `r` | 17 | Q10.6 | < 2¹⁷ | 17-stage non-restoring `sqrt`, one bit per clock |
+| `dx` | 17 | **Q10.6 signed** | ±1,023.98 samples | one signed coordinate; reaches 773 only as a *span* (`\|dx\|`) |
+| `\|dx\|` | 16 | **UQ10.6 unsigned** | 0 … 773.03 samples | aperture span 38.1 mm at 31.25 MHz |
+| `r² = dx²+z²` | 33 | **UQ21.12** | < 2³³ | 773² + 896² = 1,400,345 samples² ⇒ ×4096 = 5.736e9 < 8.59e9 |
+| `r` | 17 | **UQ11.6** | < 2¹⁷ | restoring `sqrt`, 17 stages; reaches 1,183.45 at the record corner |
 | `cosθ`, `sinθ` | 24 | **Q2.21** | ±1.0 | Q1.15 is 3·10⁻⁵ coarse ⇒ 0.03 sample at 1,000 samples |
-| `tx` | 18 | Q10.6 signed | ±1,024 samples | `z·cosθ + (x_p−x_c)·sinθ`, once per *pixel* |
+| `tx` | 18 | **Q11.6 signed** | ±1,024 samples | `z·cosθ + (x_p−x_c)·sinθ`, once per *pixel* |
 | `s` (index) | 18 | **UQ12.6** | 0 … 4,095.98 | integer tap + 64-step fraction |
 | `frac` | 16 | Q1.15 | < 1.0 | interpolation weight (`frac << 9`) |
-| `rf_i` | 20 | Q15.4 signed | ±32,768, LSB 1/16 | 2-tap linear, 0.03 LSB error |
-| `apod` | 16 | Q1.15 | 0 … 1.0 | 64-entry Hann LUT × row z-gain |
+| `rf_i` | **19** | **Q15.3 signed** | ±32,768, LSB 1/8 | 2-tap linear; 19 bits keep `rf_i·apod` in `18×19` mode |
+| `apod` / `row_apod` | 16 | Q1.15 | 0 … 1.0 | 64-entry Hann LUT × row z-gain, precomputed per row |
 | `z_gain` | 16 | Q1.15 | 0.0256 … 0.18 | row-rate aperture normaliser, Σ`apod` = 1 |
 | `das_acc` | 32 | **Q26.6** | ±2²² (23 int bits) | 128-channel sum, 2 bits headroom |
 | `angle_acc` | 32 | **Q28.4** | ±2²⁵·³ (5 angles) | compounded sum, radix shifted 6→4 |
 | `hilb_q` | 32 | Q28.4 | ±2²⁵·³ | 15 taps × Q1.15, `>>15`, int64 accumulator |
-| `env_pre` | 18 | signed | ±2¹⁷ | CSR barrel shift before the 18×18 DSP |
-| `env_pow` | 37 | unsigned | 2 × 2³⁴ | `I² + Q²` |
-| `env_mag` | 19 | unsigned | < 2¹⁸ | `sqrt(env_pow)`, shared `sqrt` core |
+| `env_pre` | 18 | signed, **clamped** | −131,072 … +131,071 | CSR barrel shift, then the 18×18 DSP |
+| `env_pow` | **36** | **unsigned [35:0]** | ≤ 2³⁵ | `I² + Q²`, exactly `2 × 2³⁴` at full scale |
+| `env_mag` | **18** | **unsigned [17:0]** | < 2¹⁸ | `sqrt(env_pow)`, shared `sqrt` core |
 | `pixel` | 8 | unsigned, **0.235 dB/LSB** | 0 … 255 | 60.16 dB clinical range |
 
-The `sqrt` is 33-bit in, 17-bit out, **17 stages**. `dx²+z²` fits 33 bits because
-`|dx| ≤ 512` and `z ≤ 1,024` samples; the root then reaches 1,023.98 samples, which
-covers a 1,792-sample record. One extra compare-and-increment after the last stage
-turns truncation into round-to-nearest — the last stage already holds the exact
-remainder `x − r²`, so rounding is `rem > root` and costs **zero DSP blocks** (a
-multiplier for `r·r` would be one per lane for nothing).
+The `sqrt` is 33-bit in, 17-bit out, **17 recurrence stages + 1 rounding register =
+`LATENCY = ROOT_BITS + 1 = 18` clocks**; a consumer must use `LAG = 17`, not 18.
+`dx²+z²` fits 33 bits because `|dx| ≤ 773` samples (the 38.1 mm aperture at 31.25 MHz
+— *not* 512, which is only true at 20.8 MHz) and `z ≤ 896` samples. The two bounds are
+computed from **different bases and that is deliberate**:
+
+* **ROI grid** (what the datapath processes): `z <= 710.23` samples (35 mm) and
+  `r <= 1,049.85` samples at the array-edge corner.
+* **Full record** (what the ring can address): `z = 896` samples (44.15 mm) and
+  `r = 1,183.45` samples. The root is therefore a genuine 17-bit value; any model or
+  register that holds it must be at least 17 bits wide. That is not hypothetical — the
+  in-vivo carotid frame is what exposed a `uint16` in `host/ref_fixed.py`.
+
+One extra compare-and-increment after the last stage turns truncation into
+round-to-nearest — the last stage already holds the exact remainder `x − r²`, so
+rounding is `rem > root` and costs **zero DSP blocks** (a multiplier for `r·r` would
+be one per lane for nothing).
 
 Implemented in `rtl/dsp/sqrt_pipe.vhd` as a generic entity (`c_radicand_bits`,
 `c_root_bits`), 18 clocks from input to output, one result per clock, no stalls. The
-envelope instance is the same entity at 37 → 19 (`tb/sqrt_pipe_harness.vhd` elaborates
-both). `sim/sqrt_pipe` checks all 4,366 exported vectors at both outputs, plus bubbles
-and a mid-stream reset.
+envelope instance is the same entity at **36 → 18** (`tb/sqrt_pipe_harness.vhd`
+elaborates both). `sim/sqrt_pipe` checks all 4,366 exported vectors at both outputs,
+plus bubbles and a mid-stream reset.
 
 Three deliberate choices. Geometry and the delay are in **samples at 1/64**, because
 a millimetre-scaled Q8.8 (3.9 µm) resolves only 0.05 sample at 20.8 MHz and 0.12 at
@@ -283,6 +385,22 @@ and compounded accumulators are both int32, with the radix stepping Q26.6 → Q2
 CSR-programmed gain shift rather than a fixed scale, because TGC belongs in the
 display path; 0.235 dB/LSB gives the clinical 50–60 dB window, and 0.47 dB/LSB covers
 120 dB for debugging.
+
+**Envelope safety.** `env_pre` is **clamped** to the 18-bit signed range
+`[−131,072, +131,071]`, not wrapped. A two's-complement wrap turns a bright sample
+dark and is unrecoverable; a clamp turns a mis-programmed `GAIN_SHIFT` into a clipped
+image. The software contract is `GAIN_SHIFT >= 5` (32× of headroom); the measured
+clinical peaks are 25,282 (PICMUS) and 77,734 (carotid) in Q28.4, both already inside
+18 bits at shift 0, and a pathological coherent full-scale sum needs 12.
+
+**Peak normalisation is one frame lagged.** `log2(m/peak)` is not causal in a
+single pass: the frame peak is only known after the last pixel. Rather than a second
+DDR3 pass (which would double the pixel traffic) or a wider `uint8` pool, the fabric
+captures the frame's envelope peak in a read-only **`FRAME_PEAK_ENV`**, and software
+writes the previous frame's value to **`LOG_REF_PEAK`** before the next frame starts
+(ADR-0003 §6). `PIXEL_POOL` stays 192 KiB `uint8`. Measured parity with the lagged
+peak is unchanged (Δ +0.00 dB on PICMUS and carotid) because consecutive frames have
+near-identical peaks.
 
 The interpolator's gain depends on the fractional delay — 2-tap linear at `f_s/4`
 attenuates 3 dB at a half-sample offset — so any *bias* in the delay shows up as a
@@ -297,12 +415,17 @@ PICMUS, 192 × 768 over 5–35 mm (`dz` 39.06 µm = λ/7.6 at 5.2 MHz), Q1.15 Ha
 linear, `normalize=False` plus the identical row z-gain on both paths. Hilbert
 transient rows (±7) excluded.
 
-| Angles | Display PSNR | Pearson | gCNR fixed / fp64 | Contrast fixed / fp64 | Amplitude rms |
-| --- | --- | --- | --- | --- | --- |
-| `N_pw = 1` (0°) | **47.60 dB** | 0.9995 | 0.882 / 0.883 | −17.61 / −17.58 dB (0.03) | 0.99 % |
-| `N_pw = 3` (±8°, 0°) | **47.82 dB** | 0.9996 | 0.931 / 0.931 | −19.70 / −19.66 dB (0.04) | 0.89 % |
-| `N_pw = 5` (±16°…0°) | **47.45 dB** | 0.9997 | 0.911 / 0.909 | −17.46 / −17.45 dB (0.01) | 0.88 % |
-| all 75 angles (96 × 768) | **49.96 dB** | 0.9998 | 0.981 / 0.980 | −31.20 / −31.20 dB (0.00) | — |
+| Angles | Display PSNR | Pearson | gCNR fixed / fp64 | Contrast fixed / fp64 |
+| --- | --- | --- | --- | --- |
+| `N_pw = 1` (0°) | **47.12 dB** | 0.9995 | 0.881 / 0.883 | −17.59 / −17.58 dB |
+| `N_pw = 3` (±8°, 0°) | **47.55 dB** | 0.9996 | 0.931 / 0.933 | −19.69 / −19.66 dB |
+| `N_pw = 5` (±16°…0°) | **47.48 dB** | 0.9997 | 0.912 / 0.911 | −17.45 / −17.45 dB |
+| all 75 angles (96 × 768) | **49.99 dB** | 0.9998 | 0.981 / 0.980 | −31.20 / −31.20 dB |
+
+In-vivo carotid, same pipeline, `N_pw = 1/3/5`: **41.14 / 39.39 / 39.19 dB** with the
+previous `[0.14, 0.36]` Hilbert band, **39.83 dB** for the 5-angle frame with the adopted
+`[0.14, 0.43]` fit (the band change is worth **+0.64 dB** on carotid and −0.08 dB on
+PICMUS, and removes the −0.24 dB notch at the carotid's 0.3963 cycles/sample).
 
 Budget: PSNR > 45 dB, Pearson > 0.98, contrast within 1.5 dB, gCNR within 0.02. The
 residual is a ~1 % rms amplitude field, uncorrelated with the signal; it is dominated
@@ -313,6 +436,16 @@ except the dark spots. Artefact: `host/out/picmus_fp64_vs_fixed.png`.
 
 ## Throughput
 
+**One channel contribution per lane per clock.** 16 parallel lanes each hold 8
+channels; all 16 lanes collaborate on one shared pixel `(x_p, z)` over **8 clocks**,
+summing through a 16-to-1 tree. The array therefore emits **1 beamformed pixel every
+8 clocks**:
+
+```
+16 lanes × 100 MHz × 1 channel = 1.6 G sample-channels/s
+25.17 M sample-channels / 1.6 G/s = 15.73 ms per angle
+```
+
 Per angle: 256 × 768 × 128 = **25.17 M sample-channels**.
 
 | `N_pw` | Time | FPS |
@@ -321,14 +454,51 @@ Per angle: 256 × 768 × 128 = **25.17 M sample-channels**.
 | 3 (CPWC) | 47.19 ms | 21.2 |
 | 5 (CPWC) | 78.64 ms | 12.7 |
 
-DSP cost: each lane performs **5 multiplies per clock** — `dx²`, range→sample
-(`d·fs/c`), interpolation (`frac·Δ`), apodisation aperture (`|dx|·2F#/z`), and
-`sample·apod`. 16 lanes × 5 = **80 multipliers = 40 DSP blocks**, leaving **44 of 84**
-for the final-angle Hilbert, the envelope and the `log2` LUT. The budget closes.
+(Beware the older reading "one output sample per lane per clock": it implies eight
+channel contributions per lane per clock, 640 multipliers and 320 DSP blocks, and does
+not fit. The 16-to-1 tree is what makes the budget close.)
+
+### DSP budget and the exact Cyclone V modes
+
+An A4 block holds **two `18×18` multipliers** (`18×18`/`18×19` modes) or **one**
+wider multiplier (`18×25`, `20×24`, `27×27`). Per lane, per clock:
+
+| # | Multiply | Operands | Mode | Blocks/lane |
+| --- | --- | --- | --- | --- |
+| 1 | `dx²` | 17×17 signed | `18×18` | 0.5 |
+| 2 | `\|dx\|·2F#` | 16×14 unsigned | `18×18` | 0.5 |
+| 3 | `((\|dx\|·2F#)>>6)·inv_z` | 18×10 (`S=22`) | `18×18` | 0.5 |
+| 4 | `frac·Δ` | 6×17 signed | `18×18` | 0.5 |
+| 5 | `rf_i·row_apod` | 19×16 (`Q15.3 × Q1.15`) | `18×19` | 0.5 |
+| | | | **total** | **2.5** |
+
+16 lanes × 2.5 = **40 of 84 blocks**. There is no `d·fs/c` term: the geometry is
+already in samples. Two multipliers are **shared, not per lane**: the `tx` leg's
+`z·cosθ` and `(x_p−x_c)·sinθ` need 16×22 operands, so they are `18×25` mode, one block
+each. The post-DAS Hilbert (8 non-zero taps) is 4 blocks and the envelope `18×18` is
+1, so the full datapath is **47 of 84**, leaving 37.
+
+Two choices keep it there:
+
+* **`rf_i` is 19-bit Q15.3, not 20-bit Q15.4.** Q15.3 of a full-scale int16 reaches
+  `32767·8 = 262,136 < 2¹⁸`, so `rf_i·row_apod` stays in `18×19` mode. Q15.4 would
+  force `20×24` (1 block/lane, **+8 blocks**). Measured cost of the extra fraction
+  bit: **0.01 dB** (47.30 vs 47.31 dB on PICMUS), so Q15.3 is adopted.
+* **`row_apod[0..63] = (hann[i]·z_gain) >> 15` is precomputed per row.** The lane then
+  does one multiply instead of two, saving **8 blocks** (16 lanes × 0.5). The hardware
+  realisation is a 64-entry shadow LUT double-buffered and refreshed at row rate
+  (~1–2 MLAB), not a 768-row table (which would be 76.8 M10K).
+
+**Depth reciprocal.** The apodisation index divides by `z`: `index = 64·|dx|/(z/2F#)`.
+The divider is replaced by a per-row reciprocal `inv_z = 2^S / z_q6`, with the
+numerator pre-shifted by 6 bits so the lane multiply is 18×18. Measured: `S = 22`
+gives a 10-bit reciprocal and at most one index bin of error, and **no parity cost**
+(+0.18 dB PICMUS, +0.03 dB carotid); `S = 30` gives an 18-bit reciprocal and <0.01 bin
+but no accuracy benefit that survives the display. `S = 22` is adopted.
 
 The earlier "15 angles / 30 FPS does not fit" alarm is withdrawn: it assumed a fixed
 15-angle CPWC, which is not the baseline. `N_pw` is a CSR field in {1, 3, 5}, and at 5
-angles the A4 still has 12.7 FPS and 44 spare DSP blocks.
+angles the A4 still has 12.7 FPS and 37 spare DSP blocks.
 
 ## F2S traffic
 
@@ -339,7 +509,7 @@ angles the A4 still has 12.7 FPS and 44 spare DSP blocks.
 | `F2S_0` RF read | 5 × 458,752 B | 2.29 MB | 29.2 |
 | `F2S_1` accumulator reads | 4 × 786,432 B | 3.15 MB | 40.0 |
 | `F2S_2` accumulator writes + pixels | 4 × 786,432 B + 196,608 B | 3.34 MB | 42.5 |
-| **Total** | | **8.78 MB** | **111.7** |
+| **Total** | | **8,781,824 B** | **111.67** |
 
 Unit arithmetic, so the table can be re-derived rather than trusted[^f2s]:
 
@@ -351,7 +521,7 @@ Unit arithmetic, so the table can be re-derived rather than trusted[^f2s]:
   accumulator (4 × 768 KiB), and the **final angle** runs the on-chip Hilbert and writes
   uint8 pixels (192 KiB). The compounded frame is finished by that write, so the
   per-angle Hilbert costs no extra accumulator pass — only the 192 KiB pixel write.
-* 8,781,824 B × 12.72 FPS = 111.7 MB/s.
+* 8,781,824 B × 12.72 FPS = **111.67 MB/s**.
 
 [^f2s]: An earlier revision quoted 24.4 / 39.0 / 41.4 MB/s and ~105 MB/s total. Those
     divide the same frame bytes at the old 1,536-sample slice (`5 × 384 KiB = 1.97 MB`,
@@ -364,23 +534,59 @@ port's 800 MB/s peak. A tenth accumulator pass (the initial write of angle 0, if
 merged into the first read-modify-write) would add ~10 MB/s; the conclusion does not
 change. At 1 PW the same frame costs about a fifth of this.
 
+### `F2S_2` dual-stream ordering
+
+`F2S_2` carries **two streams with different burst lengths**: 16-beat (128 B) int32
+`ACC_POOL` writes during angles 1…K−1, and 256 B-per-row uint8 `PIXEL_POOL` writes
+(two 16-beat bursts) on the final angle. The ordering is part of the interface, not a
+scheduling detail:
+
+1. The write engine is **drained at every stream switch**. It does not assert the next
+   `AWVALID`/`WVALID` until the previous burst's `BVALID` has returned, so an ACC burst
+   and a pixel burst are never interleaved, split or coalesced.
+2. Before angle *a+1* issues its first `F2S_1` read, **every `ACC_POOL` write of angle
+   *a* has returned its final `BRESP`** (the `BVALID` barrier). `WLAST` is not a
+   completion point.
+3. Before the final angle issues its first pixel write, the last `F2S_1` read of the
+   final angle has returned `RLAST` and no ACC write is outstanding — the pixel depends
+   on the completed compounded accumulator.
+4. `FRAME_DONE_CORE1`/`_CORE0` assert **only after the final `PIXEL_POOL` `BVALID`**, so
+   the 192 KiB frame is visible to any later reader.
+
+Consequence: `PIXEL_POOL` stays 192 KiB of `uint8`; the ordering costs no extra DDR3
+traffic and no staging buffer.
+
 ## Host ingest (probe emulator → HPS)
 
-- One RF angle is 128 × 1,792 × 2 B = 458,752 B = **312 UDP datagrams** at 1,472 B
-  payload (MTU 1500, IPv4 + UDP headers). At the old 1,536-sample slice it was 268.
-- Header v1 is a fixed **32 B little-endian** block — magic/version, frame id, byte
-  offset, payload length, `n_el`, `n_ax`, slab rows, angle index, `N_pw`, flags, and the
-  Q2.21 `cosθ`/`sinθ` pair — followed by a byte range of the sample-major buffer. The
-  payload is addressed in bytes, not rows, so the MTU is used exactly (5.75 rows would
-  otherwise waste 13 % of every packet); `sample_offset`, `n_samples` and `slab_index`
-  are derived from `byte_offset`. Coefficients in every datagram keep a lost packet
-  from losing the angle. Full table: `host/probe.py`.
+The wire format is **`us::RfPktHdr` in `sw/hps/app/udp_ingest.hpp`**, not a separate
+sketch: the receiver that lands on Core 0 is the contract, and `host/probe.py` mirrors
+that struct byte for byte. `host/tests/test_probe.py` compiles a translation unit
+against the real header and compares `sizeof`, every `offsetof` and every constant, so
+the two cannot drift.
+
+- One RF angle is 128 × 1,792 × 2 B = 458,752 B = **319 UDP datagrams** carrying
+  1,440 B each: 32 B header + 1,440 B = 1,472 B of application data = 1,500 B MTU
+  minus IPv4 (20) and UDP (8). The last datagram carries 832 B. (Chunking to whole
+  256 B rows would be 5 rows = 1,280 B and 358 datagrams — 12 % more packets for no
+  gain, because the receiver memcpy()s at a byte offset.)
+- Header v1, **32 B, network byte order**: magic `'USRF'`, version, flags (bit 0 =
+  last angle of the frame, bit 1 = last datagram of the angle), `frame_seq`,
+  `angle`, `n_pw`, `pkt_index`, `pkt_count`, `payload_len`, `byte_offset`, `n_ax`,
+  `n_el`, `reserved`. The payload is a byte range of the sample-major buffer, so it
+  never aligns to a row and the MTU is used exactly.
+- The Q2.21 `cosθ`/`sinθ` pair is **not** on the wire. It is a per-angle CSR write
+  from the driver, not ingest metadata: a lost datagram must not be able to lose a
+  coefficient, and the receiver has no use for one. (`sample_offset`, `n_samples`
+  and `slab_index` are likewise derived from `byte_offset`.)
 - Reassembly is **coverage-based**, not sequence-based: the merged byte spans must
-  reach `n_ax·n_el·2`, so a drop is reported as a byte range and a duplicate is counted.
-  `host/probe.py` is the reference; `host/tests/test_probe.py` loops a quantised
-  5-angle frame through 127.0.0.1 and gets it back bit-identical.
+  reach `n_ax·n_el·2`, so a drop is reported as a byte range and a duplicate is
+  counted. `host/probe.py` is the reference; `host/tests/test_probe.py` loops a
+  quantised 5-angle in-vivo frame through 127.0.0.1 and gets it back bit-identical,
+  and streams two such frames into the compiled `udp_ingest` binary — 319 datagrams
+  per angle, 5 angles, 2 frames, `0 bad, 0 gaps, 2 frames complete`.
 - Emulator pacing is per **angle slot**: 25.17 M sample-channels / 1.6 G/s = 15.73 ms,
-  so 63.6 / 21.2 / 12.7 FPS at `N_pw` = 1 / 3 / 5, with absolute deadlines.
+  so 63.6 / 21.2 / 12.7 FPS at `N_pw` = 1 / 3 / 5, with absolute deadlines on
+  `time.perf_counter_ns()`.
 - Receiver uses `recvmmsg()` with a preallocated `mmsghdr` batch (32–64 slots),
   `SO_RCVBUF` raised, one `memcpy` per datagram into the ring staging buffer.
 - No jumbo frames, no `SIGIO`, no allocation in the hot path; drops are counted.
@@ -388,6 +594,11 @@ change. At 1 PW the same frame costs about a fifth of this.
   ~20k/s as well, so the receiver budget is flat across `N_pw`. Measured on loopback:
   a CPython receiver tops out at ~15k datagrams/s, which is why the Python loopback
   test throttles the sender — the budget belongs to the C `recvmmsg()` path.
+
+> The 1,536-sample drift is **resolved**: `sw/hps/app/udp_ingest.hpp` on `main` is at
+> 1,792 samples / 319 datagrams, and `host/tests/test_probe.py` no longer rewrites
+> `kSamples`.
+
 
 ## Open items
 
@@ -401,13 +612,19 @@ change. At 1 PW the same frame costs about a fifth of this.
    column tile (16 columns × 768 depths × int32 = 49 KB ≈ 39 M10K) would remove it at
    high `N_pw` — decide only if a mode needs it.
 4. Physiological tracking on Core 1 or fabric, and whether 64 KB OCRAM is enough.
-5. Confirm the delivered `tue-carotid` record length (2,176 samples) and the 1,792
+5. ~~Confirm the delivered `tue-carotid` record length (2,176 samples) and the 1,792
    slice against its real `t0_delays` / `initial_times` when the file is first opened;
-   re-run `host/dataset.py` + `host/ref_fp64.py` on it, not on PICMUS.
-6. `tx_delay_offset` is now a window register, not `initial_times`. Its per-angle
-   values need to be generated from the slab map and checked against the 512-sample
-   ring in simulation. `ref_fixed` already derives them from the slab and asserts, but
-   the RTL must generate the same numbers.
+   re-run `host/dataset.py` + `host/ref_fp64.py` on it, not on PICMUS.~~
+   **Done 2026-11-19**: 2,176 confirmed, 1,792 slice confirmed at 44.155 mm, the
+   delay law holds to 0.0004 sample after removing a per-angle leading-edge constant
+   (which is *not* applied), and `ref_fixed` matches `ref_fp64` at 39.2/0.9989 on the
+   in-vivo frame with the 128-row ring at 450/510. `host/carotid.py` reproduces it.
+6. ~~`tx_delay_offset` is now a window register, not `initial_times`.~~
+   **Resolved 2026-11-19**: the ring is circular (`k[8:0]`, `(j+1) mod 256`) and fill
+   is governed by the closed-form two-sided per-row watermark
+   `floor(row_max[z]) + 1 <= write_k <= floor(row_min[z]) + 511`, so no per-slab
+   prefetch or table is needed. `ref_fixed` asserts it on PICMUS and the recorded
+   carotid delays with zero violations. The RTL generates `write_k` from `row_max`.
 7. **PICMUS's deep cyst is at 42.9 mm, outside the 5–35 mm ROI.** A 5–35 mm frame is
    therefore not evidence about it. Parity on a 35–49 mm slab is measured separately
    (`test_deep_cyst_parity_needs_a_deeper_roi_than_the_fabric_grid`); the ROI itself
@@ -417,3 +634,12 @@ change. At 1 PW the same frame costs about a fifth of this.
    fraction bit. If a future mode needs more parity than 47 dB, the cheapest change is
    1/128 (radicand 35 bits, root 18 bits, `sqrt` 18 stages, interpolator 7 bits); it
    is not needed today and would cost a wider radicand in every lane.
+9. ~~`d·fs/c`, the divide by `z`, the second apodisation multiply, the 20-bit `rf_i`
+   and the 37/19-bit envelope `sqrt`.~~ **Resolved 2026-11-19**: geometry is in
+   samples; `z` uses a 10-bit per-row reciprocal (`S = 22`); `row_apod` is precomputed
+   at row rate; `rf_i` is 19-bit Q15.3; the envelope is 36 → 18. The lane total is
+   2.5 DSP blocks (40 of 84), and the measured parity is in the table above.
+10. **Log peak is one frame lagged** (`LOG_REF_PEAK` / `FRAME_PEAK_ENV`, ADR-0003 §6).
+    Software must write the previous frame's `FRAME_PEAK_ENV` before releasing the next
+    frame; leaving `LOG_REF_PEAK = 0` falls back to the in-frame peak and is a debug
+    mode, not the production path.

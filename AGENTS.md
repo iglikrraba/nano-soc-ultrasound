@@ -75,11 +75,19 @@ Interfaces are frozen. Changing any of these is an ADR first (see ADR-0002).
    AXI3: max 16-beat bursts, no QoS, no AXI4 features.
 3. **`BVALID` barrier between compounded angles.** The next angle's accumulator access
    is not issued until the final `BRESP` of the previous write returns. `BVALID`, not
-   `WLAST`, is the completion point.
-4. **RF DAS is 16 lanes**, one output sample per lane per clock. Each lane costs
-   **5 multipliers per clock** (`dx²`, `d·fs/c`, interpolation, `|dx|·2F#/z`, `sample·apod`)
-   = 80 multipliers = **40 of 84 DSP blocks**, leaving 44 free. Each lane has a
-   **17-stage pipelined `sqrt`** (one result per clock, no stalls).
+   `WLAST`, is the completion point. `F2S_2` carries two streams (int32 `ACC_POOL`
+   writes, then uint8 `PIXEL_POOL` writes); a stream switch happens only at a drained
+   boundary, and `FRAME_DONE` asserts only after the final pixel `BVALID` (ADR-0003 §5).
+4. **RF DAS is 16 parallel lanes, one channel contribution per lane per clock**
+   (8 channels per lane). All 16 lanes collaborate on one shared pixel `(x_p, z)` over
+   8 clocks, summing through a 16-to-1 tree, so the array emits **1 beamformed pixel
+   every 8 clocks**: `16 lanes × 100 MHz / 128 channels = 12.5 Mpix/s → 15.73 ms/angle`.
+   Each lane costs **5 multipliers per clock** (`dx²`, `|dx|·2F#`, `·1/z`, `frac·Δ`,
+   `rf_i·row_apod`); in `18×18`/`18×19` DSP mode (2 multipliers per block) that is
+   **2.5 blocks per lane = 40 of 84 blocks**. The two shared `18×25` steering
+   multiplies, the 15-tap Hilbert (4 blocks) and the envelope (1) live in the
+   remaining 44. Each lane has a **17-stage pipelined `sqrt`** with
+   `LATENCY = ROOT_BITS + 1 = 18` clocks (`LAG = 17`), one result per clock, no stalls.
 5. **RF ring is 128 M10K, int16, Odd/Even interleaved**: `512` samples × `128` channels
    (8 channels per lane), no truncation and no duplication. Even-indexed samples sit in
    the Even blocks, odd in the Odd, so an interpolation pair is always in two different
@@ -115,7 +123,11 @@ Interfaces are frozen. Changing any of these is an ADR first (see ADR-0002).
 8. Core 1 has 64 KB of OCRAM *including* stack. Any change to the map updates
    `docs/architecture/memory-map.md` and the linker script in the same commit.
 9. Every fixed-point signal carries its `Q` format in the port comment and matches
-   `docs/architecture/cpcw-datapath.md`.
+   `docs/architecture/cpcw-datapath.md`. One sign-bit convention: `Qm.n` is signed
+   (`1 + m + n` bits, two's complement) and `UQm.n` is unsigned. Rounding is
+   **two's-complement arithmetic** `shift_right(signed_val + 2**(s-1), s)`: ties go
+   toward `+∞`, never away from zero and never to even. `interp_q4` carries the same
+   deterministic bias as its `+2` adder (`+0.125 LSB` of the Q15.0 input).
 
 ## Working rules
 

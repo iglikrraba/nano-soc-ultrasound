@@ -119,8 +119,22 @@ uint32_t core1_gic_ack(const struct core1_gic *gic)
 	return mmio_r32(gic->gicc + GICC_IAR);
 }
 
+static inline void core1_dsb(void)
+{
+#if defined(__arm__) || defined(__aarch64__)
+	__asm__ volatile("dsb" ::: "memory");
+#else
+	/* Host unit test: no architectural barrier exists, but keep the
+	 * compiler from moving the register access across the call site. */
+	__atomic_thread_fence(__ATOMIC_SEQ_CST);
+#endif
+}
+
 void core1_gic_eoi(const struct core1_gic *gic, uint32_t iar)
 {
+	/* Ordered before EOIR: every device access made by the handler must be
+	 * complete before a level-sensitive interrupt is deactivated. */
+	core1_dsb();
 	/* Write back the whole IAR value: the CPU-ID field must be preserved. */
 	mmio_w32(gic->gicc + GICC_EOIR, iar);
 }

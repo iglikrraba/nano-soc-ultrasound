@@ -13,8 +13,11 @@ Conventions (see ``docs/architecture/cpcw-datapath.md``):
 
 * ``offset[a] == 0``. The stored RF time base has sample 0 at the wavefront crossing
   ``z = 0``; ``initial_times[a]`` is the non-negative element firing offset and is
-  **not** applied. The three-way test in ``host/inspect_picmus.py`` measures this
-  (coherent envelope 6.8x higher, cyst gCNR 0.87 vs 0.28 under the wrong offset).
+  **not** applied. The three-way test in ``host/inspect_picmus.py`` measures this:
+  mean coherent envelope **1.00** at zero offset vs **0.038** / **0.033** with
+  ``+initial_times`` / ``−initial_times`` (26× lower), and cyst-0 gCNR **0.983** vs
+  **0.355** / **0.427**. Quoting those four numbers matters — an earlier revision of
+  this file carried 6.8× and "0.87 vs 0.28", which match no measured row.
 * transmit: positive θ travels toward +x.
 * dynamic receive aperture: ``|x_p - x_e| <= z_p / (2 F#)``, Hanning weighted.
 * envelope: analytic signal along the axial direction, ``|.|``.

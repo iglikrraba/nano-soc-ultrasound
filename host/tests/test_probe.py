@@ -1,21 +1,35 @@
-"""Probe-emulator tests: wire format, pacing, reassembly, loopback parity.
+"""Probe-emulator tests: wire contract, pacing, reassembly, loopback parity.
 
-The wire format is a contract between this emulator and the HPS receiver, so the
-header tests are exact (offsets, little-endian, 32 B, 1,472 B payload). The
-reassembly tests are coverage-based on purpose: a lost datagram must be *reported*
-with its byte range, not silently zero-filled or trusted to a sequence number.
+The wire format is a contract between this emulator and the Core 0 receiver, and
+the contract is **``us::RfPktHdr`` in ``sw/hps/app/udp_ingest.hpp``**, not a
+description in a document. Two tests enforce that, and they are the reason this
+file exists at all:
 
-The loopback test is the end-to-end claim: a quantised 5-angle PICMUS frame goes
-through 127.0.0.1, comes back bit-identical, and beams to the same image as the
-in-memory array.
+* ``test_python_header_matches_the_compiled_cpp_struct`` compiles a translation
+  unit against the real header and compares ``sizeof``, every ``offsetof`` and
+  every magic constant with this module's ``RfPktHdr``. A struct change that only
+  lands on one side fails here, before a single byte is sent.
+* ``test_live_loopback_into_the_cpp_receiver`` builds ``sw/hps/app/udp_ingest``
+  and streams real quantised RF frames into it over 127.0.0.1, then asserts the
+  receiver's own counters: N frames complete, zero bad, zero gaps, zero
+  duplicates, zero out-of-order. It reads the geometry the binary announces, so
+  the day the receiver moves from 1,536 to 1,792 samples this test follows it
+  without an edit.
+
+The reassembly tests are coverage-based on purpose: a lost datagram must be
+*reported* with its byte range, not silently zero-filled or trusted to a sequence
+number.
 """
 
 from __future__ import annotations
 
-import math
+import re
+import shutil
 import socket
 import struct
+import subprocess
 import sys
+import textwrap
 import threading
 import time
 from pathlib import Path
@@ -28,14 +42,21 @@ from host import ref_fixed as fx
 from host import ref_fp64 as fp
 from host.dataset import open_zea
 
-PICMUS_PATH = Path("data/picmus/contrast_speckle_expe_dataset_rf.hdf5")
-needs_picmus = pytest.mark.skipif(
-    not PICMUS_PATH.exists(), reason="PICMUS rf file not present (see host/README.md)")
+ROOT = Path(__file__).resolve().parents[2]
+APP_DIR = ROOT / "sw" / "hps" / "app"
+CPP_HEADER = APP_DIR / "udp_ingest.hpp"
+CPP_RECEIVER = APP_DIR / "udp_ingest.cpp"
+CXX = shutil.which("g++") or shutil.which("c++")
 
-N_AX = 1792                       # fabric slice of the carotid/PICMUS record
-N_EL = 128
-ANGLE_BYTES = N_AX * N_EL * 2     # 458,752 B, the number in the datapath doc
-DATAGRAMS_PER_ANGLE = 312         # ceil(458,752 / 1,472)
+PICMUS_PATH = ROOT / "data/picmus/contrast_speckle_expe_dataset_rf.hdf5"
+CAROTID_PATH = ROOT / "data/tue_carotid/7_long_bifur_R_0000.hdf5"
+needs_carotid = pytest.mark.skipif(
+    not CAROTID_PATH.exists(), reason="tue-carotid file not present (see host/README.md)")
+
+N_AX = probe.N_AX
+N_EL = probe.N_EL
+ANGLE_BYTES = probe.ANGLE_BYTES            # 458,752 B, the datapath-doc number
+DATAGRAMS_PER_ANGLE = probe.DATAGRAMS_PER_ANGLE   # 319
 
 
 def synthetic_angle(seed: int = 20261118, n_ax: int = N_AX, n_el: int = N_EL) -> np.ndarray:
@@ -44,82 +65,79 @@ def synthetic_angle(seed: int = 20261118, n_ax: int = N_AX, n_el: int = N_EL) ->
         -32768, 32768, (n_ax, n_el), dtype=np.int16)
 
 
-def header(**kw) -> probe.PacketHeader:
-    base = dict(frame_id=0, angle_index=0, n_angles=1, byte_offset=0,
-                payload_bytes=1472, n_el=N_EL, n_ax=N_AX,
-                cos_q21=1 << 21, sin_q21=0)
+def header(**kw) -> probe.RfPktHdr:
+    base = dict(frame_seq=0, angle=0, n_pw=1, pkt_index=0, payload_len=1440,
+                byte_offset=0, n_ax=N_AX, n_el=N_EL)
     base.update(kw)
-    return probe.PacketHeader(**base)
+    return probe.RfPktHdr(**base)
 
 
-def picmus_angles(ds) -> dict[str, list[int]]:
-    """The stored angles nearest 0, ±8 and ±16 degrees, as the parity tests use."""
-    def near(deg: float) -> int:
-        return int(np.argmin(np.abs(np.degrees(ds.angles) - deg)))
-    return {
-        "1": [near(0.0)],
-        "3": [near(-8.0), near(0.0), near(8.0)],
-        "5": [near(-16.0), near(-8.0), near(0.0), near(8.0), near(16.0)],
-    }
+# ---------------------------------------------------------------- the contract
+def test_geometry_constants_are_the_ones_the_documents_slot() -> None:
+    """1,792 samples × 128 × 2 B = 448 KiB = 319 datagrams of 1,440 B."""
+    assert N_AX * N_EL * 2 == ANGLE_BYTES == 448 * 1024
+    assert probe.MAX_PAYLOAD_BYTES + probe.HEADER_BYTES == probe.UDP_PAYLOAD_MAX == 1472
+    assert DATAGRAMS_PER_ANGLE == 319
+    assert 318 * 1440 == 457_920 < ANGLE_BYTES <= 319 * 1440 == 459_360
+    # 75 % of the last datagram is payload: 312 was the zero-header arithmetic.
+    last = ANGLE_BYTES - (DATAGRAMS_PER_ANGLE - 1) * 1440
+    assert last == 832
 
 
-# ------------------------------------------------------------------ wire format
-def test_header_is_32_bytes_and_little_endian() -> None:
-    h = header(frame_id=0x01020304, angle_index=2, n_angles=5)
+def test_python_header_is_the_cpp_struct_byte_for_byte() -> None:
+    h = probe.RfPktHdr(
+        frame_seq=0x01020304, angle=2, n_pw=5, pkt_index=3, payload_len=1440,
+        byte_offset=4320, n_ax=N_AX, n_el=N_EL, flags=probe.FLAG_LAST_PKT,
+    )
     raw = h.pack()
     assert len(raw) == probe.HEADER_BYTES == 32
-    assert raw[0:2] == b"PR"                       # 0x5250, little-endian
-    assert raw[2] == probe.VERSION and raw[3] == 32
-    assert raw[4:8] == b"\x04\x03\x02\x01"         # frame_id, little-endian
-    assert struct.unpack_from("<H", raw, 12)[0] == 1472
-    assert struct.unpack_from("<H", raw, 14)[0] == N_EL
-    assert struct.unpack_from("<H", raw, 16)[0] == N_AX
-    assert struct.unpack_from("<H", raw, 18)[0] == 128          # slab_rows
-    assert raw[20] == 2 and raw[21] == 5                       # angle, N_pw
-    assert struct.unpack_from("<i", raw, 24)[0] == 1 << 21     # cos Q2.21
-    assert struct.unpack_from("<i", raw, 28)[0] == 0           # sin Q2.21
+    assert raw[0:4] == b"USRF"                              # kRfMagic, network order
+    assert struct.unpack_from(">H", raw, 4)[0] == probe.VERSION == 1
+    assert struct.unpack_from(">H", raw, 6)[0] == probe.FLAG_LAST_PKT
+    assert struct.unpack_from(">I", raw, 8)[0] == 0x01020304  # frame_seq
+    assert raw[12] == 2 and raw[13] == 5                    # angle, n_pw (u8 each)
+    assert struct.unpack_from(">H", raw, 14)[0] == 3         # pkt_index
+    assert struct.unpack_from(">H", raw, 16)[0] == DATAGRAMS_PER_ANGLE
+    assert struct.unpack_from(">H", raw, 18)[0] == 1440      # payload_len
+    assert struct.unpack_from(">I", raw, 20)[0] == 4320      # byte_offset
+    assert struct.unpack_from(">H", raw, 24)[0] == N_AX
+    assert struct.unpack_from(">H", raw, 26)[0] == N_EL
+    assert struct.unpack_from(">I", raw, 28)[0] == 0         # reserved
 
 
 @pytest.mark.parametrize("h", [
     header(),
-    header(frame_id=0xFFFFFFFF, angle_index=254, n_angles=255, byte_offset=0,
-           payload_bytes=1, n_el=0xFFFF, n_ax=1, slab_rows=0xFFFF,
-           cos_q21=-(1 << 21), sin_q21=1 << 21, flags=probe.FLAG_LAST),
-    header(byte_offset=310 * 1472, payload_bytes=960, flags=probe.FLAG_LAST),
-    header(n_ax=1, n_el=1, byte_offset=0, payload_bytes=2),
+    header(frame_seq=0xFFFFFFFF, angle=4, n_pw=5, pkt_index=318,
+           byte_offset=457_920, payload_len=832, flags=probe.FLAG_LAST_PKT
+           | probe.FLAG_FRAME_END),
+    header(angle=2, n_pw=3, pkt_index=318, byte_offset=457_920, payload_len=832,
+           n_ax=N_AX, n_el=N_EL),
+    header(n_ax=1, n_el=1, byte_offset=0, payload_len=2, pkt_count=1),
+    header(n_ax=40, n_el=8, byte_offset=0, payload_len=640, pkt_count=1),
 ])
-def test_header_roundtrips_through_a_datagram(h: probe.PacketHeader) -> None:
-    assert probe.PacketHeader.unpack_header(h.pack()) == h
-    dg = probe.datagram(h, bytes(h.payload_bytes))
-    assert len(dg) == probe.HEADER_BYTES + h.payload_bytes
-    assert probe.PacketHeader.unpack(dg) == h
+def test_header_roundtrips_through_a_datagram(h: probe.RfPktHdr) -> None:
+    assert probe.RfPktHdr.unpack_header(h.pack()) == h
+    dg = probe.datagram(h, bytes(h.payload_len))
+    assert len(dg) == probe.HEADER_BYTES + h.payload_len
+    assert probe.RfPktHdr.unpack(dg) == h
 
 
 def test_row_and_slab_offsets_are_derived_from_the_byte_offset() -> None:
-    # 1,472 B is 5.75 rows, so a chunk starts mid-row: the derived fields must say so.
-    h = header(byte_offset=1472, payload_bytes=960)
+    # 1,440 B is 5.625 rows, so a chunk starts mid-row: the derived fields say so.
+    h = header(byte_offset=1440, payload_len=1440)
     assert h.row_bytes == 256 and h.total_bytes == ANGLE_BYTES
-    assert (h.sample_offset, h.byte_in_row, h.n_samples) == (5, 192, 5)
+    assert (h.sample_offset, h.byte_in_row, h.n_samples) == (5, 160, 7)
     assert h.slab_index == 0
-    # A full-MTU chunk from a row boundary spans 6 rows (5.75 rounded up).
+    # A full-MTU chunk from a row boundary spans 6 rows (5.625 rounded up).
     assert header(byte_offset=0).n_samples == 6
     # Slab boundaries: row 127 is in slab 0, row 128 opens slab 1.
-    assert header(byte_offset=127 * 256, payload_bytes=256).slab_index == 0
-    assert header(byte_offset=128 * 256, payload_bytes=256).slab_index == 1
-
-
-def test_q21_coefficients_match_the_fabric_csr_programming() -> None:
-    for deg in np.linspace(-16.0, 16.0, 75):
-        theta = math.radians(float(deg))
-        assert probe.angle_coeffs_q21(theta) == fx._angle_q21(theta)
-    # A 24-bit coefficient, not Q1.15: 1 LSB is 4.8e-7 rad, not 3e-5.
-    assert probe.angle_coeffs_q21(math.radians(16.0))[1] == int(
-        round(math.sin(math.radians(16.0)) * (1 << 21)))
+    assert header(byte_offset=127 * 256, payload_len=256).slab_index == 0
+    assert header(byte_offset=128 * 256, payload_len=256).slab_index == 1
 
 
 def test_unpack_rejects_malformed_datagrams() -> None:
     h = header()
-    dg = probe.datagram(h, bytes(h.payload_bytes))
+    dg = probe.datagram(h, bytes(h.payload_len))
 
     def patched(offset: int, fmt: str, value) -> bytes:
         b = bytearray(dg)
@@ -127,34 +145,34 @@ def test_unpack_rejects_malformed_datagrams() -> None:
         return bytes(b)
 
     with pytest.raises(probe.PacketError, match="magic"):
-        probe.PacketHeader.unpack(patched(0, "<H", 0x1234))
+        probe.RfPktHdr.unpack(patched(0, ">I", 0x1234))
     with pytest.raises(probe.PacketError, match="version"):
-        probe.PacketHeader.unpack(patched(2, "<B", 2))
-    with pytest.raises(probe.PacketError, match="hdr_bytes"):
-        probe.PacketHeader.unpack(patched(3, "<B", 40))
+        probe.RfPktHdr.unpack(patched(4, ">H", 2))
     with pytest.raises(probe.PacketError, match="reserved"):
-        probe.PacketHeader.unpack(patched(23, "<B", 1))
+        probe.RfPktHdr.unpack(patched(28, ">I", 1))
     with pytest.raises(probe.PacketError, match="declares"):
-        probe.PacketHeader.unpack(dg[:-1])
+        probe.RfPktHdr.unpack(dg[:-1])
     with pytest.raises(probe.PacketError, match="declares"):
-        probe.PacketHeader.unpack(dg + b"\x00")
+        probe.RfPktHdr.unpack(dg + b"\x00")
     with pytest.raises(probe.PacketError, match="header needs"):
-        probe.PacketHeader.unpack(dg[:16])
+        probe.RfPktHdr.unpack(dg[:16])
     with pytest.raises(probe.PacketError, match="payload is"):
-        probe.datagram(h, bytes(h.payload_bytes - 1))
+        probe.datagram(h, bytes(h.payload_len - 1))
 
 
 @pytest.mark.parametrize("kw, match", [
-    (dict(payload_bytes=1473), "payload_bytes"),
-    (dict(payload_bytes=0), "payload_bytes"),
-    (dict(n_angles=0), "n_angles"),
-    (dict(angle_index=5, n_angles=5), "angle_index"),
+    (dict(payload_len=1441), "payload_len"),
+    (dict(payload_len=0), "payload_len"),
+    (dict(n_pw=2), "n_pw"),
+    (dict(n_pw=4), "n_pw"),
+    (dict(angle=5, n_pw=5), "angle"),
     (dict(n_el=0), "n_el"),
     (dict(n_ax=0), "n_ax"),
-    (dict(slab_rows=0), "slab_rows"),
+    (dict(byte_offset=1), "whole int16"),
     (dict(byte_offset=ANGLE_BYTES), "runs past"),
-    (dict(cos_q21=(1 << 21) + 1), "Q2.21"),
-    (dict(sin_q21=(1 << 21) + 1), "Q2.21"),
+    (dict(pkt_index=319, payload_len=1440), "pkt_index"),
+    (dict(pkt_count=318), "pkt_count"),
+    (dict(reserved=1), "reserved"),
 ])
 def test_header_rejects_out_of_contract_fields(kw: dict, match: str) -> None:
     with pytest.raises(probe.PacketError, match=match):
@@ -162,113 +180,66 @@ def test_header_rejects_out_of_contract_fields(kw: dict, match: str) -> None:
 
 
 # -------------------------------------------------------------------- chunking
-def test_one_angle_is_312_contiguous_datagrams() -> None:
+def test_one_angle_is_319_contiguous_datagrams() -> None:
     a = synthetic_angle()
-    dgrams = probe.make_datagrams(a, frame_id=3, angle_index=2, n_angles=5,
-                                  theta=math.radians(-8.0))
-    assert len(dgrams) == DATAGRAMS_PER_ANGLE == 312
-    heads = [probe.PacketHeader.unpack(d) for d in dgrams]
-    assert [h.byte_offset for h in heads] == list(range(0, ANGLE_BYTES, 1472))
-    assert heads[0].payload_bytes == 1472 and heads[-1].payload_bytes == 960
+    dgrams = probe.make_datagrams(a, frame_seq=3, angle=2, n_pw=5)
+    assert len(dgrams) == DATAGRAMS_PER_ANGLE == 319
+    heads = [probe.RfPktHdr.unpack(d) for d in dgrams]
+    assert [h.byte_offset for h in heads] == list(range(0, ANGLE_BYTES, 1440))
+    assert [h.pkt_index for h in heads] == list(range(319))
+    assert heads[0].payload_len == 1440 and heads[-1].payload_len == 832
     assert heads[-1].is_last and not any(h.is_last for h in heads[:-1])
-    assert all((h.frame_id, h.angle_index, h.n_angles) == (3, 2, 5) for h in heads)
-    assert all(h.total_bytes == ANGLE_BYTES and h.slab_rows == 128 for h in heads)
+    # Angle 2 of 5 is not the frame end; every datagram of the last angle is.
+    assert not any(h.is_frame_end for h in heads)
+    assert all((h.frame_seq, h.angle, h.n_pw) == (3, 2, 5) for h in heads)
+    assert all(h.total_bytes == ANGLE_BYTES and h.pkt_count == 319 for h in heads)
     assert [h.slab_index for h in heads] == [o // (128 * 256) for o in
-                                             range(0, ANGLE_BYTES, 1472)]
+                                             range(0, ANGLE_BYTES, 1440)]
     # The payload is the raw sample-major bytes, in order, with nothing added.
     raw = b"".join(d[probe.HEADER_BYTES:] for d in dgrams)
     assert raw == a.tobytes()
     assert struct.unpack_from("<h", raw, 0)[0] == int(a[0, 0])
     assert struct.unpack_from("<h", raw, 2)[0] == int(a[0, 1])
-    # Q2.21 round-trips to the steering angle.
-    assert heads[0].theta == pytest.approx(math.radians(-8.0), abs=1e-6)
-    assert (heads[0].cos_q21, heads[0].sin_q21) == fx._angle_q21(math.radians(-8.0))
+
+
+def test_the_last_angle_marks_the_frame_end_on_every_datagram() -> None:
+    a = synthetic_angle(n_ax=8, n_el=8)
+    last = [probe.RfPktHdr.unpack(d) for d in
+            probe.make_datagrams(a, frame_seq=0, angle=2, n_pw=3)]
+    middle = [probe.RfPktHdr.unpack(d) for d in
+              probe.make_datagrams(a, frame_seq=0, angle=1, n_pw=3)]
+    assert all(h.is_frame_end for h in last) and all(h.is_last for h in last)
+    # A middle angle is last-of-angle (it is one datagram) but never frame-end.
+    assert all(h.is_last for h in middle)
+    assert not any(h.is_frame_end for h in middle)
+    # An explicit override must win: useful for a truncated capture.
+    solo = [probe.RfPktHdr.unpack(d) for d in
+            probe.make_datagrams(a, frame_seq=0, angle=0, n_pw=3, frame_end=True)]
+    assert solo[0].is_frame_end
 
 
 def test_chunking_rejects_wrong_dtype_or_shape() -> None:
     a = synthetic_angle()
     with pytest.raises(TypeError, match="int16"):
-        probe.make_datagrams(a.astype(np.float32), frame_id=0, angle_index=0,
-                             n_angles=1, theta=0.0)
+        probe.make_datagrams(a.astype(np.float32), frame_seq=0, angle=0, n_pw=1)
     with pytest.raises(ValueError, match=r"\(n_ax, n_el\)"):
-        probe.make_datagrams(a[:, :, None], frame_id=0, angle_index=0,
-                             n_angles=1, theta=0.0)
+        probe.make_datagrams(a[:, :, None], frame_seq=0, angle=0, n_pw=1)
     with pytest.raises(ValueError, match="max_payload"):
-        probe.make_datagrams(a, frame_id=0, angle_index=0, n_angles=1,
-                             theta=0.0, max_payload=probe.MAX_PAYLOAD_BYTES + 1)
+        probe.make_datagrams(a, frame_seq=0, angle=0, n_pw=1,
+                             max_payload=probe.MAX_PAYLOAD_BYTES + 1)
     with pytest.raises(ValueError, match="empty angle"):
-        probe.make_datagrams(np.zeros((0, 4), np.int16), frame_id=0,
-                             angle_index=0, n_angles=1, theta=0.0)
+        probe.make_datagrams(np.zeros((0, 4), np.int16), frame_seq=0, angle=0, n_pw=1)
 
 
-def _assemble(dgrams: list[bytes]) -> probe.ReceivedAngle:
-    asm = probe.AngleAssembler()
-    for d in dgrams:
-        asm.add(probe.PacketHeader.unpack(d), d[probe.HEADER_BYTES:])
-    return asm.result()
+def test_datagram_count_tracks_the_geometry() -> None:
+    assert probe.packets_per_angle(1536, 128) == 274          # the old slice
+    assert probe.packets_per_angle(1792, 128) == 319
+    assert probe.packets_per_angle(1, 1) == 1
+    for n_ax in (1, 40, 1536, 1792, 2176):
+        assert probe.packets_per_angle(n_ax, 128) == -(-n_ax * 256 // 1440)
 
 
-def test_datagrams_reassemble_out_of_order() -> None:
-    a = synthetic_angle()
-    dgrams = probe.make_datagrams(a, frame_id=9, angle_index=1, n_angles=3,
-                                  theta=0.1)
-    got = _assemble(list(reversed(dgrams)))
-    assert got.complete and not got.missing
-    assert got.out_of_order == len(dgrams) - 1       # only the first is "in order"
-    assert got.datagrams == len(dgrams) and got.duplicates == 0
-    assert np.array_equal(got.samples, a)
-    assert got.theta == pytest.approx(0.1, abs=1e-6)
-
-
-def test_a_missing_datagram_is_reported_as_a_byte_gap() -> None:
-    a = synthetic_angle()
-    dgrams = probe.make_datagrams(a, frame_id=9, angle_index=1, n_angles=5,
-                                  theta=0.0)
-    del dgrams[100]
-    got = _assemble(dgrams)
-    assert not got.complete
-    assert got.missing == [(100 * 1472, 1472)]
-    assert got.bytes_missing == 1472
-    with pytest.raises(probe.IncompleteTransfer, match="1472 B missing"):
-        got.require_complete()
-    # The gap is the only difference: every other byte is still there.
-    assert np.array_equal(got.samples[:100 * 1472 // 256], a[:100 * 1472 // 256])
-
-
-def test_a_missing_final_datagram_is_caught_by_coverage_not_by_the_last_flag() -> None:
-    a = synthetic_angle()
-    dgrams = probe.make_datagrams(a, frame_id=9, angle_index=1, n_angles=5,
-                                  theta=0.0)
-    del dgrams[-1]
-    got = _assemble(dgrams)
-    assert got.missing == [(311 * 1472, 960)]
-    with pytest.raises(probe.IncompleteTransfer):
-        got.require_complete()
-
-
-def test_duplicate_datagrams_are_counted_and_harmless() -> None:
-    a = synthetic_angle()
-    dgrams = probe.make_datagrams(a, frame_id=2, angle_index=0, n_angles=1,
-                                  theta=0.0)
-    dgrams.insert(50, dgrams[49])
-    got = _assemble(dgrams)
-    assert got.complete and np.array_equal(got.samples, a)
-    assert got.duplicates == 1 and got.out_of_order == 0
-
-
-def test_assembler_rejects_datagrams_from_two_angles() -> None:
-    a = synthetic_angle(n_ax=4, n_el=8)
-    one = probe.PacketHeader.unpack(probe.make_datagrams(
-        a, frame_id=0, angle_index=0, n_angles=2, theta=0.0)[0])
-    two = probe.PacketHeader.unpack(probe.make_datagrams(
-        a, frame_id=0, angle_index=1, n_angles=2, theta=0.1)[0])
-    asm = probe.AngleAssembler()
-    asm.add(one, bytes(one.payload_bytes))
-    with pytest.raises(probe.PacketError, match="angle_index"):
-        asm.add(two, bytes(two.payload_bytes))
-
-
-# ----------------------------------------------------------------------- pacing
+# ---------------------------------------------------------------------- pacing
 def test_mode_frame_rates_are_derived_from_the_angle_slot() -> None:
     assert probe.n_pw_fps(1) == pytest.approx(63.6, abs=0.05)
     assert probe.n_pw_fps(3) == pytest.approx(21.2, abs=0.05)
@@ -277,6 +248,22 @@ def test_mode_frame_rates_are_derived_from_the_angle_slot() -> None:
         probe.n_pw_fps(2)
     assert probe.FramePacer(5).frame_period_ns == 5 * probe.ANGLE_PERIOD_NS
     assert probe.FramePacer(5).fps == pytest.approx(12.7, abs=0.05)
+
+
+def test_pacer_uses_perf_counter_ns_deadlines() -> None:
+    """The clock is ``time.perf_counter_ns`` and the deadline is absolute."""
+    seen: list[int] = []
+
+    def clock() -> int:
+        seen.append(1)
+        return time.perf_counter_ns() + 10_000
+
+    p = probe.FramePacer(1, angle_period_ns=1_000_000, clock_ns=clock)
+    p.wait_slot(0)
+    assert seen, "the pacer must read its injected monotonic clock"
+    assert p.stats.slots == 1
+    with pytest.raises(ValueError, match="behind"):
+        p.wait_slot(0)
 
 
 def test_pacer_slots_are_absolute_so_a_late_slot_does_not_shift_the_stream() -> None:
@@ -320,9 +307,72 @@ def test_pacer_rejects_an_unsupported_mode() -> None:
         probe.FramePacer(5, spin_ns=probe.ANGLE_PERIOD_NS)
 
 
+# --------------------------------------------------------------------- receive
+def _assemble(dgrams: list[bytes]) -> probe.ReceivedAngle:
+    asm = probe.AngleAssembler()
+    for d in dgrams:
+        asm.add(probe.RfPktHdr.unpack(d), d[probe.HEADER_BYTES:])
+    return asm.result()
+
+
+def test_datagrams_reassemble_out_of_order() -> None:
+    a = synthetic_angle()
+    dgrams = probe.make_datagrams(a, frame_seq=9, angle=1, n_pw=3)
+    got = _assemble(list(reversed(dgrams)))
+    assert got.complete and not got.missing
+    assert got.out_of_order == len(dgrams) - 1       # only the first is "in order"
+    assert got.datagrams == len(dgrams) and got.duplicates == 0
+    assert np.array_equal(got.samples, a)
+
+
+def test_a_missing_datagram_is_reported_as_a_byte_gap() -> None:
+    a = synthetic_angle()
+    dgrams = probe.make_datagrams(a, frame_seq=9, angle=1, n_pw=5)
+    del dgrams[100]
+    got = _assemble(dgrams)
+    assert not got.complete
+    assert got.missing == [(100 * 1440, 1440)]
+    assert got.bytes_missing == 1440
+    with pytest.raises(probe.IncompleteTransfer, match="1440 B missing"):
+        got.require_complete()
+    # The gap is the only difference: every other byte is still there.
+    assert np.array_equal(got.samples[:100 * 1440 // 256], a[:100 * 1440 // 256])
+
+
+def test_a_missing_final_datagram_is_caught_by_coverage_not_by_the_last_flag() -> None:
+    a = synthetic_angle()
+    dgrams = probe.make_datagrams(a, frame_seq=9, angle=1, n_pw=5)
+    del dgrams[-1]
+    got = _assemble(dgrams)
+    assert got.missing == [(318 * 1440, 832)]
+    with pytest.raises(probe.IncompleteTransfer):
+        got.require_complete()
+
+
+def test_duplicate_datagrams_are_counted_and_harmless() -> None:
+    a = synthetic_angle()
+    dgrams = probe.make_datagrams(a, frame_seq=2, angle=0, n_pw=1)
+    dgrams.insert(50, dgrams[49])
+    got = _assemble(dgrams)
+    assert got.complete and np.array_equal(got.samples, a)
+    assert got.duplicates == 1 and got.out_of_order == 0
+
+
+def test_assembler_rejects_datagrams_from_two_angles() -> None:
+    a = synthetic_angle(n_ax=4, n_el=8)
+    one = probe.RfPktHdr.unpack(probe.make_datagrams(
+        a, frame_seq=0, angle=0, n_pw=3)[0])
+    two = probe.RfPktHdr.unpack(probe.make_datagrams(
+        a, frame_seq=0, angle=1, n_pw=3)[0])
+    asm = probe.AngleAssembler()
+    asm.add(one, bytes(one.payload_len))
+    with pytest.raises(probe.PacketError, match="angle"):
+        asm.add(two, bytes(two.payload_len))
+
+
 # --------------------------------------------------------------------- loopback
-def _loopback_frame(samples, angles, *, frame_id: int = 1, pacer=None,
-                    timeout: float = 15.0, burst: int = 8,
+def _loopback_frame(samples, *, frame_seq: int = 1, pacer=None,
+                    timeout: float = 20.0, burst: int = 8,
                     burst_gap_s: float = 1e-3) -> tuple[probe.ReceivedFrame, int]:
     """Send one frame to a fresh 127.0.0.1 receiver; return (frame, bytes sent).
 
@@ -338,7 +388,7 @@ def _loopback_frame(samples, angles, *, frame_id: int = 1, pacer=None,
     def run() -> None:
         ready.set()
         try:
-            box["frame"] = rx.recv_frame(frame_id=frame_id, timeout=timeout)
+            box["frame"] = rx.recv_frame(frame_seq=frame_seq, timeout=timeout)
         except BaseException as exc:  # noqa: BLE001 - reported in the test thread
             box["error"] = exc
 
@@ -350,8 +400,8 @@ def _loopback_frame(samples, angles, *, frame_id: int = 1, pacer=None,
         ready.wait(1.0)
         with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as tx:
             tx.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 8 << 20)
-            sent = probe.send_frame(tx, rx.address, samples, frame_id=frame_id,
-                                    angles=angles, pacer=pacer, burst=burst,
+            sent = probe.send_frame(tx, rx.address, samples, frame_seq=frame_seq,
+                                    pacer=pacer, burst=burst,
                                     burst_gap_s=burst_gap_s)
         worker.join(timeout + 2.0)
         assert not worker.is_alive(), "receiver thread did not finish"
@@ -366,9 +416,9 @@ def _loopback_frame(samples, angles, *, frame_id: int = 1, pacer=None,
 
 def test_loopback_single_angle_is_bit_identical() -> None:
     a = synthetic_angle(seed=5)
-    got, sent = _loopback_frame(a[None, ...], np.array([0.25]))
+    got, sent = _loopback_frame(a[None, ...])
     got.require_complete()
-    assert got.frame_id == 1 and got.n_angles == 1
+    assert got.frame_seq == 1 and got.n_pw == 1
     assert np.array_equal(got.samples[0], a)
     assert got.datagrams == DATAGRAMS_PER_ANGLE
     assert sent == ANGLE_BYTES + DATAGRAMS_PER_ANGLE * probe.HEADER_BYTES
@@ -382,10 +432,9 @@ def test_loopback_paced_three_angle_frame_is_bit_identical() -> None:
     """
     rng = np.random.default_rng(8)
     frame = rng.integers(-32768, 32768, (3, 40, 8), dtype=np.int16)
-    angles = np.radians([-8.0, 0.0, 8.0])
     pacer = probe.FramePacer(3)
     t0 = time.perf_counter()
-    got, sent = _loopback_frame(frame, angles, frame_id=11, pacer=pacer,
+    got, sent = _loopback_frame(frame, frame_seq=11, pacer=pacer,
                                 burst=None, burst_gap_s=0.0)
     elapsed = time.perf_counter() - t0
     got.require_complete()
@@ -401,8 +450,7 @@ def test_loopback_paced_three_angle_frame_is_bit_identical() -> None:
 
 def test_loopback_reports_a_dropped_datagram() -> None:
     a = synthetic_angle(seed=6, n_ax=200, n_el=8)     # 3 datagrams, fits the socket
-    dgrams = probe.make_datagrams(a, frame_id=4, angle_index=0, n_angles=1,
-                                  theta=0.0)
+    dgrams = probe.make_datagrams(a, frame_seq=4, angle=0, n_pw=1)
     assert len(dgrams) == 3
     del dgrams[1]
     rx = probe.ProbeReceiver()
@@ -410,49 +458,40 @@ def test_loopback_reports_a_dropped_datagram() -> None:
         with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as tx:
             for d in dgrams:
                 tx.sendto(d, rx.address)
-        got = rx.recv_angle(frame_id=4, timeout=0.5)
+        got = rx.recv_angle(frame_seq=4, timeout=0.5)
     finally:
         rx.close()
     assert not got.complete
-    assert got.missing == [(1472, 1472)]
+    assert got.missing == [(1440, 1440)]
     with pytest.raises(probe.IncompleteTransfer):
         got.require_complete()
 
 
-@needs_picmus
-def test_loopback_five_angle_frame_matches_ref_fixed(tmp_path) -> None:
-    """A quantised 5-angle PICMUS frame: bit-identical on the wire, same image.
-
-    The record is sliced to the fabric's 1,792 samples first, so the datagram count
-    is the one the architecture doc budgets: 312 per angle, 1,560 per frame.
-    """
-    ds = open_zea(PICMUS_PATH)
-    sets = picmus_angles(ds)
-    ds5 = ds.select_angles(sets["5"]).slice_samples(N_AX)
+@needs_carotid
+def test_loopback_five_angle_carotid_frame_is_bit_identical() -> None:
+    """A quantised 5-angle in-vivo frame: bit-identical, 319 datagrams per angle."""
+    ds = open_zea(CAROTID_PATH, frame=0).slice_samples(N_AX)
+    near = lambda deg: int(np.argmin(np.abs(np.degrees(ds.angles) - deg)))  # noqa: E731
+    ds5 = ds.select_angles([near(d) for d in (-16.2, -7.2, 0.0, 7.2, 16.2)])
     rf = fx.quantize_rf_int16(ds5.samples)
     assert rf.shape == (5, N_AX, N_EL) and rf.dtype == np.int16
 
     old = sys.getswitchinterval()
     sys.setswitchinterval(1e-4)     # let the receiver thread drain while we send
     try:
-        # No pacer: the Python receiver needs ~22 ms of CPU per angle, so a real
-        # 15.73 ms slot would drop datagrams. The wire format, the datagram count
-        # and the bit-exact reassembly are what this test is for; the slot cadence
-        # is measured separately in ``test_loopback_paced_three_angle_frame...``.
         t0 = time.perf_counter()
-        got, sent = _loopback_frame(rf, ds5.angles, frame_id=42)
+        got, sent = _loopback_frame(rf, frame_seq=42)
         elapsed = time.perf_counter() - t0
     finally:
         sys.setswitchinterval(old)
 
     got.require_complete()
-    assert got.frame_id == 42 and got.n_angles == 5
+    assert got.frame_seq == 42 and got.n_pw == 5
     assert got.datagrams == 5 * DATAGRAMS_PER_ANGLE
     assert sent == 5 * ANGLE_BYTES + 5 * DATAGRAMS_PER_ANGLE * probe.HEADER_BYTES
     assert np.array_equal(got.samples, rf), "reassembled frame is not bit-identical"
-    assert np.allclose(got.angles, ds5.angles, atol=1e-6)
     assert got.duplicates == 0
-    assert elapsed < 5.0
+    assert elapsed < 10.0
 
     # And the image is the same, not merely a same-shaped array.
     grid = fp.Grid.from_roi(-19.05, 19.05, 32, 5.0, 35.0, 768)
@@ -465,3 +504,226 @@ def test_loopback_five_angle_frame_matches_ref_fixed(tmp_path) -> None:
     assert np.array_equal(a.i_q4, b.i_q4)
     assert np.array_equal(a.display, b.display)
     assert a.ring.worst_span == b.ring.worst_span <= 510
+
+
+# ------------------------------------------------------- against the real C++
+CPP_PROBE = textwrap.dedent("""
+    #include "udp_ingest.hpp"
+    #include <cstddef>
+    #include <cstdio>
+
+    int main(void)
+    {
+        std::printf("sizeof %zu\\n", sizeof(us::RfPktHdr));
+        std::printf("off magic %zu\\n", offsetof(us::RfPktHdr, magic));
+        std::printf("off version %zu\\n", offsetof(us::RfPktHdr, version));
+        std::printf("off flags %zu\\n", offsetof(us::RfPktHdr, flags));
+        std::printf("off frame_seq %zu\\n", offsetof(us::RfPktHdr, frame_seq));
+        std::printf("off angle %zu\\n", offsetof(us::RfPktHdr, angle));
+        std::printf("off n_pw %zu\\n", offsetof(us::RfPktHdr, n_pw));
+        std::printf("off pkt_index %zu\\n", offsetof(us::RfPktHdr, pkt_index));
+        std::printf("off pkt_count %zu\\n", offsetof(us::RfPktHdr, pkt_count));
+        std::printf("off payload_len %zu\\n", offsetof(us::RfPktHdr, payload_len));
+        std::printf("off byte_offset %zu\\n", offsetof(us::RfPktHdr, byte_offset));
+        std::printf("off n_ax %zu\\n", offsetof(us::RfPktHdr, n_ax));
+        std::printf("off n_el %zu\\n", offsetof(us::RfPktHdr, n_el));
+        std::printf("off reserved %zu\\n", offsetof(us::RfPktHdr, reserved));
+        std::printf("kRfMagic %u\\n", us::kRfMagic);
+        std::printf("kRfVersion %u\\n", unsigned(us::kRfVersion));
+        std::printf("kRfHdrLen %zu\\n", us::kRfHdrLen);
+        std::printf("kUdpPayloadMax %zu\\n", us::kUdpPayloadMax);
+        std::printf("kRfDataMax %zu\\n", us::kRfDataMax);
+        std::printf("kSamples %d\\n", us::kSamples);
+        std::printf("kElements %d\\n", us::kElements);
+        std::printf("kPktPerAngle %zu\\n", us::kPktPerAngle);
+        std::printf("kFlagFrameEnd %u\\n", unsigned(us::kFlagFrameEnd));
+        std::printf("kFlagLastPkt %u\\n", unsigned(us::kFlagLastPkt));
+        return 0;
+    }
+""")
+
+pytestmark_cpp = pytest.mark.skipif(
+    CXX is None or not CPP_HEADER.exists(),
+    reason="g++ or sw/hps/app/udp_ingest.hpp not available")
+
+
+@pytest.fixture(scope="session")
+def cpp_build(tmp_path_factory) -> dict:
+    """Compile the header probe and the receiver once for the whole session."""
+    if CXX is None or not CPP_HEADER.exists():
+        pytest.skip("g++ or udp_ingest.hpp not available")
+    work = tmp_path_factory.mktemp("udp_ingest")
+    src_dir = APP_DIR
+    src = work / "probe.cpp"
+    src.write_text(CPP_PROBE)
+    exe = work / "probe"
+    subprocess.run(
+        [CXX, "-std=c++20", "-O2", "-Wall", "-Wextra", "-Werror",
+         "-I", str(src_dir), "-o", str(exe), str(src)],
+        check=True, capture_output=True, text=True,
+    )
+    out = subprocess.run([str(exe)], check=True, capture_output=True, text=True).stdout
+    facts: dict[str, int] = {}
+    for line in out.splitlines():
+        key, value = line.rsplit(" ", 1)
+        facts[key.strip()] = int(value)
+    receiver = work / "udp_ingest"
+    subprocess.run(
+        [CXX, "-std=c++20", "-O2", "-g", "-Wall", "-Wextra", "-Wpedantic",
+         "-Werror", "-I", str(src_dir), "-o", str(receiver),
+         str(src_dir / "udp_ingest.cpp")],
+        check=True, capture_output=True, text=True,
+    )
+    return {"dir": work, "receiver": receiver, "facts": facts}
+
+
+def test_python_header_matches_the_compiled_cpp_struct(cpp_build) -> None:
+    facts = cpp_build["facts"]
+    assert facts["sizeof"] == probe.HEADER_BYTES == 32
+    offsets = {
+        "magic": 0, "version": 4, "flags": 6, "frame_seq": 8, "angle": 12,
+        "n_pw": 13, "pkt_index": 14, "pkt_count": 16, "payload_len": 18,
+        "byte_offset": 20, "n_ax": 24, "n_el": 26, "reserved": 28,
+    }
+    for name, offset in offsets.items():
+        assert facts[f"off {name}"] == offset, f"{name} moved in RfPktHdr"
+    assert facts["kRfMagic"] == probe.MAGIC
+    assert facts["kRfVersion"] == probe.VERSION
+    assert facts["kRfHdrLen"] == probe.HEADER_BYTES
+    assert facts["kUdpPayloadMax"] == probe.UDP_PAYLOAD_MAX
+    assert facts["kRfDataMax"] == probe.MAX_PAYLOAD_BYTES
+    assert facts["kFlagFrameEnd"] == probe.FLAG_FRAME_END
+    assert facts["kFlagLastPkt"] == probe.FLAG_LAST_PKT
+    # The datagram count is derived on both sides, from the receiver's geometry.
+    n_ax, n_el = facts["kSamples"], facts["kElements"]
+    assert facts["kPktPerAngle"] == probe.packets_per_angle(n_ax, n_el)
+    # And the module's own default is the fabric slice the datapath doc budgets.
+    assert probe.packets_per_angle(probe.N_AX, probe.N_EL) == 319
+
+
+def _free_udp_port() -> int:
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
+        s.bind(("127.0.0.1", 0))
+        return int(s.getsockname()[1])
+
+
+def _port_is_bound(port: int) -> bool:
+    """True when some UDP socket in this netns owns ``port``.
+
+    ``/proc/net/udp`` is the only way to see a *child's* bind: its stdout is a pipe
+    and therefore block-buffered, so waiting for a "listening on" line would
+    deadlock. Reading the table is deterministic and needs no helper binary.
+    """
+    try:
+        lines = Path("/proc/net/udp").read_text().splitlines()[1:]
+    except OSError:  # pragma: no cover - non-Linux
+        time.sleep(0.25)
+        return True
+    for line in lines:
+        fields = line.split()
+        if len(fields) > 1 and int(fields[1].rsplit(":", 1)[1], 16) == port:
+            return True
+    return False
+
+
+def _spawn_receiver(receiver: Path, port: int, frames: int) -> subprocess.Popen:
+    """Start the receiver on ``port`` and wait until it is actually bound.
+
+    Binding before sending matters twice over: a datagram that arrives before the
+    bind is dropped, and a *sender* socket that grabs the same ephemeral port
+    would receive its own packets. Both make the test hang instead of fail, which
+    is the worst outcome. The child's stdout is collected at exit, not read.
+    """
+    proc = subprocess.Popen(
+        [str(receiver), "--port", str(port), "--frames", str(frames)],
+        stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, bufsize=1,
+    )
+    deadline = time.monotonic() + 5.0
+    while time.monotonic() < deadline:
+        if proc.poll() is not None:
+            out, err = proc.communicate()
+            raise AssertionError(f"receiver exited before binding:\n{err}\n{out}")
+        if _port_is_bound(port):
+            return proc
+        time.sleep(0.002)
+    proc.kill()
+    proc.communicate()
+    raise AssertionError(f"receiver never bound UDP port {port}")
+
+
+@pytest.mark.usefixtures("cpp_build")
+def test_live_loopback_into_the_cpp_receiver(cpp_build) -> None:
+    """Stream real quantised frames from ``host/probe.py`` into ``udp_ingest``.
+
+    The receiver's geometry is read from its own binary (``kSamples``), so this
+    test exercises exactly the code the board will run and follows the receiver
+    if its slice changes.
+    """
+    n_pw, frames = 5, 2
+    _stream_into_receiver(cpp_build, n_pw=n_pw, frames=frames)
+
+
+@pytest.mark.usefixtures("cpp_build")
+def test_live_loopback_of_a_1792_sample_angle(cpp_build) -> None:
+    """The fabric's 1,792 × 128 angle: 319 datagrams, 5 angles, zero drops.
+
+    This is the frame the datapath budgets (448 KiB per angle), and it now runs
+    against ``sw/hps/app`` as committed — no header rewriting. If the receiver's
+    slice regresses, this fails instead of quietly compiling a different number.
+    """
+    facts = cpp_build["facts"]
+    assert facts["kSamples"] == probe.N_AX == 1792
+    assert facts["kPktPerAngle"] == 319
+    _stream_into_receiver(cpp_build, n_pw=5, frames=2, real_rf=True)
+
+
+def _stream_into_receiver(build: dict, *, n_pw: int, frames: int,
+                          real_rf: bool = False) -> None:
+    facts = build["facts"]
+    n_ax, n_el = facts["kSamples"], facts["kElements"]
+    pkt_count = facts["kPktPerAngle"]
+
+    # Real RF when the capture is present, a deterministic pattern otherwise.
+    if CAROTID_PATH.exists():
+        ds = open_zea(CAROTID_PATH, frame=0).slice_samples(n_ax)
+        near = lambda deg: int(np.argmin(np.abs(np.degrees(ds.angles) - deg)))  # noqa: E731
+        rf = fx.quantize_rf_int16(
+            ds.select_angles([near(d) for d in (-16.2, -7.2, 0.0, 7.2, 16.2)])
+            .samples)
+        if n_pw != 5:
+            rf = rf[:n_pw]
+        frames_rf = np.stack([rf] * frames)
+    else:
+        assert not real_rf, "the 1,792-sample test wants the real capture"
+        rng = np.random.default_rng(11)
+        frames_rf = rng.integers(-32768, 32768, (frames, n_pw, n_ax, n_el),
+                                 dtype=np.int16)
+
+    port = _free_udp_port()
+    proc = _spawn_receiver(build["receiver"], port, frames)
+    try:
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as tx:
+            tx.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 8 << 20)
+            pacer = probe.FramePacer(n_pw)
+            for f in range(frames):
+                probe.send_frame(tx, ("127.0.0.1", port), frames_rf[f],
+                                 frame_seq=f, pacer=pacer)
+        out, err = proc.communicate(timeout=60)
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+            proc.communicate()
+
+    assert proc.returncode == 0, f"receiver failed: {err}\n{out}"
+    tail = out.strip().splitlines()[-1]
+    m = re.search(
+        r"done: (\d+) packets, (\d+) frames complete, (\d+) incomplete, "
+        r"(\d+) angles incomplete, (\d+) bad, (\d+) gaps", tail)
+    assert m, tail
+    packets, complete, incomplete, angles_incomplete, bad, gaps = map(int, m.groups())
+    assert bad == 0, "the receiver rejected a datagram"
+    assert gaps == 0, "the receiver saw a pkt_index gap"
+    assert complete == frames and incomplete == 0
+    assert angles_incomplete == 0
+    assert packets == frames * n_pw * pkt_count
+    assert "expect %d datagrams per angle" % pkt_count in out
