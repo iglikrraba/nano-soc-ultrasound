@@ -8,21 +8,22 @@
  * per angle at ~30 ns each is ~15 ms per angle here, which is the fabric's job,
  * not the CPU's.
  *
- * Formats (frozen by ADR-0002 / cpcw-datapath.md):
+ * Formats (frozen by ADR-0002 / cpcw-datapath.md, ratified for software by
+ * ADR-0003):
  *   rf          int16  Q15.0
- *   frac        int16  Q1.15
- *   interpolated s     int32  Q15.0  (linear interpolation cannot leave the
- *                                    interval spanned by its endpoints, so it
- *                                    still fits the source word width)
+ *   x           int16  Q9.6   (±511.98 samples)
+ *   z           uint16 UQ10.6 (0 … 1,023.98 samples)
+ *   cos/sin     —      Q2.21
+ *   index       —      UQ12.6 (integer tap + 6-bit fraction)
+ *   rf_i        —      Q15.4  (2-tap linear, 64-step fraction)
  *   apod        int16  Q1.15
  *   per angle   int32  Q26.6   (128 channels, see headroom note below)
  *   compounded  int32  Q28.4   (one 2-bit right shift per angle)
  *
  * The NEON and scalar paths are written to produce *identical* integers, not
- * merely similar ones: same operation order, same shift, no rounding
- * differences. That is the only way a vectorised baseline is useful as a
- * reference. The NEON path is compiled only under __ARM_NEON and has not been
- * executed on this host (x86-64, no cross toolchain) - see the README.
+ * merely similar ones: same operation order, same shift, same rounding. That is
+ * the only way a vectorised baseline is useful as a reference. The NEON path is
+ * compiled only under __ARM_NEON.
  */
 #include "cpwc_neon.hpp"
 
@@ -37,7 +38,50 @@ namespace us {
 
 namespace {
 constexpr double kPi = 3.14159265358979323846;
+
+/* 1/64-sample lattice, the accuracy limit ratified in cpcw-datapath.md. */
+constexpr int kCoordFrac = 6;	/* Q9.6 / UQ10.6 coordinate LSB */
+constexpr int kCosFrac = 21;	/* Q2.21 cos/sin coefficients   */
+constexpr int kIdxFrac = 6;	/* UQ12.6 sample index fraction */
+
+/* Metres -> 1/64-sample units, rounded once. This is the only place a float
+ * becomes a coordinate, and it is exactly what host/ref_fixed.py `_q6()` does
+ * (there: np.round(metres * fs / c * 64)). */
+int64_t coord_q6(double metres)
+{
+	return static_cast<int64_t>(std::llround(metres *
+						 (CpwcBaseline::kFs /
+						  CpwcBaseline::kC) *
+						 (1 << kCoordFrac)));
 }
+
+/* Integer square root, rounded to nearest. Mirrors the 17-stage non-restoring
+ * core in rtl/dsp/sqrt_pipe.vhd, whose last stage holds the exact remainder so
+ * that rounding is `rem > root` — same rule as host/ref_fixed.py `isqrt()`. */
+uint64_t isqrt_round(uint64_t radicand)
+{
+	if (radicand == 0)
+		return 0;
+
+	uint64_t r =
+		static_cast<uint64_t>(std::sqrt(static_cast<double>(radicand)));
+
+	/* The double estimate is within one either way for radicands < 2^33;
+	 * the loops make the result exact rather than merely close. */
+	while ((r + 1) * (r + 1) <= radicand)
+		++r;
+	while (r * r > radicand)
+		--r;
+
+	return (radicand - r * r) > r ? r + 1 : r;
+}
+
+/* Q2.21 coefficient, one rounding per angle (ref_fixed `_angle_q21`). */
+int64_t angle_q21(double trig)
+{
+	return std::llround(trig * static_cast<double>(1 << kCosFrac));
+}
+}  // namespace
 
 /* --------------------------------------------------------------------- */
 /* Geometry                                                              */
@@ -111,55 +155,74 @@ CpwcBaseline::Delay CpwcBaseline::delay_for(int lateral, int depth,
 }
 
 /*
- * tau_rx = (z + sqrt((xp-xe)^2 + z^2)) / c
+ * tau_rx = sqrt((xp-xe)^2 + z^2) / c
  * tau_tx = (z cos(theta) + (xp - xc) sin(theta)) / c
- * delay  = tau_rx + tau_tx - tx_delay_offset
- * tx_delay_offset = (L/2) |sin(theta)| / c, referenced to the array centre.
+ * delay  = tau_rx + tau_tx
  *
- * This is the convention verified against PICMUS in host/ (the stored t0 is an
- * arrival time; the delay to apply is +(xp sin + zp cos)/c). Keep it identical
- * to host/ref_fp64.py or the baseline silently disagrees with both the
- * reference and the RTL.
+ * There is no separate z in tau_rx: the transmit leg is already in tau_tx, and
+ * an earlier revision here had (z + sqrt(...))/c, which double-counts the axial
+ * path by 50 % at broadside. There is no -initial_times either: the record's
+ * time base has sample 0 at the wavefront crossing z = 0 (ADR-0002 amendment,
+ * cpcw-datapath.md *Verification dataset*), so subtracting it would shift every
+ * angle by up to 3.41 us and destroy coherent compounding.
+ *
+ * Geometry, coefficients and rounding are the ratified fixed-point ones, so this
+ * function and host/ref_fixed.py agree sample for sample: x is Q9.6, z is
+ * UQ10.6 (1/64 sample), cos/sin are Q2.21, and the index is UQ12.6.
  */
 CpwcBaseline::Delay CpwcBaseline::delay_for_angle(int lateral, int depth,
 						  int element,
 						  double theta) const
 {
-	const double zp = z_for_depth(depth);
-	const double xp = x_for_lateral(lateral);
-	const double xe = x_for_element(element);
-	const double dx = xp - xe;
-	const double aperture_half = 0.5 * (kElements - 1) * kPitch;
-	const double sin_t = std::sin(theta);
-	const double cos_t = std::cos(theta);
+	const int64_t zp_q6 = coord_q6(z_for_depth(depth));
+	const int64_t xp_q6 = coord_q6(x_for_lateral(lateral));
+	const int64_t xe_q6 = coord_q6(x_for_element(element));
+	const int64_t dx_q6 = xp_q6 - xe_q6;
 
-	const double tau_rx = (zp + std::sqrt(dx * dx + zp * zp)) / kC;
-	const double tau_tx = (zp * cos_t + (xp - 0.0) * sin_t) / kC;
-	const double tx_offset = aperture_half * std::fabs(sin_t) / kC;
+	/* Receive leg: sqrt(dx^2 + z^2) in Q6 samples. 33-bit radicand. */
+	const uint64_t radicand = static_cast<uint64_t>(dx_q6 * dx_q6) +
+				  static_cast<uint64_t>(zp_q6 * zp_q6);
+	const int64_t rx_q6 = static_cast<int64_t>(isqrt_round(radicand));
 
-	double d = (tau_rx + tau_tx - tx_offset) * kFs;
+	/* Transmit leg: z cos(theta) + (xp - xc) sin(theta), Q2.21 -> Q6,
+	 * rounded by +2^20 before the >> 21. xc is the array centre, which is
+	 * 0 for a symmetric aperture. */
+	const int64_t cos_q21 = angle_q21(std::cos(theta));
+	const int64_t sin_q21 = angle_q21(std::sin(theta));
+	const int64_t tx_q6 = (zp_q6 * cos_q21 + xp_q6 * sin_q21 +
+			       (1 << (kCosFrac - 1))) >>
+			      kCosFrac;
+
+	const int64_t s_q6 = rx_q6 + tx_q6;
 	Delay out;
 
-	if (!(d > 0.0)) {
-		/* Negative after the offset shift: the echo has not arrived yet.
-		 * Clamp to the first sample with zero weight rather than reading
-		 * before the buffer. */
+	if (s_q6 < 0) {
+		/* Cannot happen with this geometry (rx >= 0 and tx >= 0 inside
+		 * ±16°), but a negative index would read before the record. */
 		out.index = 0;
-		out.frac_q15 = 0;
-	} else if (d >= (kSamples - 1)) {
+		out.frac_q6 = 0;
+	} else if (s_q6 >= static_cast<int64_t>(kSamples - 1) << kIdxFrac) {
+		/* The interpolator needs tap and tap+1, so the last usable
+		 * integer index is kSamples - 2. */
 		out.index = kSamples - 2;
-		out.frac_q15 = 32767;
+		out.frac_q6 = (1 << kIdxFrac) - 1;
 	} else {
-		out.index = static_cast<int32_t>(d);
-		out.frac_q15 = static_cast<int16_t>(
-			(static_cast<int64_t>(
-				 (d - out.index) * 65536.0 + 0.5)) >> 1);
+		out.index = static_cast<int32_t>(s_q6 >> kIdxFrac);
+		out.frac_q6 = static_cast<int16_t>(s_q6 &
+						  ((1 << kIdxFrac) - 1));
 	}
 
 	/* Apodisation: Hann window across the F-number aperture
 	 * half_aperture = z / (2 F#), Q1.15. The 1/element pitch floor keeps a
 	 * two-element aperture at the top of the image, where z/(2F#) would
-	 * otherwise shrink below one pitch and leave a single live channel. */
+	 * otherwise shrink below one pitch and leave a single live channel.
+	 *
+	 * This is the float control path, not the fabric's 64-entry Q1.15 LUT
+	 * times the row z-gain: ref_fixed bakes both into one Q1.15 weight. The
+	 * test harness applies the same control to the float image instead of
+	 * quantising it, which is why it compares shapes and not LSBs. */
+	const double zp = z_for_depth(depth);
+	const double dx = x_for_lateral(lateral) - x_for_element(element);
 	double half = zp / (2.0 * f_number_);
 
 	if (half < kPitch)
@@ -185,17 +248,27 @@ CpwcBaseline::Delay CpwcBaseline::delay_for_angle(int lateral, int depth,
 /* --------------------------------------------------------------------- */
 namespace {
 
-/* 8 channels at a time. Both variants compute
- *     s   = rf0 + ((rf1 - rf0) * frac >> 15)        Q15.0
- *     acc += (s * apod) >> 9                        Q26.6
- * with no intermediate rounding, so they agree bit for bit.
+/* 8 channels at a time. Both variants compute exactly
+ *     v    = (a*16) + (((b - a) * frac_q6 + 2) >> 2)        Q15.4
+ *     acc += (v * apod + (1 << 12)) >> 13                    Q26.6
+ * which is host/ref_fixed.py `interp_q4()` and its `ACC_FRAC` shift, term for
+ * term: the same relation, rewritten so the intermediate products stay inside
+ * int32. Rounding happens in both places, as cpcw-datapath.md requires — a
+ * truncating shift is a systematic gain error, not a harmless range shift.
  *
- * Headroom: |s| < 2^15 (interpolation stays inside its endpoints) and
- * |apod| < 2^15, so each term is < 2^21 in Q26.6 units and 128 of them are
- * < 2^28 - inside int32 even for a pathological full-scale DC input. The
- * datasheet figure of 2^22 is the signal-dependent worst case, not the
- * arithmetic bound.
+ * Headroom: |v| < 2^19 (Q15.4 of an int16 stay inside the endpoints) and
+ * |apod| < 2^15, so v*apod needs the 64-bit product; after the >> 13 each
+ * channel contributes < 2^22 in Q26.6 and 128 of them are < 2^29 — inside
+ * int32 even for a pathological full-scale DC input. The datasheet figure of
+ * 2^22 is the signal-dependent worst case, not the arithmetic bound.
  */
+inline int32_t interp_q4(int32_t a, int32_t b, int32_t frac_q6)
+{
+	/* = (a*(32768 - f15) + b*f15 + 1024) >> 11, f15 = frac_q6 << 9; the
+	 * 512 factor is divided out first so every term stays in int32. */
+	return (a << 4) + ((((b - a) * frac_q6) + 2) >> 2);
+}
+
 #if defined(__ARM_NEON)
 inline int32_t block_q26_6(const int16_t *rf0, const int16_t *rf1,
 			   const int16_t *frac, const int16_t *apod)
@@ -205,26 +278,57 @@ inline int32_t block_q26_6(const int16_t *rf0, const int16_t *rf1,
 	int16x8_t f = vld1q_s16(frac);
 	int16x8_t w = vld1q_s16(apod);
 
-	int32x4_t d_lo = vsubq_s32(vmovl_s16(vget_low_s16(b)),
-				   vmovl_s16(vget_low_s16(a)));
-	int32x4_t d_hi = vsubq_s32(vmovl_s16(vget_high_s16(b)),
-				   vmovl_s16(vget_high_s16(a)));
+	int32x4_t a_lo = vmovl_s16(vget_low_s16(a));
+	int32x4_t a_hi = vmovl_s16(vget_high_s16(a));
+	int32x4_t f_lo = vmovl_s16(vget_low_s16(f));
+	int32x4_t f_hi = vmovl_s16(vget_high_s16(f));
 
-	int32x4_t s_lo = vaddq_s32(
-		vmovl_s16(vget_low_s16(a)),
-		vshrq_n_s32(vmulq_s32(d_lo, vmovl_s16(vget_low_s16(f))), 15));
-	int32x4_t s_hi = vaddq_s32(
-		vmovl_s16(vget_high_s16(a)),
-		vshrq_n_s32(vmulq_s32(d_hi, vmovl_s16(vget_high_s16(f))), 15));
+	int32x4_t d_lo = vsubq_s32(vmovl_s16(vget_low_s16(b)), a_lo);
+	int32x4_t d_hi = vsubq_s32(vmovl_s16(vget_high_s16(b)), a_hi);
 
-	int32x4_t c_lo = vshrq_n_s32(
-		vmulq_s32(s_lo, vmovl_s16(vget_low_s16(w))), 9);
-	int32x4_t c_hi = vshrq_n_s32(
-		vmulq_s32(s_hi, vmovl_s16(vget_high_s16(w))), 9);
+	int32x4_t v_lo = vaddq_s32(
+		vshlq_n_s32(a_lo, 4),
+		vshrq_n_s32(vaddq_s32(vmulq_s32(d_lo, f_lo),
+				      vdupq_n_s32(2)),
+			    2));
+	int32x4_t v_hi = vaddq_s32(
+		vshlq_n_s32(a_hi, 4),
+		vshrq_n_s32(vaddq_s32(vmulq_s32(d_hi, f_hi),
+				      vdupq_n_s32(2)),
+			    2));
+
+	int32x4_t w_lo = vmovl_s16(vget_low_s16(w));
+	int32x4_t w_hi = vmovl_s16(vget_high_s16(w));
+
+	const int64x2_t rnd = vdupq_n_s64(1 << 12);
+
+	int64x2_t p0 = vaddq_s64(vmull_s32(vget_low_s32(v_lo),
+					   vget_low_s32(w_lo)),
+				 rnd);
+	int64x2_t p1 = vaddq_s64(vmull_s32(vget_high_s32(v_lo),
+					   vget_high_s32(w_lo)),
+				 rnd);
+	int64x2_t p2 = vaddq_s64(vmull_s32(vget_low_s32(v_hi),
+					   vget_low_s32(w_hi)),
+				 rnd);
+	int64x2_t p3 = vaddq_s64(vmull_s32(vget_high_s32(v_hi),
+					   vget_high_s32(w_hi)),
+				 rnd);
+
+	/* (v*apod + 4096) >> 13 fits int32, so the narrowing is exact. */
+	int32x4_t c_lo = vcombine_s32(
+		vmovn_s64(vshrq_n_s64(p0, 13)),
+		vmovn_s64(vshrq_n_s64(p1, 13)));
+	int32x4_t c_hi = vcombine_s32(
+		vmovn_s64(vshrq_n_s64(p2, 13)),
+		vmovn_s64(vshrq_n_s64(p3, 13)));
 
 	int32x4_t sum = vaddq_s32(c_lo, c_hi);
-	return vgetq_lane_s32(sum, 0) + vgetq_lane_s32(sum, 1) +
-	       vgetq_lane_s32(sum, 2) + vgetq_lane_s32(sum, 3);
+	int32x2_t half_sum =
+		vadd_s32(vget_low_s32(sum), vget_high_s32(sum));
+	int32x2_t total = vpadd_s32(half_sum, half_sum);
+
+	return vget_lane_s32(total, 0);
 }
 #else
 inline int32_t block_q26_6(const int16_t *rf0, const int16_t *rf1,
@@ -233,12 +337,11 @@ inline int32_t block_q26_6(const int16_t *rf0, const int16_t *rf1,
 	int32_t acc = 0;
 
 	for (int k = 0; k < 8; ++k) {
-		int32_t d = static_cast<int32_t>(rf1[k]) - rf0[k];
-		int32_t s = static_cast<int32_t>(rf0[k]) +
-			    ((d * static_cast<int32_t>(frac[k])) >> 15);
-		int32_t c = s * static_cast<int32_t>(apod[k]);
+		int32_t v = interp_q4(rf0[k], rf1[k], frac[k]);
 
-		acc += c >> 9;
+		acc += static_cast<int32_t>(
+			((static_cast<int64_t>(v) * apod[k]) + (1 << 12)) >>
+			13);
 	}
 	return acc;
 }
@@ -276,7 +379,7 @@ void CpwcBaseline::beamform_angle(int idx, int32_t *out_q26_6) const
 						(e + k);
 					s0[k] = col[0];
 					s1[k] = col[kElements];
-					fr[k] = del.frac_q15;
+					fr[k] = del.frac_q6;
 					ap[k] = del.apod_q15;
 				}
 				acc += block_q26_6(s0, s1, fr, ap);
@@ -323,9 +426,6 @@ void CpwcBaseline::beamform(int32_t *compound_q28_4, int32_t *last_q26_6) const
 void synthesize_point_target(CpwcBaseline &bf, double x_m, double z_m,
 			     double amplitude)
 {
-	const double aperture_half =
-		0.5 * (CpwcBaseline::kElements - 1) * CpwcBaseline::kPitch;
-
 	for (int a = 0; a < bf.n_pw(); ++a) {
 		/* The scatterer is a point, so its own transmit angle does not
 		 * matter for the echo time; use the angle the beamformer will
@@ -339,14 +439,15 @@ void synthesize_point_target(CpwcBaseline &bf, double x_m, double z_m,
 		for (int e = 0; e < CpwcBaseline::kElements; ++e) {
 			double xe = CpwcBaseline::x_for_element(e);
 			double dx = x_m - xe;
-			double tau_rx = (z_m + std::sqrt(dx * dx + z_m * z_m)) /
-					CpwcBaseline::kC;
-			double tau_tx =
-				(z_m * std::cos(theta) + x_m * std::sin(theta)) /
-				CpwcBaseline::kC;
-			double tau = tau_rx + tau_tx -
-				     aperture_half * std::fabs(std::sin(theta)) /
-					     CpwcBaseline::kC;
+			/* Same delay law as delay_for_angle(): the receive
+			 * leg is sqrt(dx^2 + z^2)/c and the transmit leg
+			 * carries the axial z. No extra z, no -initial_times —
+			 * otherwise the scene and the beamformer agree on a
+			 * law that is 50 % too deep at broadside. */
+			double tau = (std::sqrt(dx * dx + z_m * z_m) +
+				      z_m * std::cos(theta) +
+				      x_m * std::sin(theta)) /
+				     CpwcBaseline::kC;
 			double centre = tau * CpwcBaseline::kFs;
 			/* 2-cycle Gaussian-modulated pulse: narrow enough that the
 			 * peak is a peak, wide enough to survive 2-tap

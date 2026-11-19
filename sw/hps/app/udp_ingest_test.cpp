@@ -4,7 +4,7 @@
  *
  * There is no ARM board in the loop for this test: it binds a real UDP socket
  * on 127.0.0.1 and bursts real datagrams at it from a sender thread, then
- * checks the reconstructed (1536, 128) sample-major frames byte for byte. That
+ * checks the reconstructed (1792, 128) sample-major frames byte for byte. That
  * covers the things that actually go wrong in an ingest path - off-by-one in
  * the datagram count, an offset that is a byte count in one place and a sample
  * count in another, reordering, duplicates, gaps, and the frame boundary - and
@@ -69,11 +69,10 @@ struct SendPlan {
 	bool duplicate_first_angle = false;
 	/* Skip frame sequence numbers, to simulate whole missing frames. */
 	std::vector<int> skip_frames;
-	/* Pause between datagrams, microseconds. 20 us keeps a 274-datagram
-	 * burst inside the default (212 KiB) socket buffer on loopback, so a
-	 * clean run measures the ingest path rather than the kernel's drop
-	 * policy. At 5 angles that is ~37 FPS, still 2.9x the 12.7 FPS the
-	 * datapath has to sustain. */
+	/* Pause between datagrams, microseconds. 20 us gives the receiver time to
+	 * drain the 319-datagram (470 KiB) angle, so a clean run measures the
+	 * ingest path rather than the kernel's drop policy. At 5 angles that is
+	 * ~31 FPS, still 2.5x the 12.7 FPS the datapath has to sustain. */
 	int pace_us = 20;
 };
 
@@ -280,7 +279,7 @@ std::vector<Captured> run_case(const SendPlan &plan, us::UdpRfReceiver::Stats *o
 	}
 
 	/* The receiver must be inside recvmmsg() before the first burst, or the
-	 * 274-datagram angle overruns the default 212 KiB socket buffer and the
+	 * 319-datagram angle overruns the default 212 KiB socket buffer and the
 	 * test measures kernel drop policy instead of the ingest path. Handshake
 	 * instead of sleeping: the loop below sets this after its first poll. */
 	std::atomic<bool> rx_ready{false};
@@ -328,10 +327,10 @@ void test_wire_constants()
 	CHECK_EQ(us::kRfHdrLen, 32u);
 	CHECK_EQ(us::kRfDataMax, 1440u);
 	CHECK_EQ(sizeof(us::RfPktHdr), 32u);
-	CHECK_EQ(us::kRfBytesPerAngle, 393216u);
-	/* 393216 / 1440 = 273.07 -> 274 datagrams. The 268 in
+	CHECK_EQ(us::kRfBytesPerAngle, 458752u);
+	/* 458752 / 1440 = 318.57 -> 319 datagrams. The 312 in
 	 * cpcw-datapath.md is the zero-header arithmetic limit. */
-	CHECK_EQ(us::kPktPerAngle, 274u);
+	CHECK_EQ(us::kPktPerAngle, 319u);
 	CHECK_EQ(us::kPktPerAngle * us::kRfDataMax >= us::kRfBytesPerAngle,
 		 true);
 	CHECK_EQ((us::kPktPerAngle - 1) * us::kRfDataMax <
@@ -389,7 +388,7 @@ void test_dropped_datagrams()
 	plan.n_pw = 3;
 	/* Drop 5 datagrams out of angle 1 of frame 0, and nothing else. */
 	plan.drop = {{0, 1, 3}, {0, 1, 4}, {0, 1, 100}, {0, 1, 200},
-		     {0, 1, 273}};
+		     {0, 1, 318}};
 
 	us::UdpRfReceiver::Stats st {};
 	auto got = run_case(plan, &st);
@@ -443,7 +442,7 @@ void test_reordering()
 	CHECK_EQ(got.size(), 1u);
 	CHECK_EQ(st.frames_complete, 1u);
 	CHECK_EQ(st.angles_complete, 3u);
-	/* Reversed: the first packet of each angle is index 273, a forward jump
+	/* Reversed: the first packet of each angle is index 318, a forward jump
 	 * (one gap per angle), and every following one is behind the
 	 * expectation. */
 	CHECK_EQ(st.seq_gaps, 3u);

@@ -250,8 +250,8 @@ RfAngleSlot *UdpRfReceiver::slot_for(uint32_t frame_seq, uint8_t angle,
 	return &cur->slot[angle];
 }
 
-/* Reset *metadata only*: zeroing the 384 KiB of RF per angle per frame would
- * be 1.92 MB of memset per frame (24 MB/s at 12.7 FPS) for no benefit, since
+/* Reset *metadata only*: zeroing the 448 KiB of RF per angle per frame would
+ * be 2.19 MB of memset per frame (28 MB/s at 12.7 FPS) for no benefit, since
  * every slot is fully overwritten by a complete angle and a partial one is
  * flagged instead of used. */
 void UdpRfReceiver::start_frame(uint32_t frame_seq, uint8_t n_pw)
@@ -376,7 +376,7 @@ void UdpRfReceiver::handle_datagram(const uint8_t *buf, size_t len)
 	if (h.payload_len > 0) {
 		/* Straight into the final slot: sample-major wire order, no
 		 * transpose. The header offset is already a byte offset into the
-		 * (1536, 128) int16 image. */
+		 * (1792, 128) int16 image. */
 		memcpy(reinterpret_cast<uint8_t *>(slot->data) + h.byte_offset,
 		       buf + kRfHdrLen, h.payload_len);
 		stats_.payload_bytes += h.payload_len;

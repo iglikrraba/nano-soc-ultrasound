@@ -61,7 +61,8 @@
 #define configGENERATE_RUN_TIME_STATS           0
 
 /* ---- GIC-390 ------------------------------------------------------------ */
-/* GICD 0xFFFED000 / GICC 0xFFFEC100: linux-socfpga socfpga.dtsi:49-55.
+/* GICD 0xFFFED000 / GICC 0xFFFEC100: TRM 09 p.10-72, Table 10-16 (agrees with
+ * linux-socfpga socfpga.dtsi:49-55).
  * The offset is written as a negative addend so it is exact in both 32- and
  * 64-bit arithmetic: 0xFFFEC100 is BELOW 0xFFFED000, unlike the Zynq layout
  * the port is developed against. */
@@ -77,8 +78,11 @@
 
 /* No FPU use on Core 1: the datapath is fixed point (ADR-0002 #4) and the
  * tracking skeleton only touches integers, so we never pay the VFP context
- * save in the IRQ path. */
-#define configUSE_TASK_FPU_SUPPORT              0
+ * save in the IRQ path. FreeRTOS-Kernel 11 rejects 0 ("must be 1, 2, or left
+ * undefined"); 1 is the value that means "created without an FPU context, and
+ * a task must call vPortTaskUsesFPU() before touching VFP". No task here does,
+ * so the switch never saves VFP unless one opts in. */
+#define configUSE_TASK_FPU_SUPPORT              1
 
 /* ---- misc --------------------------------------------------------------- */
 #define configUSE_CO_ROUTINES                   0

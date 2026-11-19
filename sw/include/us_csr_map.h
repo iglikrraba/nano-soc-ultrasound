@@ -7,14 +7,12 @@
  *   sw/hps/driver/   (kernel module)
  *   sw/hps/app/      (user space)
  *
- * STATUS: PROPOSED. The fabric CSR block does not exist in RTL yet. This map
- * is an interface between fabric and software, so it needs an ADR (0003)
- * before any RTL implements it -- see AGENTS.md, "any change to an interface
- * ... needs an ADR". Until then this header is the single source of truth for
- * all three consumers so the driver, the app and Core 1 cannot drift apart.
+ * STATUS: RATIFIED by docs/adr/0003-csr-map-and-wire-format.md. The fabric CSR
+ * block does not exist in RTL yet, but this header is the ratified interface:
+ * the RTL implements it as written, and changing an offset, a bit, a pool
+ * offset or a struct in us_beamformer_uapi.h needs a superseding ADR.
  *
- * Register semantics that are locked by AGENTS.md / ADR-0002 and are not
- * negotiable here:
+ * Register semantics that are locked by AGENTS.md / ADR-0002 / ADR-0003:
  *   - IRQ_STATUS is W1C and the GIC lines are LEVEL-SENSITIVE. Software drops
  *     the line by writing 1 to the bit; never edge-trigger.
  *   - IRQ_STATUS bit 0 is f2h_irq0[0] -> GIC 72 -> CPU1 (Core 1, FreeRTOS).
@@ -22,11 +20,12 @@
  *     GIC 72/73 are SPIs 40/41 (ID = 32 + SPI number).
  *   - Q formats: per-angle accumulator Q26.6, compounded Q28.4, pixel 8-bit
  *     at 0.235 dB/LSB (0.47 dB/LSB in debug mode).
+ *   - Only naturally aligned 32-bit accesses; no 64-bit registers, no read
+ *     side effects. IRQ_STATUS is the only W1C register.
  *
- * Base addresses are taken from the locked invariants (AGENTS.md #8, #9 and
- * ADR-0002 #6, #9). They are NOT yet cited from the Cyclone V TRM: the corpus
- * in docs/datasheets/ is empty in this worktree, so every address below is
- * flagged ADDR_TO_VERIFY and must be checked against the TRM before sign-off.
+ * Every address below is cited from the Cyclone V TRM corpus in
+ * docs/datasheets/cyclone-v-trm/ (printed page numbers, see the citations at
+ * each #define). The DE0-Nano-SoC's own MAC is EMAC1 at 0xFF702000, not EMAC0.
  */
 #ifndef US_CSR_MAP_H
 #define US_CSR_MAP_H
@@ -35,16 +34,31 @@
 /* Addresses (ARM physical view).                                            */
 /* ------------------------------------------------------------------------- */
 
-/* HPS-to-FPGA lightweight bridge aperture. ADDR_TO_VERIFY (TRM). */
+/*
+ * HPS-to-FPGA lightweight bridge aperture. TRM 01 p.2-17, Table 2-2
+ * ("Lightweight FPGA slaves", 0xFF200000, 2 MB). We decode 64 KiB of it.
+ * The bridge's own GPV registers at 0xFF400000 are a different region
+ * (LWHPS2FPGAREGS, same page) and are not part of this map.
+ */
 #define US_CSR_PHYS_BASE        0xFF200000u
 #define US_CSR_SPAN             0x00010000u      /* 64 KiB allocated */
 
-/* DDR3 as seen by the ARM cores. The DE0-Nano-SoC has 1 GiB at offset 0:
- * linux-socfpga arch/arm/boot/dts/intel/socfpga/socfpga_cyclone5_de0_nano_soc.dts:17
- * (`memory@0', reg = <0x0 0x40000000>). Note this is NOT 0xC0000000 - that is
- * the FPGA-to-HPS window, not DRAM. ADDR_TO_VERIFY against the TRM. */
+/* DDR3 as seen by the ARM cores. The MPU sees DRAM from 0x00000000 with a
+ * runtime-configurable SDRAM window (TRM 01 p.2-17, "SDRAM Address Space" and
+ * "MPU Address Space"); the 1 GiB size is the board's (DE0-Nano-SoC manual
+ * p.36, and memory@0 in socfpga_cyclone5_de0_nano_soc.dts). Note this is NOT
+ * 0xC0000000 - that is the FPGA slaves region of the MPU map (TRM 01 p.2-17,
+ * Table 2-2: 0xC0000000, 960 MB), not DRAM. */
 #define US_DDR_CPU_BASE         0x00000000u
 #define US_DDR_SIZE             0x40000000u      /* 1 GiB, memory@0            */
+
+/* SoC addresses this stack also touches, cited so nobody re-guesses them:
+ *   OCRAM        0xFFFF0000-0xFFFFFFFF  TRM 12 p.13-4, Table 13-1
+ *   EMAC1        0xFF702000-0xFF703FFF  TRM 01 p.2-18 (EMAC0 is 0xFF700000);
+ *                the DE0-Nano-SoC wires EMAC1 (KSZ9031RN, RGMII) as ethernet0,
+ *                so the board's MAC is the 0xFF702000 instance.
+ *   EMAC0        0xFF700000-0xFF701FFF  TRM 01 p.2-18, unused on this board
+ */
 
 /*
  * Reserved-memory pools carved out of DDR3 for the three F2S masters. These
@@ -54,38 +68,40 @@
  * A9s (ADR-0002 #2), so every pool is mapped write-combining and the CPU owns
  * cache maintenance explicitly.
  *
- * Layout (contiguous, one 4 MiB carve-out):
- *   RF pool       5 angles x 1536 x 128 x int16 = 1,966,080 B, 64 B aligned
+ * Layout (contiguous, one 8 MiB carve-out at 0x3F000000; ADR-0003 #2):
+ *   RF pool       5 angles x 1792 x 128 x int16 = 2,293,760 B, 64 B aligned
  *   acc pool      256 x 768 x int32            =   786,432 B
  *   pixel pool    256 x 768 x uint8            =   196,608 B
  */
-#define US_POOL_PHYS_BASE       0x3F000000u      /* top 16 MiB of 1 GiB DDR3 */
-#define US_POOL_SPAN            0x00400000u      /* 4 MiB */
+#define US_POOL_PHYS_BASE       0x3F000000u      /* inside the 1 GiB DDR3      */
+#define US_POOL_SPAN            0x00800000u      /* 8 MiB                      */
 #define US_POOL_RF_OFFSET       0x00000000u
-#define US_POOL_RF_SIZE         0x001E0000u      /* 1,966,080 B exactly */
-#define US_POOL_ACC_OFFSET      0x001E0000u      /* 64 B aligned */
-#define US_POOL_ACC_SIZE        0x000C0000u      /* 786,432 B exactly */
-#define US_POOL_PIXEL_OFFSET    0x002A0000u
-#define US_POOL_PIXEL_SIZE      0x00030000u      /* 196,608 B exactly */
+#define US_POOL_RF_SIZE         0x00230000u      /* 2,293,760 B exactly        */
+#define US_POOL_ACC_OFFSET      0x00230000u      /* 64 B aligned               */
+#define US_POOL_ACC_SIZE        0x000C0000u      /* 786,432 B exactly          */
+#define US_POOL_PIXEL_OFFSET    0x002F0000u
+#define US_POOL_PIXEL_SIZE      0x00030000u      /* 196,608 B exactly          */
 
 /* Core 1 private state, still inside the same carve-out so one reserved-memory
  * node covers every address the fabric and both cores need to agree on. Core 1
  * owns these; the driver only checks the magic. */
-#define US_CORE1_L1_OFFSET      0x002D0000u      /* 16 KiB, 16 KiB aligned   */
+#define US_CORE1_L1_OFFSET      0x00320000u      /* 16 KiB, 16 KiB aligned     */
 #define US_CORE1_L1_SIZE        0x00004000u
-#define US_CORE1_L2_OFFSET      0x002D4000u      /* 1 KiB, 1 KiB aligned     */
+#define US_CORE1_L2_OFFSET      0x00324000u      /* 1 KiB, 1 KiB aligned       */
 #define US_CORE1_L2_SIZE        0x00000400u
-#define US_CORE1_SHARED_OFFSET  0x002E0000u      /* struct core1_shared      */
+#define US_CORE1_SHARED_OFFSET  0x00330000u      /* struct core1_shared        */
 #define US_CORE1_SHARED_SIZE    0x00001000u
 #define US_POOL_USED            (US_CORE1_SHARED_OFFSET + US_CORE1_SHARED_SIZE)
 
-/* Geometry, locked by ADR-0002 #1. */
+/* Geometry, locked by ADR-0002 #1 and the ADR-0002 amendment: the fabric slice
+ * is 1,792 samples (57.34 us, 11.5 % margin over the 1,538-sample worst case),
+ * not the delivered 2,176 and not the pre-amendment 1,536. */
 #define US_LATERAL_POSITIONS    256u
 #define US_DEPTH_SAMPLES        768u
 #define US_ELEMENTS             128u
-#define US_SAMPLES_PER_CHANNEL  1536u
+#define US_SAMPLES_PER_CHANNEL  1792u
 #define US_ANGLES_MAX           5u
-#define US_RF_BYTES_PER_ANGLE   (US_SAMPLES_PER_CHANNEL * US_ELEMENTS * 2u) /* 393,216 */
+#define US_RF_BYTES_PER_ANGLE   (US_SAMPLES_PER_CHANNEL * US_ELEMENTS * 2u) /* 458,752 */
 
 /* ------------------------------------------------------------------------- */
 /* CSR offsets within the aperture.                                          */
@@ -98,13 +114,13 @@
 #define US_CSR_N_PW             0x014u  /* RW, {1,3,5}                         */
 #define US_CSR_FRAME_SEQ        0x018u  /* RO, completed compounded frames     */
 #define US_CSR_ANGLE_SEQ        0x01Cu  /* RO, angle index in flight            */
-#define US_CSR_ANGLE_TABLE      0x020u  /* RW, 5 x u32, Q1.15 rad, 0x020..0x030 */
+#define US_CSR_ANGLE_TABLE      0x020u  /* RW, 5 x u32, Q1.15 rad, 0x020..0x033 */
 #define US_CSR_GAIN_SHIFT       0x038u  /* RW, envelope pre-sqrt shift         */
 #define US_CSR_LOG_MODE         0x03Cu  /* RW, 0 = 0.235 dB/LSB, 1 = 0.47      */
 #define US_CSR_LATERAL          0x040u  /* RO, 256                             */
 #define US_CSR_DEPTH            0x044u  /* RO, 768                             */
 #define US_CSR_ELEMENTS         0x048u  /* RO, 128                             */
-#define US_CSR_SAMPLES          0x04Cu  /* RO, 1536                            */
+#define US_CSR_SAMPLES          0x04Cu  /* RO, 1792 (n_ax, ADR-0002 amendment) */
 #define US_CSR_RF_POOL          0x050u  /* RW, physical address of RF pool     */
 #define US_CSR_ACC_POOL         0x054u  /* RW, physical address of acc pool    */
 #define US_CSR_PIXEL_POOL       0x058u  /* RW, physical address of pixel pool  */
@@ -131,9 +147,13 @@
 #define US_IRQ_ERROR            (1u << 2)
 #define US_IRQ_ALL              0x7u
 
-/* GIC wiring, locked by AGENTS.md #8. */
-#define US_GIC_ID_CORE1         72u         /* SPI 40 */
-#define US_GIC_ID_CORE0         73u         /* SPI 41 */
+/* GIC wiring, locked by AGENTS.md #8 / ADR-0003 #1. ID = 32 + SPI number.
+ * The distributor/CPU-interface bases belong to core1_gic.h (US_GICD_BASE /
+ * US_GICC_BASE) so there is one definition; cited here only for completeness:
+ * TRM 09 p.10-72, Table 10-16 (distributor 0xFFFED000, CPU interface
+ * 0xFFFEC100). */
+#define US_GIC_ID_CORE1         72u         /* SPI 40, f2h_irq0[0] */
+#define US_GIC_ID_CORE0         73u         /* SPI 41, f2h_irq0[1] */
 
 /* ------------------------------------------------------------------------- */
 /* Fixed-point contract, locked by ADR-0002 #5 and cpcw-datapath.md.          */

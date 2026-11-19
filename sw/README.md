@@ -2,8 +2,9 @@
 
 Core 0 runs Linux and owns the probe, the display and storage. Core 1 runs
 FreeRTOS out of 64 KiB of OCRAM. The fabric owns the datapath. This tree is the
-software side of [ADR-0002](../docs/adr/0002-cpcw-and-amp-architecture.md) and
-of the invariants in `AGENTS.md` #8 and #9.
+software side of [ADR-0002](../docs/adr/0002-cpcw-and-amp-architecture.md), of
+[ADR-0003](../docs/adr/0003-csr-map-and-wire-format.md) (CSR map, UAPI and wire
+format) and of the invariants in `AGENTS.md` #8 and #9.
 
 ```
 include/us_csr_map.h            fabric register map, shared by all three worlds
@@ -18,54 +19,72 @@ hps/neon_baseline/              scalar/NEON CPU reference for the datapath
 
 | Piece | Built | Tested | On hardware |
 | --- | --- | --- | --- |
-| `core1_gic.c` | host cc | yes, 5 cases | no |
-| `mmu_core1.c` (tables) | host cc | yes | no (MMU enable is ARM-only) |
-| `core1_main.c`, `boot_trampoline.S` | no ARM toolchain | reviewed only | no |
-| `hps/driver/us_beamformer.c` | no kernel headers / cross cc | reviewed only | no |
-| `hps/app/udp_ingest.*` | host g++ | yes, 9 cases + loopback burst | no |
-| `include/us_beamformer_uapi.h` | host g++ | yes, ABI cross-check | no |
-| `hps/neon_baseline/cpwc_neon.*` | host g++, scalar path | yes, 8 cases | no |
+| `core1/` (FreeRTOS 11) | `arm-none-eabi-gcc` 14.2 → `core1.elf` + `.bin` | host unit tests for GIC + MMU; link-time OCRAM asserts | no |
+| `core1_gic.c`, `mmu_core1.c` | host cc | yes, 5 + 1 cases | no (MMU enable is ARM-only) |
+| `hps/driver/us_beamformer.c` | kbuild vs linux-socfpga 6.12.43, `-W1` clean | modpost resolves every symbol | no |
+| `hps/app/udp_ingest.*` | host g++ and `arm-linux-gnueabihf-g++` | 9 cases + loopback burst, host and ARM | no |
+| `include/us_beamformer_uapi.h` | host g++ and ARM g++ | ABI cross-check | no |
+| `hps/neon_baseline/cpwc_neon.*` | host g++ (scalar) and ARM NEON | 10 cases on both; identical volume checksum | no |
 
 ```sh
-make -C sw/core1/test            # GIC + MMU tables, host cc
-make -C sw/hps/app check         # UDP loopback burst, host g++
-make -C sw/hps/neon_baseline check
+make -C sw/core1/test                       # GIC + MMU tables, host cc
+make -C sw/core1 FREERTOS_KERNEL=/path/to/FreeRTOS-Kernel
+make -C sw/hps/app check                    # UDP loopback burst, host g++
+make -C sw/hps/app CXX=arm-linux-gnueabihf-g++
+make -C sw/hps/neon_baseline check          # scalar baseline
+make -C sw/hps/neon_baseline arm            # ARM/NEON build (cpwc_neon.arm)
+make -C sw/hps/driver dtbo                  # cpp + dtc, us_beamformer.dtbo
+make -C sw/hps/driver KDIR=/path/to/linux-socfpga ARCH=arm \
+     CROSS_COMPILE=arm-linux-gnueabihf-     # us_beamformer.ko
 ```
+
+`sw/core1` links `-nostdlib`: `core1_libc.c` supplies memset/memcpy/memmove/memcmp
+and `-lgcc` the division helpers, because newlib's syscall layer has no OS
+underneath it here and 64 KiB of OCRAM leaves no room for it. The image is
+13,212 B of text + 16 B of data + 7,096 B of bss and ends at `0xFFFF5788`, inside
+the `0xFD00` window; `core1_ocram.ld` asserts that at link time rather than
+leaving it to a script.
 
 No `uv`, no `pytest`, no GHDL and no Quartus are involved in any of these.
 
 ## Address map
 
-Every address below needs a TRM page citation before sign-off; the corpus in
-`docs/datasheets/` is empty in this worktree. Where a value came from a
-different primary source, that source is named.
+Every address is cited from the TRM corpus (`docs/datasheets/cyclone-v-trm/`,
+printed page numbers) or from the board manual; the map itself is ratified by
+[ADR-0003](../docs/adr/0003-csr-map-and-wire-format.md).
 
 | Region | Base | Size | Source |
 | --- | --- | --- | --- |
-| DDR3 (ARM view) | `0x00000000` | 1 GiB | `socfpga_cyclone5_de0_nano_soc.dts:17`, `memory@0` |
-| Reserved pool carve-out | `0x3F000000` | 4 MiB | this file, `no-map` in the DT overlay |
-| OCRAM (Core 1) | `0xFFFF0000` | 64 KiB | `socfpga.dtsi:785`, `sram@ffff0000` |
-| GIC distributor | `0xFFFED000` | 4 KiB | `socfpga.dtsi:49` |
-| GIC CPU interface | `0xFFFEC100` | 256 B | `socfpga.dtsi:53` |
-| A9 private timer | `0xFFFEC600` | 16 B | Cortex-A9 MPCore architecture |
-| CSR aperture (LWHPS2FPGA) | `0xFF200000` | 64 KiB used | Platform Designer `h2f_lw` base — verify |
-| UART0 (console) | `0xFFC02000` | — | `socfpga.dtsi:908` |
+| DDR3 (ARM view, `memory@0`) | `0x00000000` | 1 GiB | TRM 01 p.2-17 (SDRAM window at the bottom of the MPU map; the size is configured at runtime) + board manual p.36 for the 1 GiB |
+| Reserved pool carve-out | `0x3F000000` | 8 MiB | ADR-0003 #2, `no-map` in the DT overlay |
+| OCRAM (Core 1) | `0xFFFF0000` | 64 KiB | TRM 12 p.13-4, Table 13-1 |
+| GIC distributor | `0xFFFED000` | 4 KiB | TRM 09 p.10-72, Table 10-16 |
+| GIC CPU interface | `0xFFFEC100` | 256 B | TRM 09 p.10-72, Table 10-16 |
+| A9 private timer | `0xFFFEC600` | 16 B | TRM 09 p.10-72, Table 10-16 |
+| CSR aperture (LWHPS2FPGA) | `0xFF200000` | 64 KiB used of 2 MiB | TRM 01 p.2-17, Table 2-2 ("Lightweight FPGA slaves", 2 MB) |
+| UART0 (console) | `0xFFC02000` | 4 KiB | TRM 01 p.2-19, `address-map.tsv` |
+| Ethernet (EMAC1) | `0xFF702000` | 8 KiB | TRM 01 p.2-18, `address-map.tsv` |
 
-Note that DDR3 is at offset 0, not at `0xC0000000`: `0xC0000000` is the
-FPGA-to-HPS window. Getting that wrong puts every pool address off by 3 GiB.
+Two traps the citations settle. DDR3 is at offset 0, not at `0xC0000000`:
+`0xC0000000` is the FPGA **slaves** region of the MPU map (TRM 01 p.2-17,
+Table 2-2: 960 MB), not DRAM, and getting that wrong puts every pool address off
+by 3 GiB. And the DE0-Nano-SoC wires **EMAC1** (`0xFF702000`, KSZ9031RN RGMII)
+as `ethernet0` — EMAC0 at `0xFF700000` is the other instance, not the board's
+MAC.
 
 ### Pool layout
 
-One 4 MiB carve-out, so a single DT `memory-region` covers everything:
+One 8 MiB carve-out, so a single DT `memory-region` covers everything and the
+addresses stay a power-of-two window:
 
 | Offset | Size | Use |
 | --- | --- | --- |
-| `0x000000` | 1,966,080 B | RF: 5 angles x 1536 x 128 int16, sample-major |
-| `0x1E0000` | 786,432 B | accumulator: 256 x 768 int32 Q28.4 |
-| `0x2A0000` | 196,608 B | pixel frame: 256 x 768 uint8, 0.235 dB/LSB |
-| `0x2D0000` | 16 KiB | Core 1 L1 translation table (16 KiB aligned) |
-| `0x2D4000` | 1 KiB | Core 1 L2 table for the top 1 MiB (see `mmu_core1.h`) |
-| `0x2E0000` | 4 KiB | `struct core1_shared` telemetry |
+| `0x000000` | 2,293,760 B | RF: 5 angles x 1792 x 128 int16, sample-major |
+| `0x230000` | 786,432 B | accumulator: 256 x 768 int32 Q28.4 |
+| `0x2F0000` | 196,608 B | pixel frame: 256 x 768 uint8, 0.235 dB/LSB |
+| `0x320000` | 16 KiB | Core 1 L1 translation table (16 KiB aligned) |
+| `0x324000` | 1 KiB | Core 1 L2 table for the top 1 MiB (see `mmu_core1.h`) |
+| `0x330000` | 4 KiB | `struct core1_shared` telemetry |
 
 ## AMP contract, as implemented
 
@@ -88,11 +107,12 @@ One 4 MiB carve-out, so a single DT `memory-region` covers everything:
 
 ## Findings worth keeping
 
-1. **274 datagrams per angle, not 268.** `cpcw-datapath.md` derives 268 from a
+1. **319 datagrams per angle, not 312.** `cpcw-datapath.md` derives 312 from a
    1472-byte payload, but 1472 is the whole UDP payload after IPv4+UDP headers,
    so an application header eats into it. With a 32-byte header the payload is
-   1440 B and `ceil(393216 / 1440) = 274`. At 5 angles that is ~17.8k
-   datagrams/s rather than ~17k — same conclusion, different number.
+   1440 B and `ceil(458752 / 1440) = 319`. At 5 angles that is ~20.3k
+   datagrams/s rather than ~19.9k — same conclusion, different number, and it
+   sits exactly where `cpcw-datapath.md` puts the receiver budget.
 2. **`recvmmsg()` timeouts do not cover the first datagram.** The `timeout`
    argument only applies to the messages after the first; the first receive
    uses `SO_RCVTIMEO`, which is infinite by default. A receiver that passes a
@@ -103,18 +123,32 @@ One 4 MiB carve-out, so a single DT `memory-region` covers everything:
 4. **A 1 MiB MMU section cannot cover OCRAM and the GIC separately.** Both live
    in `0xFFF00000-0xFFFFFFFF`, so that megabyte needs 4 KiB pages; the rest of
    the map is sections.
-5. **The mmap window has to be 2 MiB, not 1.** The RF arena is
-   5 x 393,216 B = 1.92 MiB, so a 1 MiB window could not map a whole
-   multi-angle frame — it would have silently truncated to 2 angles in the
-   common case. Caught by a compile-time assert, not by inspection.
+5. **The mmap window has to be 4 MiB, not 2.** The RF arena is
+   5 x 448 KiB = 2,240 KiB, so a 2 MiB window could not map a whole
+   multi-angle frame — it would have silently truncated to four angles in the
+   common case. Caught by a compile-time assert, not by inspection. The window
+   selectors (`0x000000`, `0x400000`, `0x800000`) must also be multiples of the
+   window size, because the driver selects the arena with
+   `offset & ~(WINDOW_SIZE - 1)`.
+6. **A self-consistent point-target test cannot see a delay-law bug.** The
+   baseline had `(z + sqrt((xp-xe)^2 + z^2))/c` and a `-initial_times` term; the
+   synthetic scene used the same law, so a point target still focused onto the
+   pixel it was placed at (the law is 50 % too deep at broadside). What caught
+   it is `test_delay_law_absolute()`, which compares the absolute sample index
+   with the documented closed form, plus a 40-point comparison against
+   `host/ref_fixed.py`'s integer model (Q9.6/UQ10.6 geometry, Q2.21 cos/sin,
+   rounding `sqrt`) — the C baseline and the Python spec now agree bit for bit.
+7. **FreeRTOS 11 rejects `configUSE_TASK_FPU_SUPPORT 0`.** The port accepts 1, 2
+   or "undefined"; `0` fails the build with `#error`. Value 1 is the one that
+   means "tasks are created without an FPU context and must call
+   `vPortTaskUsesFPU()` to get one", which is what "Core 1 never touches the
+   FPU" requires, so nothing pays a VFP save in the switch.
 
 ## Not done yet
 
-- No ARM cross toolchain, so `core1/` and `hps/driver/` have never been
-  compiled. They are written against the real FreeRTOS-Kernel 11 ARM_CA9 port
-  (staged in `/media/igli/externaldrive/soc-sources/FreeRTOS-Kernel`) and the
-  6.12 kernel API, but "compiles" is an open claim.
-- The NEON path has never executed: the host is x86-64.
-- `us_csr_map.h` is a **proposed** interface. It needs an ADR before RTL
-  implements it (AGENTS.md: interface changes are an ADR first).
+- Nothing has run on the board: no `.sof`, no `.ko`, no first frame. "Compiles"
+  and "link-checked" are the claims, not "works".
+- The NEON path executes under `qemu-arm -cpu cortex-a9` and matches the scalar
+  path bit for bit (volume checksum `48df73abf7c806f0` from both), but it has
+  never run on an A9.
 - Physiological tracking on Core 1 is a skeleton with a documented TODO.

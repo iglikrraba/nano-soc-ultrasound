@@ -4,20 +4,20 @@
  *
  * The probe emulator and the real front end both send raw RF as UDP: one
  * datagram carries a 32-byte header plus up to 1440 bytes of the
- * (n_ax, n_el) = (1536, 128) int16 image. The image memory order is
+ * (n_ax, n_el) = (1792, 128) int16 image. The image memory order is
  * sample-major - n_ax is the outer axis, n_el the contiguous inner one
  * (ADR-0002, cpcw-datapath.md) - so a datagram is a flat slice of the wire
  * format and lands with a single memcpy. No transpose, no scatter.
  *
- * Packet count: ceil(393216 / 1440) = 274 datagrams per angle. cpcw-datapath.md
- * says 268 for a 1472-byte payload; 1472 is the whole UDP payload including
- * headers, so 268 was the zero-header arithmetic limit. 274 is the real number
+ * Packet count: ceil(458752 / 1440) = 319 datagrams per angle. cpcw-datapath.md
+ * derives 312 for a 1472-byte payload; 1472 is the whole UDP payload including
+ * headers, so 312 was the zero-header arithmetic limit. 319 is the real number
  * and it is derived here, not hard-coded.
  *
- * Why recvmmsg(): at 5 angles / 12.7 FPS this path sees ~17.4k datagrams/s and
+ * Why recvmmsg(): at 5 angles / 12.7 FPS this path sees ~20.3k datagrams/s and
  * must not allocate, syscall per packet, or copy twice. One recvmmsg() over a
  * preallocated mmsghdr batch amortises the syscall, and each datagram is copied
- * straight into its final slot in the (1536, 128) staging buffer.
+ * straight into its final slot in the (1792, 128) staging buffer.
  */
 #ifndef UDP_INGEST_HPP
 #define UDP_INGEST_HPP
@@ -45,15 +45,15 @@ constexpr size_t kUdpPayloadMax = 1472;
 constexpr size_t kRfHdrLen = 32;
 constexpr size_t kRfDataMax = kUdpPayloadMax - kRfHdrLen;	/* 1440 */
 
-constexpr int kSamples = 1536;		/* n_ax, outer / sample-major        */
+constexpr int kSamples = 1792;		/* n_ax, outer / sample-major        */
 constexpr int kElements = 128;		/* n_el, inner / contiguous          */
 constexpr int kMaxAngles = 5;		/* N_pw in {1,3,5} (ADR-0002 #7)     */
 
 constexpr size_t kRfBytesPerAngle =
-	static_cast<size_t>(kSamples) * kElements * sizeof(int16_t);	/* 393216 */
+	static_cast<size_t>(kSamples) * kElements * sizeof(int16_t);	/* 458752 */
 constexpr size_t kPktPerAngle =
-	(kRfBytesPerAngle + kRfDataMax - 1) / kRfDataMax;		/* 274    */
-constexpr size_t kMaskWords = (kPktPerAngle + 63) / 64;			/* 5      */
+	(kRfBytesPerAngle + kRfDataMax - 1) / kRfDataMax;		/* 319    */
+constexpr size_t kMaskWords = (kPktPerAngle + 63) / 64;			/* 6      */
 
 static_assert(kRfHdrLen + kRfDataMax == kUdpPayloadMax,
 	      "header + data must exactly fill the MTU-sized UDP payload");
@@ -74,7 +74,7 @@ struct RfPktHdr {
 	uint16_t pkt_index;	/* 0 .. pkt_count-1                     */
 	uint16_t pkt_count;	/* kPktPerAngle                         */
 	uint16_t payload_len;	/* <= kRfDataMax                        */
-	uint32_t byte_offset;	/* offset into the 393216-byte angle    */
+	uint32_t byte_offset;	/* offset into the 458752-byte angle    */
 	uint16_t n_ax;
 	uint16_t n_el;
 	uint32_t reserved;
@@ -86,7 +86,7 @@ static_assert(sizeof(RfPktHdr) == 32, "wire header must be 32 bytes");
 /* Frame staging                                                         */
 /* --------------------------------------------------------------------- */
 /*
- * One angle of one frame. 384 KiB, 64-byte aligned so the copy target is a
+ * One angle of one frame. 448 KiB, 64-byte aligned so the copy target is a
  * whole number of cache lines and memcpy can vectorise.
  */
 struct RfAngleSlot {
@@ -181,7 +181,7 @@ private:
 	std::vector<struct sockaddr_in> addrs_;
 
 	/* Double buffer: the frame being filled and the one the callback is
-	 * looking at. 1.92 MiB each, allocated once at open(). */
+	 * looking at. 2.19 MiB each, allocated once at open(). */
 	std::array<RfFrame, 2> frames_;
 	int active_ = 0;
 

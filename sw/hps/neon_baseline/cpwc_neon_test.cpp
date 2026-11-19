@@ -17,6 +17,7 @@
 #include "cpwc_neon.hpp"
 
 #include <cmath>
+#include <cstdint>
 #include <cstdio>
 #include <cstring>
 #include <vector>
@@ -47,6 +48,21 @@ int g_failures;
 	} while (0)
 
 using us::CpwcBaseline;
+
+/* FNV-1a over a beamformed volume. Printed so the scalar and NEON builds can be
+ * compared bit for bit: the same source compiled for x86-64 and for ARM with
+ * __ARM_NEON must produce the same number. */
+uint64_t fnv1a(const void *data, size_t bytes)
+{
+	const uint8_t *p = static_cast<const uint8_t *>(data);
+	uint64_t h = 1469598103934665603ull;
+
+	for (size_t i = 0; i < bytes; ++i) {
+		h ^= p[i];
+		h *= 1099511628211ull;
+	}
+	return h;
+}
 
 int argmax_abs(const std::vector<int32_t> &v)
 {
@@ -107,7 +123,7 @@ void test_delay_shape()
 	double prev = -1.0;
 
 	/* Sample index must be non-decreasing with depth for the centre
-	 * channel, and stay inside the 1536-sample record. */
+	 * channel, and stay inside the 1792-sample record. */
 	for (int d = 0; d < CpwcBaseline::kDepth; d += 8) {
 		CpwcBaseline::Delay del =
 			bf.delay_for(CpwcBaseline::kLateral / 2, d,
@@ -116,7 +132,7 @@ void test_delay_shape()
 		CHECK(del.index >= 0);
 		CHECK(del.index < CpwcBaseline::kSamples - 1);
 		CHECK(del.index >= prev);
-		CHECK(del.frac_q15 >= 0 && del.frac_q15 < 32768);
+		CHECK(del.frac_q6 >= 0 && del.frac_q6 < 64);
 		CHECK(del.apod_q15 >= 0 && del.apod_q15 <= 32767);
 		prev = del.index;
 	}
@@ -134,7 +150,7 @@ void test_delay_shape()
 				CpwcBaseline::kElements - 1 - e);
 
 			CHECK(a.index == b.index);
-			CHECK(a.frac_q15 == b.frac_q15);
+			CHECK(a.frac_q6 == b.frac_q6);
 			CHECK(a.apod_q15 == b.apod_q15);
 		}
 	}
@@ -151,7 +167,7 @@ void test_delay_shape()
 	CHECK(edge.apod_q15 == 0);
 
 	/* A steered angle must shift the delays by the transmit term, and the
-	 * offset must keep them non-negative. */
+	 * result must stay non-negative (no -initial_times term to save it). */
 	CpwcBaseline::Delay zero = bf.delay_for_angle(200, 300, 64, 0.0);
 	CpwcBaseline::Delay left = bf.delay_for_angle(200, 300, 64, -0.2);
 	CpwcBaseline::Delay right = bf.delay_for_angle(200, 300, 64, +0.2);
@@ -166,10 +182,64 @@ void test_delay_shape()
 		CpwcBaseline::Delay b =
 			bf.delay_for(seed % 256, (seed / 256) % 768, seed % 128);
 
-		CHECK(a.index == b.index && a.frac_q15 == b.frac_q15 &&
+		CHECK(a.index == b.index && a.frac_q6 == b.frac_q6 &&
 		      a.apod_q15 == b.apod_q15);
 		seed = seed * 1103515245u + 12345u;
 	}
+}
+
+void test_delay_law_absolute()
+{
+	/* Everything else in this file is self-consistent: the synthetic scene
+	 * and the beamformer share one delay law, so a wrong law still focuses
+	 * onto the pixel it was placed at. This test pins the absolute number of
+	 * samples against the documented closed form (cpcw-datapath.md, *Delay
+	 * law*):
+	 *     delay = (sqrt((xp-xe)^2 + z^2) + z cos(theta)
+	 *              + (xp - xc) sin(theta)) / c * fs
+	 * An earlier revision of the baseline had (z + sqrt(...))/c and a
+	 * -initial_times term; both are invisible to a self-consistent
+	 * point-target test and both change the image. */
+	const int l = 178;	/* +7.5 mm, so the receive leg is not axial */
+	const int d = 300;
+	const int e = 64;
+	const double theta = 0.2;
+	CpwcBaseline bf(1);
+	const double zp = CpwcBaseline::z_for_depth(d);
+	const double xp = CpwcBaseline::x_for_lateral(l);
+	const double xe = CpwcBaseline::x_for_element(e);
+	const double expect_samples =
+		(std::sqrt((xp - xe) * (xp - xe) + zp * zp) +
+		 zp * std::cos(theta) + xp * std::sin(theta)) /
+		CpwcBaseline::kC * CpwcBaseline::kFs;
+	CpwcBaseline::Delay del = bf.delay_for_angle(l, d, e, theta);
+	const double got = del.index + del.frac_q6 / 64.0;
+
+	std::printf("  delay(l=%d, d=%d, e=%d, theta=%.2f): %.4f samples "
+		    "(documented %.4f)\n",
+		    l, d, e, theta, got, expect_samples);
+
+	/* The only slack is the 1/64-sample coordinate lattice on x and z plus
+	 * the 1/64 index fraction, so 3/64 sample is generous — and 50 % is
+	 * nowhere near it. */
+	CHECK(std::fabs(got - expect_samples) <= 3.0 / 64.0);
+
+	/* Broadside, centre channel: 2z/c, because the receive and transmit legs
+	 * each carry z exactly once. The old extra-z law is 3z/c, i.e. 50 % off
+	 * and five hundred times this window. */
+	const double zp_mid = CpwcBaseline::z_for_depth(400);
+	const double two_z = 2.0 * zp_mid / CpwcBaseline::kC * CpwcBaseline::kFs;
+	CpwcBaseline::Delay mid = bf.delay_for_angle(128, 400, 64, 0.0);
+
+	CHECK(std::fabs((mid.index + mid.frac_q6 / 64.0) - two_z) < 0.1);
+
+	/* Positive theta travels toward +x, so the transmit leg is longer on the
+	 * +x side of the aperture (cpcw-datapath.md, *Verification dataset*). */
+	CpwcBaseline::Delay plus = bf.delay_for_angle(240, 400, 64, 0.2);
+	CpwcBaseline::Delay minus = bf.delay_for_angle(240, 400, 64, -0.2);
+
+	CHECK(plus.index > minus.index);
+	CHECK(minus.index >= 0);
 }
 
 void test_point_target()
@@ -200,6 +270,43 @@ void test_point_target()
 
 	/* The value must be a real peak, not a flat field: the peak has to stand
 	 * well above the median magnitude. */
+	int64_t sum = 0;
+	for (int32_t v : vol)
+		sum += std::abs(v);
+	double mean = static_cast<double>(sum) / vol.size();
+
+	CHECK(std::abs(vol[peak]) > 20.0 * mean);
+}
+
+void test_point_target_off_axis()
+{
+	/* A scatterer away from the centre line exercises the (xp-xe) term of
+	 * the receive leg and, with a steered angle on the same frame, the
+	 * transmit leg. A point placed at +7.5 mm / 25 mm must come back at the
+	 * lateral line whose coordinate is +7.5 mm and at the row for 25 mm. */
+	const double xq = 0.0075;
+	const double zq = 0.025;
+	const int expect_depth =
+		static_cast<int>((zq - CpwcBaseline::kZ0) / 30e-3 * 768.0);
+	const int expect_lateral = 178;	/* (7.5 + 19.05) / 38.1 * 255 = 177.7 */
+
+	CpwcBaseline bf(1);
+	std::vector<int32_t> vol(static_cast<size_t>(CpwcBaseline::kLateral) *
+				 CpwcBaseline::kDepth);
+
+	us::synthesize_point_target(bf, xq, zq);
+	bf.beamform(vol.data());
+
+	int peak = argmax_abs(vol);
+	int lateral = peak % CpwcBaseline::kLateral;
+	int depth = peak / CpwcBaseline::kLateral;
+
+	std::printf("  off-axis peak: lateral %d, depth %d (expected ~%d / %d)\n",
+		    lateral, depth, expect_lateral, expect_depth);
+
+	CHECK(lateral >= expect_lateral - 2 && lateral <= expect_lateral + 2);
+	CHECK(depth >= expect_depth - 3 && depth <= expect_depth + 3);
+
 	int64_t sum = 0;
 	for (int32_t v : vol)
 		sum += std::abs(v);
@@ -258,10 +365,11 @@ void test_compounding_radix()
 void test_headroom()
 {
 	/* Worst case in the arithmetic, not in the signal: every channel at
-	 * full scale with unity apodisation. 128 * (32767 * 32767 >> 9) must
-	 * still fit int32, or the accumulator could wrap on a DC-saturated
-	 * frame. This is the property the fabric's Q26.6 relies on. */
-	const int64_t per_channel = (static_cast<int64_t>(32767) * 32767) >> 9;
+	 * full scale with unity apodisation. |v| < 2^19 (Q15.4 of an int16
+	 * stays inside its endpoints) and |apod| < 2^15, so each channel
+	 * contributes < 2^21 in Q26.6 and 128 of them are < 2^28. This is the
+	 * property the fabric's Q26.6 accumulator relies on. */
+	const int64_t per_channel = (static_cast<int64_t>(524288) * 32767) >> 13;
 	const int64_t worst = per_channel * 128;
 
 	std::printf("  Q26.6 worst case: %lld (int32 max %lld)\n",
@@ -293,6 +401,12 @@ void test_determinism()
 
 	bf2.beamform(c.data());
 	CHECK(std::memcmp(a.data(), c.data(), a.size() * sizeof(int32_t)) == 0);
+
+	/* Scalar and NEON must agree bit for bit; compare this line across
+	 * builds (see the README). */
+	std::printf("  volume checksum (x=4 mm, z=18 mm): %016llx\n",
+		    (unsigned long long)fnv1a(a.data(),
+					      a.size() * sizeof(int32_t)));
 }
 
 void test_simd_path_status()
@@ -318,8 +432,14 @@ int main()
 	std::printf("== delay law\n");
 	test_delay_shape();
 
+	std::printf("== delay law vs the documented form\n");
+	test_delay_law_absolute();
+
 	std::printf("== point target\n");
 	test_point_target();
+
+	std::printf("== point target, off axis\n");
+	test_point_target_off_axis();
 
 	std::printf("== compounding radix step\n");
 	test_compounding_radix();
@@ -334,7 +454,7 @@ int main()
 	test_simd_path_status();
 
 	if (g_failures == 0) {
-		std::printf("PASS cpwc_neon: 8 cases\n");
+		std::printf("PASS cpwc_neon: 10 cases\n");
 		return 0;
 	}
 	std::printf("FAILED cpwc_neon: %d assertion(s)\n", g_failures);

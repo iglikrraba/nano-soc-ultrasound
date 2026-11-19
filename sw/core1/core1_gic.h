@@ -17,11 +17,11 @@
  *     GICD_ICFGR<n>      two bits per ID
  *     GICD_ITARGETSR<id> one byte per ID
  *
- * Base addresses: GICD 0xFFFED000 (4 KiB), GICC 0xFFFEC100 (256 B), from
- * linux-socfpga arch/arm/boot/dts/intel/socfpga/socfpga.dtsi:49-55
- * (`interrupt-controller@fffed000', reg = <0xfffed000 0x1000>, <0xfffec100 0x100>).
- * The TRM page citation is still pending (docs/datasheets/ is empty in this
- * worktree), so treat the values as ADDR_TO_VERIFY before silicon sign-off.
+ * Base addresses: GICD 0xFFFED000 (4 KiB), GICC 0xFFFEC100 (256 B). Cited from
+ * the TRM corpus: docs/datasheets/cyclone-v-trm/09-cortex-a9-microprocessor-unit-subsystem.md
+ * p.10-72, Table 10-16 (distributor 0xFFFED000-0xFFFEDFFF, CPU interface
+ * 0xFFFEC100-0xFFFEC1FF), which agrees with linux-socfpga
+ * arch/arm/boot/dts/intel/socfpga/socfpga.dtsi:49-55.
  */
 #ifndef CORE1_GIC_H
 #define CORE1_GIC_H

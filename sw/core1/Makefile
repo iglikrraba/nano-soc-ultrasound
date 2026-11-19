@@ -1,9 +1,7 @@
 # SPDX-License-Identifier: GPL-2.0-only
 #
-# Core 1 (FreeRTOS) build. NOT RUN IN THIS SESSION: there is no
-# arm-none-eabi toolchain installed (docs/PROJECT_STATE.md, "Known gaps"), so
-# this Makefile is the specification of the build, not evidence that it works.
-# The host unit tests under test/ are what actually run today.
+# Core 1 (FreeRTOS) build. Cross-compiled with arm-none-eabi-gcc; the host unit
+# tests under test/ are separate and run with the host cc.
 #
 #   make FREERTOS_KERNEL=/path/to/FreeRTOS-Kernel
 #
@@ -36,22 +34,32 @@ ASFLAGS := $(ARCH_FLAGS) -g3 -I. -I../include
 
 LDFLAGS := $(ARCH_FLAGS) -nostdlib -nostartfiles -T core1_ocram.ld \
 	   -Wl,--gc-sections -Wl,-Map=$(BUILD)/core1.map -Wl,--build-id=none
+# -nostdlib means libgcc is not implicit, but FreeRTOS calls __aeabi_uidiv and
+# friends. Libraries have to follow the objects on the command line.
+LDLIBS  := -lgcc
 
-KERNEL_SRCS := \
+# Static allocation only (configSUPPORT_DYNAMIC_ALLOCATION = 0): heap_4.c is
+# deliberately not built. Core 1 has 64 KiB of OCRAM, so the heap size must be a
+# link-time number, not a run-time guess.
+KERNEL_C_SRCS := \
 	$(FREERTOS_KERNEL)/tasks.c \
 	$(FREERTOS_KERNEL)/queue.c \
 	$(FREERTOS_KERNEL)/list.c \
 	$(FREERTOS_KERNEL)/timers.c \
-	$(FREERTOS_KERNEL)/portable/GCC/ARM_CA9/port.c \
-	$(FREERTOS_KERNEL)/portable/GCC/ARM_CA9/portASM.S \
-	$(FREERTOS_KERNEL)/portable/MemMang/heap_4.c
+	$(FREERTOS_KERNEL)/portable/GCC/ARM_CA9/port.c
 
-APP_SRCS := core1_main.c core1_gic.c core1_tick.c mmu_core1.c
+KERNEL_ASM_SRCS := \
+	$(FREERTOS_KERNEL)/portable/GCC/ARM_CA9/portASM.S
+
+KERNEL_SRCS := $(KERNEL_C_SRCS) $(KERNEL_ASM_SRCS)
+
+APP_SRCS := core1_main.c core1_gic.c core1_tick.c mmu_core1.c core1_libc.c
 ASM_SRCS := boot_trampoline.S
 
 OBJS := $(addprefix $(BUILD)/,$(notdir $(APP_SRCS:.c=.o))) \
 	$(addprefix $(BUILD)/,$(notdir $(ASM_SRCS:.S=.o))) \
-	$(addprefix $(BUILD)/kernel-,$(notdir $(KERNEL_SRCS:.c=.o)))
+	$(addprefix $(BUILD)/kernel-,$(notdir $(KERNEL_C_SRCS:.c=.o))) \
+	$(addprefix $(BUILD)/kernel-,$(notdir $(KERNEL_ASM_SRCS:.S=.o)))
 
 vpath %.c . $(sort $(dir $(KERNEL_SRCS)))
 vpath %.S . $(sort $(dir $(KERNEL_SRCS)))
@@ -64,6 +72,10 @@ $(BUILD):
 $(BUILD)/%.o: %.c | $(BUILD)
 	$(CC) $(CFLAGS) -c -o $@ $<
 
+# The freestanding string primitives must not be recognised as themselves, or
+# GCC replaces the loops with calls to memset/memcpy and recurses.
+$(BUILD)/core1_libc.o: CFLAGS += -fno-builtin
+
 $(BUILD)/kernel-%.o: %.c | $(BUILD)
 	$(CC) $(CFLAGS) -c -o $@ $<
 
@@ -74,7 +86,7 @@ $(BUILD)/%.o: %.S | $(BUILD)
 	$(CC) $(ASFLAGS) -c -o $@ $<
 
 $(BUILD)/core1.elf: $(OBJS) core1_ocram.ld
-	$(CC) $(LDFLAGS) -o $@ $(OBJS)
+	$(CC) $(LDFLAGS) -o $@ $(OBJS) $(LDLIBS)
 	$(SIZE) $@
 
 $(BUILD)/core1.bin: $(BUILD)/core1.elf

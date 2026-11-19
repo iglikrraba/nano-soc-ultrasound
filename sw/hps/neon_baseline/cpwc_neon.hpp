@@ -3,9 +3,13 @@
  * cpwc_neon.hpp - CPU reference for the CPWC datapath (see cpwc_neon.cpp).
  *
  * Geometry and formats are the locked ones: 256 x 768 output, 128 elements,
- * 1536 samples per channel, N_pw in {1,3,5}, int32 Q26.6 per angle and Q28.4
- * compounded. Nothing here is tunable at run time that ADR-0002 does not make
- * a CSR field.
+ * 1792 samples per channel (the fabric slice, ADR-0002 amendment), N_pw in
+ * {1,3,5}, int32 Q26.6 per angle and Q28.4 compounded. Nothing here is tunable
+ * at run time that ADR-0002 does not make a CSR field.
+ *
+ * The delay arithmetic is integer and mirrors host/ref_fixed.py exactly:
+ * x in Q9.6, z in UQ10.6 (1/64 RF sample), cos/sin in Q2.21, sample index in
+ * UQ12.6. Only the geometry -> lattice rounding touches a float, once.
  */
 #ifndef CPWC_NEON_HPP
 #define CPWC_NEON_HPP
@@ -21,7 +25,7 @@ public:
 	static constexpr int kLateral = 256;
 	static constexpr int kDepth = 768;
 	static constexpr int kElements = 128;
-	static constexpr int kSamples = 1536;
+	static constexpr int kSamples = 1792;
 	static constexpr int kMaxAngles = 5;
 
 	/* tue-carotid / L11-5v (cpcw-datapath.md). */
@@ -38,8 +42,8 @@ public:
 	static constexpr int kRadixStep = kPerAngleFrac - kCompoundedFrac;
 
 	struct Delay {
-		int32_t index;		/* integer sample index                */
-		int16_t frac_q15;	/* Q1.15 interpolation weight          */
+		int32_t index;		/* integer sample index, UQ12.6 >> 6   */
+		int16_t frac_q6;	/* UQ0.6 fraction, 0..63 (1/64 lattice) */
 		int16_t apod_q15;	/* Q1.15 apodisation                   */
 	};
 
@@ -50,7 +54,7 @@ public:
 
 	void set_theta(int idx, double theta_rad);
 
-	/* Raw RF for one angle: 1536 x 128 int16, sample-major (n_el
+	/* Raw RF for one angle: 1792 x 128 int16, sample-major (n_el
 	 * contiguous), exactly the layout the F2S_0 read and the UDP ingest
 	 * produce. */
 	int16_t *rf(int idx);
@@ -78,7 +82,7 @@ private:
 	int n_pw_;
 	double f_number_;
 	bool valid_ = true;
-	std::vector<int16_t> rf_;	/* 5 x 1536 x 128 */
+	std::vector<int16_t> rf_;	/* 5 x 1792 x 128 */
 	std::vector<double> theta_;	/* radians, per angle */
 };
 

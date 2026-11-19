@@ -7,13 +7,18 @@
  * it must stay parseable by a plain g++ on the host so the ingest test builds
  * without kernel headers.
  *
+ * Ratified by docs/adr/0003-csr-map-and-wire-format.md: the struct sizes, the
+ * ioctl numbers and the mmap selectors are a frozen ABI.
+ *
  * mmap() windows, selected by the page offset passed to mmap(2):
- *   offset 0x000000  RF pool       5 x (1536 x 128) int16, sample-major
- *   offset 0x200000  accumulator   256 x 768 int32, Q28.4
- *   offset 0x400000  pixel frame   256 x 768 uint8, 0.235 dB/LSB
+ *   offset 0x000000  RF pool       5 x (1792 x 128) int16, sample-major
+ *   offset 0x400000  accumulator   256 x 768 int32, Q28.4
+ *   offset 0x800000  pixel frame   256 x 768 uint8, 0.235 dB/LSB
  * Each window is US_MMAP_WINDOW_SIZE bytes and is mapped pgprot_writecombine.
- * The window is 2 MiB because the RF arena alone is 5 x 393,216 B = 1.92 MiB;
- * a 1 MiB window cannot hold even three angles.
+ * The window is 4 MiB because the RF arena alone is 5 x 448 KiB = 2,240 KiB:
+ * a 2 MiB window cannot hold a whole multi-angle frame. A selector must be a
+ * multiple of the window size, because the driver picks the arena with
+ * `offset & ~(US_MMAP_WINDOW_SIZE - 1)`.
  */
 #ifndef US_BEAMFORMER_UAPI_H
 #define US_BEAMFORMER_UAPI_H
@@ -30,11 +35,11 @@
 
 #define US_DEVICE_NAME          "us_beamformer"
 
-/* mmap windows (byte offsets, must be page aligned). */
+/* mmap windows (byte offsets, must be page aligned and window-aligned). */
 #define US_MMAP_RF              0x00000000u
-#define US_MMAP_ACC             0x00200000u
-#define US_MMAP_PIXEL           0x00400000u
-#define US_MMAP_WINDOW_SIZE     0x00200000u      /* 2 MiB per window */
+#define US_MMAP_ACC             0x00400000u
+#define US_MMAP_PIXEL           0x00800000u
+#define US_MMAP_WINDOW_SIZE     0x00400000u      /* 4 MiB per window */
 
 /* Frame descriptor returned by US_IOCTL_WAIT_FRAME / US_IOCTL_GET_FRAME. */
 struct us_frame_info {
@@ -51,7 +56,7 @@ struct us_info {
 	uint32_t lateral;       /* 256   */
 	uint32_t depth;         /* 768   */
 	uint32_t elements;      /* 128   */
-	uint32_t samples;       /* 1536  */
+	uint32_t samples;       /* 1792  */
 	uint32_t n_pw;          /* active compounding depth                     */
 	uint32_t log_mode;      /* 0 = 0.235 dB/LSB, 1 = 0.47 dB/LSB            */
 	uint32_t gain_shift;

@@ -25,11 +25,22 @@ all:
 clean:
 	$(MAKE) -C $(KDIR) M=$(PWD) ARCH=$(ARCH) CROSS_COMPILE=$(CROSS_COMPILE) clean
 
-dtb: us_beamformer.dtb
+CPP ?= cpp
+DTC ?= dtc
 
-us_beamformer.dtb: us_beamformer.dts
-	# -@ keeps the base tree's labels so the overlay can reference &intc.
-	dtc -@ -I dts -O dtb -o $@ $<
+dtbo: us_beamformer.dtbo
 
-.PHONY: all clean dtb
+# The DTS includes <dt-bindings/interrupt-controller/arm-gic.h>, so it has to go
+# through the C preprocessor first; dtc alone cannot expand #include. The flags
+# are the kernel's own dtc_cpp_flags (-nostdinc -undef -D__DTS__).
+us_beamformer.dtbo: us_beamformer.dts
+	$(CPP) -E -nostdinc -undef -D__DTS__ -x assembler-with-cpp \
+		-I$(KDIR)/include -o $@.tmp $<
+	# -Wno-avoid_unnecessary_addr_size: the fragment's #address-cells/#size-cells
+	# are needed by its children, but the checker does not look through
+	# __overlay__, so it reports them as unnecessary. Everything else is on.
+	$(DTC) -@ -Wno-avoid_unnecessary_addr_size -I dts -O dtb -o $@ $@.tmp
+	@rm -f $@.tmp
+
+.PHONY: all clean dtbo
 endif

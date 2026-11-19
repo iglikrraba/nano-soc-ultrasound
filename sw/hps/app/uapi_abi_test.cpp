@@ -25,7 +25,23 @@ static_assert(US_MMAP_RF % 4096 == 0, "mmap offset must be page aligned");
 static_assert(US_MMAP_ACC % 4096 == 0, "mmap offset must be page aligned");
 static_assert(US_MMAP_PIXEL % 4096 == 0, "mmap offset must be page aligned");
 
-/* RF pool is 5 angles x 393,216 B, and it must fit inside its arena window. */
+/* ... and window-aligned, because the driver selects the arena with
+ * `offset & ~(US_MMAP_WINDOW_SIZE - 1)`. An unaligned selector aliases the
+ * previous window instead of selecting its own. */
+static_assert(US_MMAP_RF % US_MMAP_WINDOW_SIZE == 0, "RF selector not window aligned");
+static_assert(US_MMAP_ACC % US_MMAP_WINDOW_SIZE == 0,
+	      "ACC selector not window aligned: it would alias the RF window");
+static_assert(US_MMAP_PIXEL % US_MMAP_WINDOW_SIZE == 0,
+	      "PIXEL selector not window aligned: it would alias the ACC window");
+static_assert(US_MMAP_ACC != US_MMAP_RF && US_MMAP_PIXEL != US_MMAP_ACC,
+	      "mmap windows collide");
+
+/* RF pool is 5 angles x 448 KiB, and it must fit inside its arena window. */
+static_assert(US_POOL_RF_SIZE == US_ANGLES_MAX * US_RF_BYTES_PER_ANGLE,
+	      "RF pool size must be exactly N_pw_max angles");
+static_assert(US_SAMPLES_PER_CHANNEL == 1792u,
+	      "n_ax is 1792 (ADR-0002 amendment, ADR-0003 #2)");
+static_assert(US_POOL_SPAN == 0x00800000u, "pool carve-out is 8 MiB");
 static_assert(US_ANGLES_MAX * US_RF_BYTES_PER_ANGLE <= US_MMAP_WINDOW_SIZE,
 	      "RF arena does not fit in one mmap window");
 static_assert(US_LATERAL_POSITIONS * US_DEPTH_SAMPLES * 4u <=

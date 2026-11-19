@@ -4,9 +4,10 @@
  * Placement rules, from the locked invariants:
  *   - AGENTS.md #9: U-Boot parks CPU1 in a WFE loop at 0xFFFF0000 and releases
  *     it there, so _start must sit exactly at OCRAM base.
- *   - OCRAM is 64 KiB: 0xFFFF0000 - 0xFFFFFFFF (linux-socfpga DT,
+ *   - OCRAM is 64 KiB: 0xFFFF0000 - 0xFFFFFFFF (TRM 12 p.13-4, Table 13-1,
+ *     On-chip RAM Address Range; also linux-socfpga
  *     arch/arm/boot/dts/intel/socfpga/socfpga.dtsi:785 sram@ffff0000,
- *     reg = <0xffff0000 0x10000>; TRM page citation still pending).
+ *     reg = <0xffff0000 0x10000>).
  *   - Kernel, vectors and ISRs stay inside 0xFFFF0000-0xFFFFFCFF. The top
  *     768 B (0xFFFFFD00-0xFFFFFFFF) are deliberately left out of the image:
  *     an overrun hits a hole and faults instead of silently overwriting the

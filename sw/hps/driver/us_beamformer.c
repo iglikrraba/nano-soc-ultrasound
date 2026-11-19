@@ -621,13 +621,19 @@ static int us_bf_probe(struct platform_device *pdev)
 		return PTR_ERR(bf->csr);
 
 	/* Sanity: the fabric must report the geometry this driver was compiled
-	 * for. A mismatch here is an address-map error, not a soft failure. */
+	 * for. A mismatch here is an address-map or record-slice error, not a
+	 * soft failure: with n_ax wrong, every pool offset after the RF arena is
+	 * shifted and the ingest would write 384 KiB per angle into a 448 KiB
+	 * slot (ADR-0003 #2). */
 	if (us_bf_rd(bf, US_CSR_LATERAL) != US_LATERAL_POSITIONS ||
-	    us_bf_rd(bf, US_CSR_DEPTH) != US_DEPTH_SAMPLES) {
-		dev_err(bf->dev, "unexpected geometry %ux%u (want %ux%u)\n",
+	    us_bf_rd(bf, US_CSR_DEPTH) != US_DEPTH_SAMPLES ||
+	    us_bf_rd(bf, US_CSR_SAMPLES) != US_SAMPLES_PER_CHANNEL) {
+		dev_err(bf->dev,
+			"unexpected geometry %ux%u/%u samples (want %ux%u/%u)\n",
 			us_bf_rd(bf, US_CSR_LATERAL),
 			us_bf_rd(bf, US_CSR_DEPTH),
-			US_LATERAL_POSITIONS, US_DEPTH_SAMPLES);
+			us_bf_rd(bf, US_CSR_SAMPLES), US_LATERAL_POSITIONS,
+			US_DEPTH_SAMPLES, US_SAMPLES_PER_CHANNEL);
 		return -ENODEV;
 	}
 
