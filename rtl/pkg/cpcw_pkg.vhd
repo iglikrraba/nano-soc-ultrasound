@@ -39,16 +39,29 @@ package cpcw_pkg is
     constant C_ROOT_BITS     : natural := 17;  -- r is UQ11.6
     constant C_SQRT_LATENCY  : natural := 18;  -- ROOT_BITS + 1 (rounding reg)
     constant C_TAP_LAG       : natural := 17;  -- LAG, not LATENCY
-    constant C_PIPE_LAT      : natural := C_TAP_LAG + 8;  -- delay -> accumulator
+    -- Lane port cycle -> acc_24 (see the map in das_lane.vhd). Measured by
+    -- build/tb/tb_das_lane: 600 contributions, bit-exact, 28 clocks.
+    constant C_PIPE_LAT      : natural := 28;
 
     -- Lane alignment delay (Plan 3.4 timing fix): dx is registered before the
-    -- |dx|*2F# multiply, so the rx/apod/ch/inside that ride beside the sqrt
-    -- result are one clock older than the radicand path. The line itself is a
-    -- 32-word MLAB (native depth, 5-bit pointer), so any C_LANE_DELAY <= 31
-    -- costs the same two blocks per lane.
-    constant C_LANE_GEO_LAG   : natural := 1;
+    -- |dx|*2F# multiply, so the tx/apod/ch/inside that ride beside the sqrt
+    -- result are older than the radicand path. The line itself is a 32-word
+    -- MLAB (native depth, 5-bit pointer), so any C_LANE_DELAY <= 31 costs the
+    -- same three blocks per lane.
+    --
+    -- 20 = 18 (sqrt) + 1 (radix_2 is registered) + 1 (s_20 is registered),
+    -- counted from the delay-line push, which happens one clock after the lane
+    -- input. das_lane's header has the full n+k map.
+    constant C_LANE_GEO_LAG   : natural := 2;
     constant C_LANE_DELAY     : natural := C_SQRT_LATENCY + C_LANE_GEO_LAG;
     constant C_LANE_DLY_DEPTH : natural := 32;
+
+    -- tx_steer latency: two multiplier registers (signed_mul_pipe), the add, and
+    -- the saturating output register. tx(t) belongs to the pixel whose xp was
+    -- presented at t-4, so the xp/8-channel group must be launched this much
+    -- ahead of tx (Phase-1 sequencer; xp is CSR-static in the current
+    -- skeleton). See the header of das_array.vhd.
+    constant C_TX_STEER_LAT   : natural := 4;
 
     ---------------------------------------------------------------------------
     -- Fixed-point formats (cpcw-datapath.md "Fixed-point formats")

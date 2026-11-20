@@ -14,6 +14,21 @@
 --
 -- z^2 is also a row constant: it is computed here, once, and broadcast, so the
 -- per-lane multiplier count stays at the five in cpcw-datapath.md.
+--
+-- `tx_q6` arrives from tx_steer, which is C_TX_STEER_LAT (4) clocks deep:
+-- tx(t) is the transmit leg of the pixel whose xp was presented at t-4. The
+-- lane contract is that xp_q6 and tx_q6 describe the same pixel in the same
+-- cycle, so whoever drives xp must launch it four clocks before the 8-clock
+-- channel group it belongs to (or delay the group by the same four clocks).
+-- This is not done here yet because xp_q6 is a CSR register in the current
+-- skeleton: it does not change per pixel, so the skew is invisible. It is a
+-- hard requirement for the Phase-1 sequencer; tb/tb_das_lane proves the lane
+-- side of the contract with coherent xp/tx, and quartus/README.md records the
+-- exact cycle relation. Delaying xp alone here would *not* fix it -- it would
+-- move the geometry relative to the ch=0..7 group and the pixel accumulator.
+-- The row constants (z, pitch, x_first, inv_z, two_fnum) change at row rate
+-- and are stable across those clocks by construction; the channel counter is
+-- generated per cycle and is not part of the pixel.
 library ieee;
 use ieee.std_logic_1164.all;
 use ieee.numeric_std.all;

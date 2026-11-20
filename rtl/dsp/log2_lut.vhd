@@ -21,9 +21,12 @@
 -- CSR-programmed multiplier-free shift, and saturated to 0..255. The 0.47
 -- dB/LSB debug mode halves the scale (Plan 2.6).
 --
--- Latency: 4 clocks (normalise, partial-product sum, log2m, scale), zero DSP
--- blocks. The partial-product register exists because six adds plus the log2m
--- add in one 100 MHz clock measured 12.66 ns.
+-- Latency: 6 clocks (normalise, LUT read, partial-product sum + log2m, diff,
+-- scale, round/clamp), zero DSP blocks. The scaler and the clamp are separate
+-- stages because `diff -> *2895 -> +2048 -> >>12 -> clamp` was 9.41 ns in one
+-- clock (the clk_100 critical path of the pre-RTL fit gate); the split leaves
+-- ~2 ns and ~1 ns. The partial-product register exists because six adds plus
+-- the log2m add in one 100 MHz clock measured 12.66 ns.
 library ieee;
 use ieee.std_logic_1164.all;
 use ieee.numeric_std.all;
@@ -64,7 +67,9 @@ architecture rtl of log2_lut is
 
     signal e_reg    : unsigned(4 downto 0) := (others => '0');
     signal f_reg    : unsigned(11 downto 0) := (others => '0');
-    signal v        : std_logic_vector(0 to 3) := (others => '0');
+    -- One bit per stage: v(k) is high in the cycle stage k holds real data,
+    -- i.e. valid_in delayed k+1 clocks.
+    signal v        : std_logic_vector(0 to 5) := (others => '0');
 
     signal lut_lo   : unsigned(12 downto 0);
     signal lut_hi   : unsigned(12 downto 0);
@@ -72,7 +77,8 @@ architecture rtl of log2_lut is
     signal f_d      : unsigned(5 downto 0) := (others => '0');    -- delayed f[5:0]
     signal base_r   : unsigned(19 downto 0) := (others => '0');   -- (e<<12) + lut_lo
     signal log2m    : unsigned(19 downto 0) := (others => '0');
-    signal diff     : signed(20 downto 0);
+    signal diff     : signed(20 downto 0) := (others => '0');
+    signal scaled   : signed(35 downto 0) := (others => '0');
     signal code     : unsigned(C_PIXEL_BITS-1 downto 0) := (others => '0');
 
 begin
@@ -95,7 +101,8 @@ begin
                 mnt := shift_left(resize(mag, 18), 17 - e);   -- [1,2) in Q0.17
                 f_reg <= mnt(16 downto 5);                    -- Q0.12 mantissa
                 e_reg <= to_unsigned(e, 5);
-                v     <= v(1 to 3) & valid_in;
+                v(0)      <= valid_in;
+                v(1 to 5) <= v(0 to 4);
             end if;
         end if;
     end process;
@@ -163,7 +170,21 @@ begin
     end process;
 
     ---------------------------------------------------------------------------
-    -- Stage 3: relative to the reference peak, scale and saturate.
+    -- Stage 4: relative to the reference peak. One subtract, registered.
+    ---------------------------------------------------------------------------
+    process (clk)
+    begin
+        if rising_edge(clk) then
+            if rst_n = '0' then
+                diff <= (others => '0');
+            else
+                diff <= signed('0' & log2m) - signed('0' & ref_log2);
+            end if;
+        end if;
+    end process;
+
+    ---------------------------------------------------------------------------
+    -- Stage 5: scale.
     --
     -- 0.235 dB/LSB -> 4.2553 LSB/dB; log2 in Q3.12 is 4096/octave and one
     -- octave is 3.0103 dB, so 1 LSB of Q3.12 = 3.0103/4096 dB and the scale is
@@ -181,23 +202,36 @@ begin
     -- pixel mapping is not a fit-gate change.
     ---------------------------------------------------------------------------
     process (clk)
-        variable e36 : signed(35 downto 0);
+        variable e36  : signed(35 downto 0);
         variable m193 : signed(35 downto 0);
-        variable s : signed(35 downto 0);
+        variable s    : signed(35 downto 0);
     begin
         if rising_edge(clk) then
             if rst_n = '0' then
-                diff <= (others => '0');
-                code <= (others => '0');
+                scaled <= (others => '0');
             else
-                diff <= signed('0' & log2m) - signed('0' & ref_log2);
                 e36  := resize(diff, 36);
                 m193 := shift_left(e36, 7) + shift_left(e36, 6) + e36;   -- *193
                 s    := shift_left(m193, 4) - m193;                      -- *2895
                 if debug_x2 = '0' then
                     s := shift_left(s, 1);                               -- *5790
                 end if;
-                s := shift_right(s + 2048, 12);
+                scaled <= s;
+            end if;
+        end if;
+    end process;
+
+    ---------------------------------------------------------------------------
+    -- Stage 6: round (ties toward +infinity) and saturate to 0..255.
+    ---------------------------------------------------------------------------
+    process (clk)
+        variable s : signed(35 downto 0);
+    begin
+        if rising_edge(clk) then
+            if rst_n = '0' then
+                code <= (others => '0');
+            else
+                s := shift_right(scaled + 2048, 12);
                 if s < 0 then
                     code <= (others => '0');
                 elsif s > 255 then
@@ -210,6 +244,6 @@ begin
     end process;
 
     pixel     <= code;
-    pix_valid <= v(3);
+    pix_valid <= v(5);
 
 end architecture rtl;
