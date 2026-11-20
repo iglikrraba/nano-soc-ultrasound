@@ -13,23 +13,18 @@ linker script, not by hope.
    ...      stack        grows down from __stack_top
 0xFFFFFC00  __stack_top
 0xFFFFFCC0  __go_word    4 B, Core 0 writes, CPU1 consumes
-0xFFFFFCC4  end of the permitted window
-0xFFFFFE00  release stub U-Boot-owned, immutable (boot_stub.S)
+0xFFFFFCFF  end of the permitted window
+0xFFFFFD00  guard        768 B, deliberately outside the image
 ```
 
-*The image must end at or below `__stack_top`* and the linker `ASSERT`s that at
-least 4 KiB is left for the stack. An overrun fails the link instead of
-corrupting the heap at run time — on a 64 KiB part that is the only budget check
-worth having.
+*The image must end before `__go_word`* and the linker `ASSERT`s that at least
+4 KiB is left for the stack. An overrun fails the link instead of corrupting the
+heap at run time — on a 64 KiB part that is the only budget check worth having.
 
-`boot_stub.S` is a separate 512-byte image (`make` also emits
-`build/core1_stub.bin`) placed by U-Boot at `0xFFFFFE00`. It waits in `WFE` for
-`CORE1_GO_MAGIC`, then does `ICIALLU; BPIALL; DSB; ISB` and branches to
-`0xFFFF0000`. The Linux loader (`sw/hps/app/core1_loader.cpp`) owns only
-`0xFFFF0000-0xFFFFFBFF`, so a broken image cannot overwrite the release path.
-The stub does not consume the token; `_start` does, so a U-Boot that parks CPU1
-directly at `0xFFFF0000` still works. Linux never writes `cpu1startaddr`
-(AGENTS.md #9).
+The GO-word handshake replaces U-Boot's parking loop rather than depending on
+it: a release that arrives before Core 0 has finished programming the DDR pools
+leaves CPU1 in `WFE`, which is the same state U-Boot left it in. Linux never
+writes `cpu1startaddr` (AGENTS.md #9).
 
 ## Interrupts
 
@@ -72,10 +67,9 @@ bring-up decision to make blind.
 make FREERTOS_KERNEL=/media/igli/externaldrive/soc-sources/FreeRTOS-Kernel
 ```
 
-Requires `gcc-arm-none-eabi` (installed: `arm-none-eabi-gcc`). `make` builds
-`build/core1.elf`, `build/core1.bin` and the immutable release stub
-`build/core1_stub.bin` (68 B, linked at `0xFFFFFE00`; the recipe fails if it
-grows past 512 B).
+Requires `gcc-arm-none-eabi`, which is **not installed** (see
+`docs/PROJECT_STATE.md`). The Makefile is the specification of the build; it has
+not produced an ELF in this session.
 
 ## What runs today
 

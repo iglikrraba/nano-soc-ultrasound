@@ -38,37 +38,24 @@ static_assert(US_CSR_VERSION_VALUE >> 16 == 2u, "major version bumped by ADR-000
 
 /* The pools are contiguous, so one reserved-memory node covers them. The mmap
  * window offsets are page-granular views into that pool. */
-static_assert(US_MMAP_RF_A % 4096 == 0, "mmap offset must be page aligned");
-static_assert(US_MMAP_RF_B % 4096 == 0, "mmap offset must be page aligned");
+static_assert(US_MMAP_RF % 4096 == 0, "mmap offset must be page aligned");
 static_assert(US_MMAP_ACC % 4096 == 0, "mmap offset must be page aligned");
 static_assert(US_MMAP_PIXEL % 4096 == 0, "mmap offset must be page aligned");
 
 /* ... and window-aligned, because the driver selects the arena with
  * `offset & ~(US_MMAP_WINDOW_SIZE - 1)`. An unaligned selector aliases the
- * previous window instead of selecting its own. US_MMAP_PIXEL_B is the one
- * intended exception: it selects PIX_B *inside* the pixel window by relative
- * offset, so the mask lands on US_MMAP_PIXEL and the offset is PIX_B-PIX_A. */
-static_assert(US_MMAP_RF_A % US_MMAP_WINDOW_SIZE == 0,
-	      "RF_A selector not window aligned");
-static_assert(US_MMAP_RF_B % US_MMAP_WINDOW_SIZE == 0,
-	      "RF_B selector not window aligned");
+ * previous window instead of selecting its own. */
+static_assert(US_MMAP_RF % US_MMAP_WINDOW_SIZE == 0, "RF selector not window aligned");
 static_assert(US_MMAP_ACC % US_MMAP_WINDOW_SIZE == 0,
-	      "ACC selector not window aligned: it would alias a neighbour");
+	      "ACC selector not window aligned: it would alias the RF window");
 static_assert(US_MMAP_PIXEL % US_MMAP_WINDOW_SIZE == 0,
 	      "PIXEL selector not window aligned: it would alias the ACC window");
-static_assert(US_MMAP_RF_A != US_MMAP_RF_B && US_MMAP_RF_B != US_MMAP_ACC &&
-		      US_MMAP_ACC != US_MMAP_PIXEL,
+static_assert(US_MMAP_ACC != US_MMAP_RF && US_MMAP_PIXEL != US_MMAP_ACC,
 	      "mmap windows collide");
-static_assert((US_MMAP_PIXEL_B & ~(US_MMAP_WINDOW_SIZE - 1u)) == US_MMAP_PIXEL,
-	      "PIX_B must stay inside the pixel window");
-static_assert((US_MMAP_PIXEL_B - US_MMAP_PIXEL) ==
-		      US_POOL_PIX_B_OFFSET - US_POOL_PIX_A_OFFSET,
-	      "PIX_B relative offset must match the pool layout");
 
-/* RF bank is 5 angles x 448 KiB, and it must fit inside its arena window. */
-static_assert(US_POOL_RF_A_SIZE == US_ANGLES_MAX * US_RF_BYTES_PER_ANGLE,
-	      "RF bank size must be exactly N_pw_max angles");
-static_assert(US_POOL_RF_B_SIZE == US_POOL_RF_A_SIZE, "RF banks must match");
+/* RF pool is 5 angles x 448 KiB, and it must fit inside its arena window. */
+static_assert(US_POOL_RF_SIZE == US_ANGLES_MAX * US_RF_BYTES_PER_ANGLE,
+	      "RF pool size must be exactly N_pw_max angles");
 static_assert(US_SAMPLES_PER_CHANNEL == 1792u,
 	      "n_ax is 1792 (ADR-0002 amendment, ADR-0003 #2)");
 static_assert(US_POOL_SPAN == 0x00800000u, "pool carve-out is 8 MiB");
@@ -81,29 +68,17 @@ static_assert(US_LATERAL_POSITIONS * US_DEPTH_SAMPLES <= US_MMAP_WINDOW_SIZE,
 	      "pixel frame does not fit in one mmap window");
 
 /* The pool layout in us_csr_map.h must not overlap and must fit its carve-out. */
-static_assert(US_POOL_RF_A_OFFSET == 0u, "RF_A starts the carve-out");
-static_assert(US_POOL_RF_B_OFFSET >= US_POOL_RF_A_OFFSET + US_POOL_RF_A_SIZE,
-	      "RF banks overlap");
-static_assert(US_POOL_ACC_OFFSET >= US_POOL_RF_B_OFFSET + US_POOL_RF_B_SIZE,
-	      "RF_B and accumulator pools overlap");
-static_assert(US_POOL_PIX_A_OFFSET >= US_POOL_ACC_OFFSET + US_POOL_ACC_SIZE,
-	      "accumulator and PIX_A overlap");
-static_assert(US_POOL_PIX_B_OFFSET >= US_POOL_PIX_A_OFFSET + US_POOL_PIX_A_SIZE,
-	      "PIX banks overlap");
-static_assert(US_CORE1_L1_OFFSET >= US_POOL_PIX_B_OFFSET + US_POOL_PIX_B_SIZE,
-	      "pixel bank and Core 1 page tables overlap");
+static_assert(US_POOL_ACC_OFFSET >= US_POOL_RF_OFFSET + US_POOL_RF_SIZE,
+	      "RF and accumulator pools overlap");
+static_assert(US_POOL_PIXEL_OFFSET >= US_POOL_ACC_OFFSET + US_POOL_ACC_SIZE,
+	      "accumulator and pixel pools overlap");
+static_assert(US_CORE1_L1_OFFSET >= US_POOL_PIXEL_OFFSET + US_POOL_PIXEL_SIZE,
+	      "pixel pool and Core 1 page tables overlap");
 static_assert(US_CORE1_L2_OFFSET >= US_CORE1_L1_OFFSET + US_CORE1_L1_SIZE,
 	      "L1 and L2 tables overlap");
 static_assert(US_CORE1_SHARED_OFFSET >= US_CORE1_L2_OFFSET + US_CORE1_L2_SIZE,
 	      "L2 table and the shared block overlap");
 static_assert(US_POOL_USED <= US_POOL_SPAN, "pool layout exceeds the carve-out");
-
-/* The banks alternate by FRAME_SEQ bit 0; that is the whole double-buffer
- * contract the app relies on. */
-static_assert(US_BANK_COUNT == 2u, "double buffering is two banks");
-static_assert(US_BANK_FROM_FRAME_SEQ(0) == 0u, "frame 0 uses bank A");
-static_assert(US_BANK_FROM_FRAME_SEQ(1) == 1u, "frame 1 uses bank B");
-static_assert(US_BANK_FROM_FRAME_SEQ(2) == 0u, "bank alternates");
 
 /* DDR3 is 1 GiB at offset 0, so the carve-out must sit inside it. */
 static_assert(US_POOL_PHYS_BASE + US_POOL_SPAN <= US_DDR_SIZE,

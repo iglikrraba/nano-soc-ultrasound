@@ -26,9 +26,6 @@
  *   - LOG_REF_PEAK (0x098) is the 1-frame-lagged log reference; FRAME_PEAK_ENV
  *     (0x09C) reports the frame's peak for the driver to re-arm it.
  *   - FRAME_SEQ is the frame in PIXEL_POOL; FRAME_COUNT is the free-running count.
- *   - RF and PIXEL_POOL are double-buffered. The bank of record is
- *     (FRAME_SEQ & 1); RF_POOL/PIXEL_POOL name the bank for the next frame and
- *     are latched by the fabric at frame start (ADR-0003 amendment 2026-11-19).
  *   - Only naturally aligned 32-bit accesses; no 64-bit registers, no read
  *     side effects. IRQ_STATUS is the only W1C register.
  *
@@ -77,50 +74,28 @@
  * A9s (ADR-0002 #2), so every pool is mapped write-combining and the CPU owns
  * cache maintenance explicitly.
  *
- * Layout (one 8 MiB carve-out at 0x3F000000; ADR-0003 #2, amended 2026-11-19):
- *
- *   0x000000  RF_A          5 x 1792 x 128 int16 = 2,293,760 B, 64 B aligned
- *   0x230000  RF_B          second RF bank, same size
- *   0x460000  ACC           256 x 768 int32      =   786,432 B
- *   0x520000  PIX_A         256 x 768 uint8      =   196,608 B
- *   0x550000  PIX_B         second pixel bank, same size
- *   0x580000  Core1_L1_MMU  16 KiB, 16 KiB aligned
- *   0x584000  Core1_L2_MMU  1 KiB
- *   0x585000  Core1_shared  struct core1_shared, 4 KiB
- *   0x586000-0x7FFFFF       unused, inside the carve-out
- *
- * The fabric reads RF bank (FRAME_SEQ & 1) and writes PIX bank
- * (FRAME_SEQ & 1). US_CSR_RF_POOL / US_CSR_PIXEL_POOL hold the base of the
- * bank for the *next* frame: software programs them at START and flips them on
- * every FRAME_DONE. The fabric samples both registers at frame start, so the
- * bank switch is atomic with respect to a frame (ADR-0003 amendment).
+ * Layout (contiguous, one 8 MiB carve-out at 0x3F000000; ADR-0003 #2):
+ *   RF pool       5 angles x 1792 x 128 x int16 = 2,293,760 B, 64 B aligned
+ *   acc pool      256 x 768 x int32            =   786,432 B
+ *   pixel pool    256 x 768 x uint8            =   196,608 B
  */
 #define US_POOL_PHYS_BASE       0x3F000000u      /* inside the 1 GiB DDR3      */
 #define US_POOL_SPAN            0x00800000u      /* 8 MiB                      */
-#define US_BANK_COUNT           2u
-#define US_BANK_FROM_FRAME_SEQ(seq) ((seq) & (US_BANK_COUNT - 1u))
-
-#define US_POOL_RF_A_OFFSET     0x00000000u
-#define US_POOL_RF_A_SIZE       0x00230000u      /* 2,293,760 B exactly        */
-#define US_POOL_RF_B_OFFSET     0x00230000u
-#define US_POOL_RF_B_SIZE       0x00230000u      /* exactly one RF bank        */
-#define US_POOL_RF_BANK_BYTES   US_POOL_RF_A_SIZE
-#define US_POOL_ACC_OFFSET      0x00460000u      /* 64 B aligned               */
+#define US_POOL_RF_OFFSET       0x00000000u
+#define US_POOL_RF_SIZE         0x00230000u      /* 2,293,760 B exactly        */
+#define US_POOL_ACC_OFFSET      0x00230000u      /* 64 B aligned               */
 #define US_POOL_ACC_SIZE        0x000C0000u      /* 786,432 B exactly          */
-#define US_POOL_PIX_A_OFFSET    0x00520000u
-#define US_POOL_PIX_A_SIZE      0x00030000u      /* 196,608 B exactly          */
-#define US_POOL_PIX_B_OFFSET    0x00550000u
-#define US_POOL_PIX_B_SIZE      0x00030000u      /* exactly one pixel bank     */
-#define US_POOL_PIX_BANK_BYTES  US_POOL_PIX_A_SIZE
+#define US_POOL_PIXEL_OFFSET    0x002F0000u
+#define US_POOL_PIXEL_SIZE      0x00030000u      /* 196,608 B exactly          */
 
 /* Core 1 private state, still inside the same carve-out so one reserved-memory
  * node covers every address the fabric and both cores need to agree on. Core 1
  * owns these; the driver only checks the magic. */
-#define US_CORE1_L1_OFFSET      0x00580000u      /* 16 KiB, 16 KiB aligned     */
+#define US_CORE1_L1_OFFSET      0x00320000u      /* 16 KiB, 16 KiB aligned     */
 #define US_CORE1_L1_SIZE        0x00004000u
-#define US_CORE1_L2_OFFSET      0x00584000u      /* 1 KiB, 1 KiB aligned       */
+#define US_CORE1_L2_OFFSET      0x00324000u      /* 1 KiB, 1 KiB aligned       */
 #define US_CORE1_L2_SIZE        0x00000400u
-#define US_CORE1_SHARED_OFFSET  0x00585000u      /* struct core1_shared        */
+#define US_CORE1_SHARED_OFFSET  0x00330000u      /* struct core1_shared        */
 #define US_CORE1_SHARED_SIZE    0x00001000u
 #define US_POOL_USED            (US_CORE1_SHARED_OFFSET + US_CORE1_SHARED_SIZE)
 
@@ -154,11 +129,9 @@
 #define US_CSR_DEPTH            0x044u  /* RO, 768                             */
 #define US_CSR_ELEMENTS         0x048u  /* RO, 128                             */
 #define US_CSR_SAMPLES          0x04Cu  /* RO, 1792 (n_ax, ADR-0002 amendment) */
-#define US_CSR_RF_POOL          0x050u  /* RW, base of the RF bank for the next
-                                         * frame; latched at frame start       */
+#define US_CSR_RF_POOL          0x050u  /* RW, physical address of RF pool     */
 #define US_CSR_ACC_POOL         0x054u  /* RW, physical address of acc pool    */
-#define US_CSR_PIXEL_POOL       0x058u  /* RW, base of the PIX bank for the
-                                         * next frame; latched at frame start  */
+#define US_CSR_PIXEL_POOL       0x058u  /* RW, physical address of pixel pool  */
 #define US_CSR_FRAME_COUNT      0x05Cu  /* RO, monotonic completed-frame count */
 #define US_CSR_DROP_COUNT       0x060u  /* RW, host ingest drops, last frame   */
 #define US_CSR_SCRATCH          0x064u  /* RW, liveness / W1C probe            */

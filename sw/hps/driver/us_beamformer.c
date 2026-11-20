@@ -79,10 +79,8 @@ struct us_bf {
 	struct class *class;
 	dev_t devno;
 
-	struct us_bf_window rf_a;
-	struct us_bf_window rf_b;
+	struct us_bf_window rf;
 	struct us_bf_window acc;
-	/* PIX_A immediately followed by PIX_B: one window, two banks. */
 	struct us_bf_window pixel;
 
 	/* Protects the cached frame descriptor and the statistics. */
@@ -103,9 +101,6 @@ struct us_bf {
 	bool started;
 	u32 n_pw;
 	u32 drops;
-	/* Bank the fabric will use for the next frame. RF_A/PIX_A are frame 0,
-	 * RF_B/PIX_B frame 1, and it alternates from there (ADR-0003 #2). */
-	u32 next_bank;
 };
 
 /* ------------------------------------------------------------------------- */
@@ -120,30 +115,6 @@ static inline u32 us_bf_rd(struct us_bf *bf, u32 off)
 static inline void us_bf_wr(struct us_bf *bf, u32 off, u32 val)
 {
 	writel(val, bf->csr + off);
-}
-
-/*
- * Point the fabric at one RF/PIX bank pair and the fixed accumulator.
- *
- * RF and PIX are double-buffered. The fabric reads RF bank b and writes PIX
- * bank b for frame FRAME_SEQ, where b = FRAME_SEQ & 1; RF_POOL and PIXEL_POOL
- * name the bank for the *next* frame. The driver starts on bank 0 and flips
- * the pair on every FRAME_DONE, so the app can fill the opposite RF bank
- * while the fabric reads the current one and can read the completed PIX bank
- * while the fabric fills the other.
- *
- * The fabric latches all three registers at frame start (ADR-0003 amendment
- * 2026-11-19), so a write here can never tear a frame that is already in
- * flight, and it must not start a new frame before this write lands.
- */
-static void us_bf_program_pools(struct us_bf *bf, u32 bank)
-{
-	phys_addr_t rf = bf->rf_a.phys + bank * US_POOL_RF_BANK_BYTES;
-	phys_addr_t pix = bf->pixel.phys + bank * US_POOL_PIX_BANK_BYTES;
-
-	us_bf_wr(bf, US_CSR_ACC_POOL, (u32)bf->acc.phys);
-	us_bf_wr(bf, US_CSR_RF_POOL, (u32)rf);
-	us_bf_wr(bf, US_CSR_PIXEL_POOL, (u32)pix);
 }
 
 /* ------------------------------------------------------------------------- */
@@ -164,7 +135,6 @@ static irqreturn_t us_bf_irq(int irq, void *data)
 	unsigned long flags;
 	u32 status;
 	u32 enabled;
-	bool frame_done;
 	u64 t0;
 	u64 now;
 
@@ -184,8 +154,7 @@ static irqreturn_t us_bf_irq(int irq, void *data)
 	}
 
 	/* W1C for our bits only. Bit 0 (Core 1) is deliberately left alone. */
-	frame_done = (status & enabled & US_IRQ_FRAME_DONE_CORE0) != 0u;
-	if (frame_done)
+	if ((status & enabled & US_IRQ_FRAME_DONE_CORE0) != 0u)
 		us_bf_wr(bf, US_CSR_IRQ_STATUS, US_IRQ_FRAME_DONE_CORE0);
 	if ((status & enabled & US_IRQ_ERROR) != 0u) {
 		us_bf_wr(bf, US_CSR_IRQ_STATUS, US_IRQ_ERROR);
@@ -210,13 +179,6 @@ static irqreturn_t us_bf_irq(int irq, void *data)
 	bf->frame.n_pw = bf->n_pw;
 	bf->frame.drops = bf->drops;
 	bf->frame.timestamp_ns = now;
-	/* The frame that just completed lives in bank (FRAME_SEQ & 1). Flip the
-	 * pair so the next frame uses the other bank; the write is atomic with
-	 * respect to the frame boundary because the fabric latches at start. */
-	if (frame_done) {
-		bf->next_bank ^= 1u;
-		us_bf_program_pools(bf, bf->next_bank);
-	}
 	/* 1-frame lagged peak: the frame just written was compressed against the
 	 * previous value; latch its peak for the next one. PIXEL_POOL stays 192 KiB
 	 * uint8 and there is no second DDR3 pass (ADR-0003 amendment). */
@@ -271,18 +233,12 @@ static int us_bf_mmap(struct file *filp, struct vm_area_struct *vma)
 	struct us_bf *bf = filp->private_data;
 	unsigned long off = vma->vm_pgoff << PAGE_SHIFT;
 
-	/* The window is selected by the page offset, so one chardev can map both
-	 * RF banks, the accumulator and both pixel banks without five device
-	 * nodes. Offsets are in us_beamformer_uapi.h. Every selector is
-	 * window-aligned, so `off & ~(WINDOW - 1)` cannot alias a neighbour.
-	 * US_MMAP_PIXEL_B (0xC30000) selects PIX_B *inside* the pixel window;
-	 * the mask maps it to US_MMAP_PIXEL, and the relative offset becomes
-	 * US_POOL_PIX_B_OFFSET - US_POOL_PIX_A_OFFSET. */
+	/* The window is selected by the page offset, so one chardev can map the
+	 * RF pool, the accumulator and the pixel frame without three device
+	 * nodes. Offsets are in us_beamformer_uapi.h. */
 	switch (off & ~(US_MMAP_WINDOW_SIZE - 1u)) {
-	case US_MMAP_RF_A:
-		return us_bf_mmap_window(bf, vma, &bf->rf_a, off - US_MMAP_RF_A);
-	case US_MMAP_RF_B:
-		return us_bf_mmap_window(bf, vma, &bf->rf_b, off - US_MMAP_RF_B);
+	case US_MMAP_RF:
+		return us_bf_mmap_window(bf, vma, &bf->rf, off - US_MMAP_RF);
 	case US_MMAP_ACC:
 		return us_bf_mmap_window(bf, vma, &bf->acc, off - US_MMAP_ACC);
 	case US_MMAP_PIXEL:
@@ -385,9 +341,6 @@ static long us_bf_ioctl(struct file *filp, unsigned int cmd, unsigned long arg)
 		info.gain_shift = us_bf_rd(bf, US_CSR_GAIN_SHIFT);
 		info.mmap_window = US_MMAP_WINDOW_SIZE;
 		info.rf_angle_stride = US_RF_BYTES_PER_ANGLE;
-		info.rf_bank_stride = US_POOL_RF_BANK_BYTES;
-		info.pixel_bank_stride = US_POOL_PIX_BANK_BYTES;
-		info.n_banks = US_BANK_COUNT;
 
 		if (copy_to_user(uarg, &info, sizeof(info)))
 			return -EFAULT;
@@ -532,11 +485,6 @@ static long us_bf_ioctl(struct file *filp, unsigned int cmd, unsigned long arg)
 		mutex_lock(&bf->ioctl_lock);
 		ctrl = us_bf_rd(bf, US_CSR_CONTROL);
 		if (cmd == US_IOCTL_START) {
-			/* A START is a fresh sequence: frame 0 uses RF_A/PIX_A.
-			 * Program the pools before releasing the datapath, so
-			 * the first frame cannot latch a stale base. */
-			bf->next_bank = 0u;
-			us_bf_program_pools(bf, bf->next_bank);
 			ctrl |= US_CTRL_ENABLE | US_CTRL_IRQ_GLOBAL_EN;
 			bf->started = true;
 		} else {
@@ -660,7 +608,8 @@ ATTRIBUTE_GROUPS(us_bf);
 /* ------------------------------------------------------------------------- */
 /* probe / remove                                                            */
 /* ------------------------------------------------------------------------- */
-static int us_bf_pool_init(struct us_bf *bf, phys_addr_t *base)
+static int us_bf_pool_init(struct us_bf *bf, const char *name,
+			   struct us_bf_window *w, size_t need)
 {
 	struct device_node *np;
 	struct resource res;
@@ -679,46 +628,23 @@ static int us_bf_pool_init(struct us_bf *bf, phys_addr_t *base)
 		return ret;
 	}
 
-	if (resource_size(&res) < US_POOL_USED) {
+	if (resource_size(&res) < need) {
 		dev_err(bf->dev,
-			"pool carve-out: %pa+0x%llx is smaller than the required 0x%x\n",
-			&res.start, (unsigned long long)resource_size(&res),
-			US_POOL_USED);
+			"%s pool: %pa+0x%llx is smaller than the required 0x%zx\n",
+			name, &res.start, (unsigned long long)resource_size(&res),
+			need);
 		return -ENOSPC;
 	}
 
-	*base = res.start;
+	w->phys = res.start;
+	w->size = resource_size(&res);
 	return 0;
-}
-
-static void us_bf_window_init(struct us_bf_window *w, phys_addr_t base,
-			      size_t off, size_t size)
-{
-	w->phys = base + off;
-	w->size = size;
-	w->kva = NULL;
 }
 
 static int us_bf_probe(struct platform_device *pdev)
 {
 	struct us_bf *bf;
-	phys_addr_t pool_base;
 	int ret;
-
-	_Static_assert(US_POOL_ACC_OFFSET == US_POOL_RF_B_OFFSET +
-						      US_POOL_RF_B_SIZE,
-		       "ACC must follow RF_B");
-	_Static_assert(US_POOL_PIX_A_OFFSET == US_POOL_ACC_OFFSET +
-						      US_POOL_ACC_SIZE,
-		       "PIX_A must follow ACC");
-	_Static_assert(US_POOL_PIX_B_OFFSET == US_POOL_PIX_A_OFFSET +
-						      US_POOL_PIX_A_SIZE,
-		       "PIX_B must follow PIX_A");
-	_Static_assert(US_CORE1_L1_OFFSET == US_POOL_PIX_B_OFFSET +
-						     US_POOL_PIX_B_SIZE,
-		       "Core 1 tables must follow PIX_B");
-	_Static_assert(US_POOL_USED <= US_POOL_SPAN,
-		       "pool layout exceeds the 8 MiB carve-out");
 
 	bf = devm_kzalloc(&pdev->dev, sizeof(*bf), GFP_KERNEL);
 	if (!bf)
@@ -760,22 +686,18 @@ static int us_bf_probe(struct platform_device *pdev)
 		return -EINVAL;
 	}
 
-	ret = us_bf_pool_init(bf, &pool_base);
+	ret = us_bf_pool_init(bf, "rf", &bf->rf,
+			      US_ANGLES_MAX * US_RF_BYTES_PER_ANGLE);
 	if (ret)
 		return ret;
-
-	/* All five arenas live inside the one no-map carve-out, at fixed
-	 * offsets. The driver never derives one base from another pool's end:
-	 * the offsets are the ABI (ADR-0003 #2). */
-	us_bf_window_init(&bf->rf_a, pool_base, US_POOL_RF_A_OFFSET,
-			  US_POOL_RF_A_SIZE);
-	us_bf_window_init(&bf->rf_b, pool_base, US_POOL_RF_B_OFFSET,
-			  US_POOL_RF_B_SIZE);
-	us_bf_window_init(&bf->acc, pool_base, US_POOL_ACC_OFFSET,
-			  US_POOL_ACC_SIZE);
-	us_bf_window_init(&bf->pixel, pool_base, US_POOL_PIX_A_OFFSET,
-			  US_POOL_PIX_A_SIZE + US_POOL_PIX_B_SIZE);
-	bf->next_bank = 0u;
+	ret = us_bf_pool_init(bf, "acc", &bf->acc,
+			      US_LATERAL_POSITIONS * US_DEPTH_SAMPLES * 4u);
+	if (ret)
+		return ret;
+	ret = us_bf_pool_init(bf, "pixel", &bf->pixel,
+			      US_LATERAL_POSITIONS * US_DEPTH_SAMPLES);
+	if (ret)
+		return ret;
 
 	/* Kernel-side write-combining mapping of the accumulator, used only for
 	 * bring-up diagnostics (a pattern read-back). The hot path does not
@@ -834,9 +756,9 @@ static int us_bf_probe(struct platform_device *pdev)
 	}
 
 	dev_info(bf->dev,
-		 "ready: irq %d, csr @0x%08x, pools rf_a@0x%08x rf_b@0x%08x acc@0x%08x pix@0x%08x\n",
-		 bf->irq, US_CSR_PHYS_BASE, (u32)bf->rf_a.phys,
-		 (u32)bf->rf_b.phys, (u32)bf->acc.phys, (u32)bf->pixel.phys);
+		 "ready: irq %d, csr @0x%08x, pools rf@0x%08x acc@0x%08x pixel@0x%08x\n",
+		 bf->irq, US_CSR_PHYS_BASE, (u32)bf->rf.phys, (u32)bf->acc.phys,
+		 (u32)bf->pixel.phys);
 
 	return 0;
 }

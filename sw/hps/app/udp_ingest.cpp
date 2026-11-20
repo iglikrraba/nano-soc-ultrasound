@@ -12,24 +12,15 @@
 
 #include <arpa/inet.h>
 #include <errno.h>
-#include <fcntl.h>
 #include <netinet/in.h>
-#include <pthread.h>
-#include <sched.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <sys/mman.h>
 #include <sys/socket.h>
 #include <unistd.h>
 
 #include <algorithm>
 #include <chrono>
-
-/* Relative on purpose: host/tests/test_probe.py compiles this file with only
- * `-I sw/hps/app`, and the UAPI header lives in sw/include. Quoted includes
- * resolve next to this file first, so this is the portable spelling. */
-#include "../../include/us_beamformer_uapi.h"
 
 namespace us {
 
@@ -83,35 +74,6 @@ void make_test_pattern(uint32_t frame_seq, uint8_t angle, uint8_t *dst)
 			p[s * kElements + e] = static_cast<int16_t>(v & 0xFFFFu);
 		}
 	}
-}
-
-int set_realtime_priority(int priority, std::string *err)
-{
-	if (priority <= 0)
-		return 0;
-	if (priority > sched_get_priority_max(SCHED_FIFO)) {
-		if (err)
-			*err = "SCHED_FIFO priority out of range";
-		return 0;
-	}
-
-	struct sched_param sp;
-	memset(&sp, 0, sizeof(sp));
-	sp.sched_priority = priority;
-
-	int rc = pthread_setschedparam(pthread_self(), SCHED_FIFO, &sp);
-	if (rc == 0)
-		return priority;
-
-	/* Unprivileged bring-up is expected to fail here (no CAP_SYS_NICE).
-	 * That is not fatal: drop back to SCHED_OTHER explicitly and say so,
-	 * rather than silently keeping a stale inherited policy. */
-	sp.sched_priority = 0;
-	(void)pthread_setschedparam(pthread_self(), SCHED_OTHER, &sp);
-	if (err)
-		*err = std::string("SCHED_FIFO unavailable: ") + strerror(rc) +
-		       "; running SCHED_OTHER";
-	return 0;
 }
 
 /* --------------------------------------------------------------------- */
@@ -221,41 +183,12 @@ bool UdpRfReceiver::open(const Config &cfg, std::string *err)
 	}
 
 	/* Start from a known-empty pair of staging buffers. */
-	for (auto &f : frames_) {
+	for (auto &f : frames_)
 		memset(&f, 0, sizeof(f));
-		bind_slots(f, 0);
-	}
 	active_ = 0;
 	have_frame_ = false;
 	stats_ = Stats{};
 	return true;
-}
-
-void UdpRfReceiver::attach_arena(uint8_t *rf_a, uint8_t *rf_b)
-{
-	if (!rf_a || !rf_b) {
-		arena_ = nullptr;
-		arena_bank_[0] = arena_bank_[1] = nullptr;
-	} else {
-		arena_ = rf_a;
-		arena_bank_[0] = rf_a;
-		arena_bank_[1] = rf_b;
-	}
-	for (auto &f : frames_)
-		bind_slots(f, f.frame_seq);
-}
-
-void UdpRfReceiver::bind_slots(RfFrame &f, uint32_t frame_seq)
-{
-	uint8_t *bank = arena_ ? arena_bank_[frame_seq & 1u] : nullptr;
-
-	for (int a = 0; a < kMaxAngles; ++a) {
-		if (bank)
-			f.slot[a].data = reinterpret_cast<int16_t *>(
-				bank + static_cast<size_t>(a) * kRfBytesPerAngle);
-		else
-			f.slot[a].data = &f.storage[a][0][0];
-	}
 }
 
 void UdpRfReceiver::close()
@@ -348,8 +281,6 @@ void UdpRfReceiver::start_frame(uint32_t frame_seq, uint8_t n_pw)
 		s.next_expected = 0;
 		s.complete = false;
 	}
-
-	bind_slots(nxt, frame_seq);
 
 	active_ = 1 - active_;
 	have_frame_ = true;
@@ -527,7 +458,6 @@ int main(int argc, char **argv)
 	us::UdpRfReceiver::Config cfg;
 	int frames_wanted = 0;
 	bool quiet = false;
-	bool use_arena = false;
 
 	for (int i = 1; i < argc; ++i) {
 		std::string a = argv[i];
@@ -546,15 +476,11 @@ int main(int argc, char **argv)
 			frames_wanted = atoi(next("--frames"));
 		else if (a == "--batch")
 			cfg.batch = atoi(next("--batch"));
-		else if (a == "--prio")
-			cfg.realtime_priority = atoi(next("--prio"));
-		else if (a == "--arena")
-			use_arena = true;
 		else if (a == "--quiet")
 			quiet = true;
 		else if (a == "--help" || a == "-h") {
 			printf("usage: %s [--port N] [--bind ADDR] [--frames N] "
-			       "[--batch N] [--prio N] [--arena] [--quiet]\n",
+			       "[--batch N] [--quiet]\n",
 			       argv[0]);
 			return 0;
 		} else {
@@ -568,56 +494,6 @@ int main(int argc, char **argv)
 	if (!rx.open(cfg, &err)) {
 		fprintf(stderr, "open failed: %s\n", err.c_str());
 		return 1;
-	}
-
-	/* SCHED_FIFO is best-effort: on the target the app runs as root, on a
-	 * laptop it does not, and an unprivileged bring-up must still receive
-	 * frames. */
-	err.clear();
-	int prio = us::set_realtime_priority(cfg.realtime_priority, &err);
-	if (!quiet) {
-		if (prio)
-			printf("SCHED_FIFO priority %d\n", prio);
-		else if (!err.empty())
-			printf("%s\n", err.c_str());
-	}
-
-	if (rx.rcvbuf_achieved() < us::kRcvbufFloor) {
-		fprintf(stderr,
-			"WARNING: SO_RCVBUF %d B < %d B floor; raise "
-			"net.core.rmem_max (see sw/hps/app/setup_rt_ingest.sh)\n",
-			rx.rcvbuf_achieved(), us::kRcvbufFloor);
-	}
-
-	/* Direct arena: datagrams land in RF_A/RF_B itself, so the callback
-	 * hands the fabric the bank it will read without a second copy. */
-	uint8_t *rf_a = nullptr;
-	uint8_t *rf_b = nullptr;
-	if (use_arena) {
-		int dev = open("/dev/us_beamformer", O_RDWR | O_CLOEXEC);
-		if (dev < 0) {
-			fprintf(stderr, "open /dev/us_beamformer: %s\n",
-				strerror(errno));
-			return 1;
-		}
-		const size_t len =
-			static_cast<size_t>(us::kRfBytesPerAngle) * us::kMaxAngles;
-		rf_a = static_cast<uint8_t *>(mmap(nullptr, len,
-				PROT_READ | PROT_WRITE, MAP_SHARED, dev,
-				US_MMAP_RF_A));
-		rf_b = static_cast<uint8_t *>(mmap(nullptr, len,
-				PROT_READ | PROT_WRITE, MAP_SHARED, dev,
-				US_MMAP_RF_B));
-		close(dev);
-		if (rf_a == MAP_FAILED || rf_b == MAP_FAILED) {
-			fprintf(stderr, "mmap RF banks: %s\n", strerror(errno));
-			return 1;
-		}
-		rx.attach_arena(rf_a, rf_b);
-		if (!quiet)
-			printf("direct RF arena: A=%p B=%p, %zu B/bank\n",
-			       static_cast<void *>(rf_a),
-			       static_cast<void *>(rf_b), len);
 	}
 
 	if (!quiet) {

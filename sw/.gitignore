@@ -22,5 +22,3 @@ hps/neon_baseline/cpwc_neon_test
 hps/neon_baseline/cpwc_neon.arm
 hps/neon_baseline/cpwc_neon_test.arm
 hps/app/uapi_abi_test
-hps/app/core1_load
-hps/app/core1_load_test

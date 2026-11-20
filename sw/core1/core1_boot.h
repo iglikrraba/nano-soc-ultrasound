@@ -2,32 +2,20 @@
 /*
  * core1_boot.h - Core 1 entry contract shared with Core 0 and U-Boot.
  *
- * Core 1 does not start itself. U-Boot places the immutable release stub at
- * 0xFFFFFE00 (boot_stub.S) once, and points CPU1's reset vector there. The
- * release sequence is then:
+ * Core 1 does not start itself. The release sequence is:
  *
- *   1. Core 0 maps OCRAM and copies the image to 0xFFFF0000-0xFFFFFBFF.
- *   2. Core 0 executes DSB.
- *   3. Core 0 writes CORE1_GO_MAGIC to CORE1_GO_WORD_ADDR, DSB, then SEV.
- *   4. The stub wakes from WFE, executes ICIALLU; BPIALL; DSB; ISB and
- *      branches to 0xFFFF0000.
- *   5. _start consumes the GO token and boots FreeRTOS.
+ *   1. Core 0 (or U-Boot) loads the Core 1 image at 0xFFFF0000.
+ *   2. Core 0 writes CORE1_GO_MAGIC to CORE1_GO_WORD_ADDR.
+ *   3. Core 0 executes SEV (dsb; sev), which wakes the WFE loop in
+ *      boot_trampoline.S.
  *
- * Linux must NOT write cpu1startaddr (AGENTS.md #9). The stub is entered only
- * out of reset; the GO word is the handshake for every subsequent release and
- * makes the boot testable: with a zero GO word CPU1 parks in WFE exactly like
- * the U-Boot loop it replaced. The image itself keeps the same WFE/GO loop at
- * _start, so a U-Boot that releases CPU1 directly at 0xFFFF0000 still works.
+ * Linux must NOT write cpu1startaddr (AGENTS.md #9). U-Boot has already
+ * pointed CPU1 at OCRAM base; the GO word is the only handshake this image
+ * needs, and it makes the boot testable: with a zero GO word the trampoline
+ * parks forever in WFE, exactly like the U-Boot loop it replaced.
  */
 #ifndef CORE1_BOOT_H
 #define CORE1_BOOT_H
-
-/* OCRAM layout. The image window is what the Linux loader owns; the stub is
- * placed by U-Boot and never rewritten. */
-#define CORE1_IMAGE_ADDR        0xFFFF0000u
-#define CORE1_IMAGE_MAX         0x0000FC00u     /* ends at 0xFFFFFBFF */
-#define CORE1_STUB_ADDR         0xFFFFFE00u
-#define CORE1_STUB_SIZE         0x00000200u
 
 /* The GO word lives in the last 64 B of the permitted OCRAM window, above
  * __stack_top (0xFFFFFC00), so a stack overflow cannot corrupt it. The linker
@@ -37,12 +25,8 @@
 
 /* Shared control block used by the Core 0 driver for telemetry. Lives in the
  * non-cacheable reserved DDR3 pool, never in OCRAM: Core 0 must be able to
- * read it while Core 1 runs. The offset is part of the pool ABI, so it comes
- * from us_csr_map.h rather than being repeated here. */
-#include "us_csr_map.h"
-
-#define CORE1_SHARED_BLOCK_ADDR \
-	(US_POOL_PHYS_BASE + US_CORE1_SHARED_OFFSET)
+ * read it while Core 1 runs. */
+#define CORE1_SHARED_BLOCK_ADDR     0x3F2E0000u
 #define CORE1_SHARED_BLOCK_MAGIC    0x55534246u /* 'USBF' */
 
 #ifndef __ASSEMBLER__

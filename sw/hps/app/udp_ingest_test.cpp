@@ -17,8 +17,6 @@
 
 #include <arpa/inet.h>
 #include <netinet/in.h>
-#include <pthread.h>
-#include <sched.h>
 #include <sys/socket.h>
 #include <unistd.h>
 
@@ -266,14 +264,11 @@ struct Captured {
 	bool copy_valid = false;
 	std::vector<uint8_t> bytes;	/* concatenated per-angle RF, sample-major */
 	std::vector<uint32_t> missing;
-	std::vector<const void *> slot_data;	/* what the callback handed out */
 };
 
-/* Run one sender plan against one receiver and return what the callback saw.
- * When rf_a/rf_b are non-null the receiver is attached to that fake arena. */
+/* Run one sender plan against one receiver and return what the callback saw. */
 std::vector<Captured> run_case(const SendPlan &plan, us::UdpRfReceiver::Stats *out,
-			       int rcvbuf = 8 << 20, int batch = 32,
-			       uint8_t *rf_a = nullptr, uint8_t *rf_b = nullptr)
+			       int rcvbuf = 8 << 20, int batch = 32)
 {
 	us::UdpRfReceiver rx;
 	us::UdpRfReceiver::Config cfg;
@@ -290,8 +285,6 @@ std::vector<Captured> run_case(const SendPlan &plan, us::UdpRfReceiver::Stats *o
 		g_failures++;
 		return {};
 	}
-	if (rf_a && rf_b)
-		rx.attach_arena(rf_a, rf_b);
 
 	std::vector<Captured> got;
 	std::mutex mu;
@@ -308,7 +301,6 @@ std::vector<Captured> run_case(const SendPlan &plan, us::UdpRfReceiver::Stats *o
 			if (!f.slot[a].complete)
 				c.complete = false;
 			c.missing.push_back(f.slot[a].missing);
-			c.slot_data.push_back(f.slot[a].data);
 			std::memcpy(c.bytes.data() + a * us::kRfBytesPerAngle,
 				    f.slot[a].data, us::kRfBytesPerAngle);
 		}
@@ -757,72 +749,6 @@ void test_batch_sizes()
 	}
 }
 
-void test_direct_arena()
-{
-	/* Attach the receiver to two fake RF banks and prove that the callback
-	 * hands out pointers into the bank for frame_seq & 1, with no staging
-	 * copy in between. */
-	const size_t bank = us::kRfBytesPerAngle * us::kMaxAngles;
-	std::vector<uint8_t> rf_a(bank, 0xEE);
-	std::vector<uint8_t> rf_b(bank, 0xEE);
-
-	SendPlan plan;
-	plan.frames = 3;
-	plan.n_pw = 5;
-
-	us::UdpRfReceiver::Stats st {};
-	auto got = run_case(plan, &st, 8 << 20, 32, rf_a.data(), rf_b.data());
-
-	CHECK_EQ(st.frames_complete, 3u);
-	CHECK_EQ(got.size(), 3u);
-	for (const auto &c : got) {
-		uint8_t *want = (c.frame_seq & 1u) ? rf_b.data() : rf_a.data();
-
-		CHECK_EQ(c.slot_data.size(), static_cast<size_t>(c.n_pw));
-		CHECK_EQ(c.complete, true);
-		for (uint32_t a = 0; a < c.n_pw; ++a) {
-			std::vector<uint8_t> expect(us::kRfBytesPerAngle);
-
-			us::make_test_pattern(c.frame_seq,
-					      static_cast<uint8_t>(a),
-					      expect.data());
-			CHECK(c.slot_data[a] ==
-			      want + static_cast<size_t>(a) *
-					     us::kRfBytesPerAngle);
-			CHECK(std::memcmp(c.bytes.data() +
-						  a * us::kRfBytesPerAngle,
-					  expect.data(),
-					  us::kRfBytesPerAngle) == 0);
-		}
-	}
-}
-
-void test_realtime_fallback()
-{
-	/* 0 is a no-op, >99 is rejected, and a real request either succeeds or
-	 * falls back to SCHED_OTHER without failing the bring-up. The test runs
-	 * unprivileged in CI, so it must not assume CAP_SYS_NICE. */
-	std::string err;
-
-	CHECK_EQ(us::set_realtime_priority(0, &err), 0);
-	CHECK(err.empty());
-
-	err.clear();
-	CHECK_EQ(us::set_realtime_priority(100, &err), 0);
-	CHECK(!err.empty());
-
-	err.clear();
-	int applied = us::set_realtime_priority(80, &err);
-	CHECK(applied == 0 || applied == 80);
-	CHECK((applied == 0) == !err.empty());
-
-	/* Do not leave the test thread RT: the sender thread runs SCHED_OTHER
-	 * and the throughput case must not measure priority inversion. */
-	struct sched_param sp;
-	std::memset(&sp, 0, sizeof(sp));
-	(void)pthread_setschedparam(pthread_self(), SCHED_OTHER, &sp);
-}
-
 }  // namespace
 
 int main()
@@ -861,17 +787,11 @@ int main()
 	std::printf("== batch size invariance\n");
 	test_batch_sizes();
 
-	std::printf("== direct RF arena\n");
-	test_direct_arena();
-
-	std::printf("== SCHED_FIFO fallback\n");
-	test_realtime_fallback();
-
 	std::printf("== throughput\n");
 	test_rate();
 
 	if (g_failures == 0) {
-		std::printf("PASS udp_ingest: 15 cases\n");
+		std::printf("PASS udp_ingest: 13 cases\n");
 		return 0;
 	}
 	std::printf("FAILED udp_ingest: %d assertion(s)\n", g_failures);

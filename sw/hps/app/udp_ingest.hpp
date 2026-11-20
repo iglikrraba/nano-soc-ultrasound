@@ -49,12 +49,6 @@ constexpr int kSamples = 1792;		/* n_ax, outer / sample-major        */
 constexpr int kElements = 128;		/* n_el, inner / contiguous          */
 constexpr int kMaxAngles = 5;		/* N_pw in {1,3,5} (ADR-0002 #7)     */
 
-/* Kernel floor for an ingest socket: 4 MiB. Below this a one-frame burst of
- * 319 x 1,472 B per angle at 5 angles (~2.3 MB) can overrun the socket buffer
- * between two recvmmsg() calls. Set net.core.rmem_max >= 4194304; the helper
- * sw/hps/app/setup_rt_ingest.sh does that on the target. */
-constexpr int kRcvbufFloor = 4 << 20;
-
 constexpr size_t kRfBytesPerAngle =
 	static_cast<size_t>(kSamples) * kElements * sizeof(int16_t);	/* 458752 */
 constexpr size_t kPktPerAngle =
@@ -93,13 +87,10 @@ static_assert(sizeof(RfPktHdr) == 32, "wire header must be 32 bytes");
 /* --------------------------------------------------------------------- */
 /*
  * One angle of one frame. 448 KiB, 64-byte aligned so the copy target is a
- * whole number of cache lines and memcpy can vectorise. `data` is either the
- * internal storage below or, when an RF arena is attached, the matching angle
- * inside RF_A/RF_B, so a completed frame is handed to the callback without a
- * second copy.
+ * whole number of cache lines and memcpy can vectorise.
  */
 struct RfAngleSlot {
-	alignas(64) int16_t *data;
+	alignas(64) int16_t data[kSamples][kElements];
 	uint64_t rx_mask[kMaskWords];
 	uint32_t received;
 	uint32_t payload_bytes;	/* bytes actually copied into data[]       */
@@ -114,7 +105,6 @@ struct RfFrame {
 	uint32_t angles_done;
 	bool published;		/* handed to the callback already */
 	RfAngleSlot slot[kMaxAngles];
-	alignas(64) int16_t storage[kMaxAngles][kSamples][kElements];
 };
 
 /* --------------------------------------------------------------------- */
@@ -127,7 +117,6 @@ public:
 		uint16_t port = 0;		/* 0 = ephemeral            */
 		int batch = 32;			/* mmsghdr slots            */
 		int rcvbuf = 8 << 20;		/* requested SO_RCVBUF      */
-		int realtime_priority = 80;	/* SCHED_FIFO, 0 = leave it   */
 		int poll_timeout_ms = 100;
 	};
 
@@ -156,20 +145,6 @@ public:
 	bool open(const Config &cfg, std::string *err);
 	void close();
 
-	/*
-	 * Point the receiver at the two RF banks (mmap US_MMAP_RF_A and
-	 * US_MMAP_RF_B) instead of its internal staging buffers. Datagrams are
-	 * then copied straight into the bank frame_seq & 1 at
-	 * angle * kRfBytesPerAngle, and the frame callback hands out pointers
-	 * into that bank: no second copy between ingest and the fabric.
-	 *
-	 * The caller must only overwrite a bank after FRAME_DONE for the frame
-	 * that used it; the callback is that boundary. Pass nullptrs to detach
-	 * and fall back to internal storage.
-	 */
-	void attach_arena(uint8_t *rf_a, uint8_t *rf_b);
-	bool arena_attached() const { return arena_ != nullptr; }
-
 	/* Blocking-with-timeout: processes up to `batch` datagrams.
 	 * Returns the number of datagrams accepted (validated and placed into an
 	 * angle), 0 on timeout, -1 on a fatal socket error (check
@@ -196,19 +171,12 @@ private:
 			      uint32_t *last_frame_seq);
 	void finish_frame(bool complete);
 	void start_frame(uint32_t frame_seq, uint8_t n_pw);
-	void bind_slots(RfFrame &f, uint32_t frame_seq);
 
 	Config cfg_;
 	int fd_ = -1;
 	uint16_t port_ = 0;
 	int rcvbuf_achieved_ = 0;
 	bool have_frame_ = false;
-
-	/* Two user-space mappings of the RF banks, or null for internal
-	 * storage. Bank stride is not needed: PIX-like contiguity of RF_A/RF_B
-	 * is not assumed, the two pointers come from the two mmap selectors. */
-	uint8_t *arena_ = nullptr;
-	uint8_t *arena_bank_[2] = { nullptr, nullptr };
 
 	std::vector<uint8_t> rxbuf_;		/* batch * 2048, one per iovec */
 	std::vector<struct iovec> iov_;
@@ -227,13 +195,6 @@ private:
 /* Helpers shared with the test and the sender tool. */
 void rf_hdr_hton(RfPktHdr *h);
 void rf_hdr_ntoh(RfPktHdr *h);
-
-/* Try SCHED_FIFO at `priority` on the calling thread. Returns the applied
- * priority, or 0 when the process lacks CAP_SYS_NICE and the thread stays
- * SCHED_OTHER (a warning is put in *err, never a failure: an unprivileged
- * bring-up must still receive frames). priority <= 0 is a no-op and returns
- * 0 without an error; priority > 99 is rejected with *err set. */
-int set_realtime_priority(int priority, std::string *err);
 
 /* Deterministic RF pattern, so a byte-exact reconstruction check means
  * something. Fills `dst` with kRfBytesPerAngle bytes. */

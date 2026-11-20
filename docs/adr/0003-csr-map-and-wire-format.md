@@ -73,9 +73,9 @@ the single W1C register and is the only one whose read and write meanings differ
 | `0x044` | `DEPTH` | RO | 768 |
 | `0x048` | `ELEMENTS` | RO | 128 |
 | `0x04C` | `SAMPLES` | RO | **1,792** (`n_ax`) |
-| `0x050` | `RF_POOL` | RW | Base of the RF bank for the **next** frame (F2S_0 source), latched at frame start |
+| `0x050` | `RF_POOL` | RW | Physical base of the RF pool (F2S_0 source) |
 | `0x054` | `ACC_POOL` | RW | Physical base of the int32 accumulator (F2S_1/F2S_2) |
-| `0x058` | `PIXEL_POOL` | RW | Base of the PIX bank for the **next** frame (F2S_2), latched at frame start |
+| `0x058` | `PIXEL_POOL` | RW | Physical base of the uint8 pixel frame (F2S_2) |
 | `0x05C` | `FRAME_COUNT` | RO | Monotonic count of completed compounded frames |
 | `0x060` | `DROP_COUNT` | RW | Host-ingest drops reported by software for the last frame |
 | `0x064` | `SCRATCH` | RW | Liveness / W1C probe, no datapath meaning |
@@ -114,53 +114,21 @@ The fabric slice is `n_ax = 1,792` samples per channel per angle
 
 The pools live in **one 8 MiB `no-map` carve-out at `0x3F000000`**
 (`US_POOL_SPAN = 0x00800000`), which is inside the 1 GiB DDR3 the MPU sees from
-`0x00000000`. 8 MiB rather than the minimum 5.27 MiB (two RF banks, the
-accumulator, two pixel banks and the Core 1 tables) keeps the carve-out a power
+`0x00000000`. 8 MiB rather than the minimum 3.2 MiB keeps the carve-out a power
 of two so it can be described, aligned and (if ever needed) mapped with a single
 1 MiB section; the cost is address space, not bandwidth. The layout is fixed:
 
 | Offset | Size | Use |
 | --- | --- | --- |
-| `0x000000` | `0x230000` (2,293,760 B) | **RF_A**, 5 angles × 1,792 × 128 int16, sample-major |
-| `0x230000` | `0x230000` (2,293,760 B) | **RF_B**, second RF bank, same geometry |
-| `0x460000` | `0x0C0000` (786,432 B) | int32 accumulator, 256 × 768 Q28.4 |
-| `0x520000` | `0x030000` (196,608 B) | **PIX_A**, uint8 pixel frame, 256 × 768, 0.235 dB/LSB |
-| `0x550000` | `0x030000` (196,608 B) | **PIX_B**, second pixel bank |
-| `0x580000` | `0x004000` (16 KiB) | Core 1 L1 translation table, 16 KiB aligned |
-| `0x584000` | `0x000400` (1 KiB) | Core 1 L2 table for the top 1 MiB |
-| `0x585000` | `0x001000` (4 KiB) | `struct core1_shared` telemetry |
-| `0x586000`–`0x7FFFFF` | — | unused, inside the carve-out |
+| `0x000000` | `0x230000` (2,293,760 B) | RF, 5 angles × 1,792 × 128 int16, sample-major |
+| `0x230000` | `0x0C0000` (786,432 B) | int32 accumulator, 256 × 768 Q28.4 |
+| `0x2F0000` | `0x030000` (196,608 B) | uint8 pixel frame, 256 × 768, 0.235 dB/LSB |
+| `0x320000` | `0x004000` (16 KiB) | Core 1 L1 translation table, 16 KiB aligned |
+| `0x324000` | `0x000400` (1 KiB) | Core 1 L2 table for the top 1 MiB |
+| `0x330000` | `0x001000` (4 KiB) | `struct core1_shared` telemetry |
+| `0x331000`–`0x7FFFFF` | — | unused, inside the carve-out |
 
-`US_POOL_RF_BANK_BYTES` and `US_POOL_PIX_BANK_BYTES` are the bank strides; a bank
-is selected by **`FRAME_SEQ & 1`** (`US_BANK_FROM_FRAME_SEQ`), never by an ad-hoc
-pointer. The accumulator is not banked: the fabric overwrites it angle by angle
-and the host never reads it concurrently with a frame.
-
-#### 2.1 Double buffering and the frame-boundary latch
-
-`RF_POOL` and `PIXEL_POOL` name the bank for the **next** frame, not the one in
-flight. The fabric samples all three pool registers (RF, ACC, PIX) at **frame
-start** and uses that snapshot for the whole frame. That makes the bank switch
-atomic with respect to a frame: a register write can never tear a frame that has
-already begun, and it takes effect at the next frame boundary.
-
-Software drives the pair in lockstep:
-
-- The kernel programs bank 0 (`RF_A`/`PIX_A`) on `START`, then flips to bank 1
-  and back on every `FRAME_DONE` (`0x3F000000` / `0x3F230000`, and
-  `0x3F520000` / `0x3F550000`). `ACC_POOL` stays at `0x3F460000`.
-- User space fills the RF bank for frame `n + 1` while the fabric reads the bank
-  for frame `n`, and reads the PIX bank for frame `n` (completed) while the
-  fabric writes the bank for frame `n + 1`.
-- `FRAME_SEQ` is the frame whose pixels are in PIX bank `FRAME_SEQ & 1`.
-  `US_IOCTL_WAIT_FRAME` therefore gives the consumer both the sequence number
-  and, implicitly, which PIX window to read.
-
-The fabric must not begin a new frame before the driver's post-`FRAME_DONE`
-pool write lands. `SINGLE_SHOT` exists for that gate; the per-frame `BVALID`
-barrier (ADR-0002 #3) is what makes `FRAME_DONE` a safe point to flip.
-
-#### 2.2 `no-map` and cache behaviour
+The pools are `no-map` and are never reached through `dma_alloc_coherent()`:
 the fabric is a bus master with no coherency with the A9s (ADR-0002 #2), so they
 are mapped write-combining in the kernel and in user space and non-cacheable on
 Core 1. There are no `dma_sync_*()` calls anywhere, by construction.
@@ -183,24 +151,16 @@ slice as the fabric or the RF pool offsets shift by 64 KiB per angle.
 | `struct us_info` | 64 B, 8-byte aligned, `samples = 1792` |
 | ioctl magic | `'B'`, commands 1–13, no gaps |
 | mmap window | **4 MiB** (`0x400000`), one selector per arena |
-| mmap selectors | `0x000000` RF_A, `0x400000` RF_B, `0x800000` ACC, `0xC00000` PIX_A/PIX_B |
-| `struct us_info` extras | `rf_bank_stride`, `pixel_bank_stride`, `n_banks = 2` |
 
-Each selector is a multiple of the window size, because the driver selects the
-arena with `offset & ~(US_MMAP_WINDOW_SIZE - 1)`; `0x200000` would therefore
-alias the RF_A window instead of selecting RF_B. The window is 4 MiB, not
-2 MiB, because one RF bank is 2,240 KiB: a 2 MiB window cannot hold a full
-multi-angle frame and would have silently truncated to four angles. The
-accumulator (768 KiB) and the pixel banks (192 KiB each) are far smaller; they
+mmap selectors are `0x000000` (RF), `0x400000` (accumulator), `0x800000` (pixel
+frame). A selector must be a multiple of the window size, because the driver
+selects the arena with `offset & ~(US_MMAP_WINDOW_SIZE - 1)`; `0x200000` would
+therefore alias the RF window instead of the accumulator. The window is 4 MiB,
+not 2 MiB, because the five-angle RF arena is 2,240 KiB: a 2 MiB window cannot
+hold a full multi-angle frame and would have silently truncated to four angles.
+The accumulator (768 KiB) and the pixel frame (192 KiB) are far smaller; they
 keep their own windows so that user space cannot map one arena at another's
 offset by accident.
-
-`PIX_B` is deliberately **not** window-aligned: `US_MMAP_PIXEL_B` is
-`0xC30000`, inside the PIX window. The mask maps it to `0xC00000` and the
-relative offset becomes `US_POOL_PIX_B_OFFSET - US_POOL_PIX_A_OFFSET`, so the
-caller can map either pixel bank directly while PIX_A and PIX_B remain
-contiguous. Every other selector must stay window-aligned; `uapi_abi_test`
-asserts both properties.
 
 ### 4. Host wire format
 

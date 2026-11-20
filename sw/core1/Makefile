@@ -64,7 +64,7 @@ OBJS := $(addprefix $(BUILD)/,$(notdir $(APP_SRCS:.c=.o))) \
 vpath %.c . $(sort $(dir $(KERNEL_SRCS)))
 vpath %.S . $(sort $(dir $(KERNEL_SRCS)))
 
-all: $(BUILD)/core1.elf $(BUILD)/core1.bin $(BUILD)/core1_stub.bin $(BUILD)/core1_stub.elf
+all: $(BUILD)/core1.elf $(BUILD)/core1.bin
 
 $(BUILD):
 	mkdir -p $@
@@ -91,21 +91,6 @@ $(BUILD)/core1.elf: $(OBJS) core1_ocram.ld
 
 $(BUILD)/core1.bin: $(BUILD)/core1.elf
 	$(OBJCOPY) -O binary $< $@
-
-# The immutable release stub. It is linked at 0xFFFFFE00 and is never part of
-# core1.bin; U-Boot places it. The size check is the point: if it ever grows
-# past the top 512 B of OCRAM it would collide with the go word or the image.
-$(BUILD)/core1_stub.elf: $(BUILD)/boot_stub.o core1_stub.ld
-	$(CC) $(ARCH_FLAGS) -nostdlib -nostartfiles -T core1_stub.ld \
-		-Wl,--gc-sections -Wl,--build-id=none -o $@ $<
-
-$(BUILD)/core1_stub.bin: $(BUILD)/core1_stub.elf
-	$(OBJCOPY) -O binary $< $@
-	@sz=$$(stat -c%s $@); \
-	if [ $$sz -gt 512 ]; then \
-		echo "core1_stub.bin is $$sz B, top-of-OCRAM budget is 512 B" >&2; \
-		rm -f $@; exit 1; \
-	fi
 
 clean:
 	rm -rf $(BUILD)

@@ -2,9 +2,9 @@
 /*
  * us_beamformer.dts - DT overlay for the CPWC beamformer fabric.
  *
- * Build (needs dtc, a C preprocessor, and a base DTB compiled with -@ so labels
- * in the base resolve). The #include of the GIC bindings means the C
- * preprocessor has to run first -- plain `dtc -I dts` cannot expand it:
+ * Build (needs dtc, a C preprocessor, and a base DTB compiled with -@ so &intc
+ * resolves). The #include of the GIC bindings means the C preprocessor has to
+ * run first -- plain `dtc -I dts` cannot expand it:
  *   make -C sw/hps/driver dtbo
  * which is equivalent to
  *   cpp -E -nostdinc -undef -D__DTS__ -x assembler-with-cpp \
@@ -17,16 +17,6 @@
  *   load mmc 0:1 $loadaddr us_beamformer.dtbo
  *   fdt addr $fdt_addr ; fdt resize 8192 ; fdt apply $loadaddr
  *
- * Kernel command line must include `maxcpus=1`. cpu@1 is disabled below so
- * Linux never runs the SMP bring-up path that would overwrite cpu1startaddr;
- * maxcpus=1 is belt and braces and keeps a stale in-tree DTB from resurrecting
- * CPU1. Core 1 is released by the stub at 0xFFFFFE00, not by Linux.
- *
- * `CONFIG_EDAC_ALTERA_OCRAM` must be `n` in the kernel config. Disabling the
- * ocram-ecc node stops the EDAC driver from binding, but a built-in driver can
- * still touch the ECC registers from another path; the config symbol is the
- * authoritative switch for a region the fabric and Core 1 own.
- *
  * Addresses (cited in docs/adr/0003-csr-map-and-wire-format.md):
  *   CSR aperture   0xFF200000   HPS-to-FPGA *lightweight* bridge window, 64 KiB
  *                               used of the 2 MiB aperture (TRM 01 p.2-17,
@@ -36,14 +26,8 @@
  *   Pools          0x3F000000   8 MiB `no-map' carve-out inside the 1 GiB DDR3
  *                               the MPU sees from 0x00000000 (TRM 01 p.2-17;
  *                               board manual p.36 for the 1 GiB).
- *   OCRAM          0xFFFF0000   64 KiB, disabled here: Core 1 image, GO word
- *                               and the immutable release stub (TRM 12 p.13-4).
- *   EMAC1          0xFF702000   the DE0-Nano-SoC MAC (TRM 01 p.2-18). EMAC0 at
- *                               0xFF700000 is not wired on this board.
- *   f2h_irq0[0]    SPI 40       GIC 72 -> CPU1 (Core 1)
- *   f2h_irq0[1]    SPI 41       GIC 73 -> CPU0 (this driver)
- *                               both level-sensitive: the status register is
- *                               W1C, so software drops the line (AGENTS.md #8).
+ *   Interrupt      SPI 41       -> GIC ID 73 -> CPU0 (AGENTS.md #8).
+ *                               f2h_irq0[1], level-sensitive, W1C source.
  *
  * The pools are `no-map' on purpose: the fabric is a bus master with no
  * coherency with the A9 caches, so the pages must never be part of the linear
@@ -73,8 +57,8 @@
 
 				/*
 				 * One node for every address the fabric, Core 0
-				 * and Core 1 must agree on: RF_A/RF_B, the
-				 * accumulator, PIX_A/PIX_B, Core 1's L1/L2 page
+				 * and Core 1 must agree on: RF and accumulator
+				 * pools, the pixel frame, Core 1's L1/L2 page
 				 * tables and its shared telemetry block.
 				 * Offsets are in sw/include/us_csr_map.h.
 				 */
@@ -87,60 +71,7 @@
 		};
 	};
 
-	/*
-	 * OCRAM belongs to Core 1. Disabling the node keeps it out of the
-	 * gen_pool allocator and, together with CONFIG_EDAC_ALTERA_OCRAM=n,
-	 * keeps the EDAC driver away from the ECC registers. The loader maps
-	 * 0xFFFF0000 through /dev/mem, which does not need this node.
-	 */
 	fragment@1 {
-		target-path = "/soc/sram@ffff0000";
-
-		__overlay__ {
-			status = "disabled";
-		};
-	};
-
-	/*
-	 * The OCRAM ECC node sits under eccmgr. Disable it explicitly rather
-	 * than relying on the parent: the EDAC driver matches the compatible
-	 * string, not the parent's status.
-	 */
-	fragment@2 {
-		target-path = "/soc/eccmgr/ocram-ecc@ffd08144";
-
-		__overlay__ {
-			status = "disabled";
-		};
-	};
-
-	/*
-	 * CPU1 runs FreeRTOS from OCRAM. With the CPU disabled Linux never
-	 * calls socfpga_boot_secondary(), which is the only path that writes
-	 * cpu1startaddr and resets CPU1 (AGENTS.md #9). Pair with maxcpus=1.
-	 */
-	fragment@3 {
-		target-path = "/cpus/cpu@1";
-
-		__overlay__ {
-			status = "disabled";
-		};
-	};
-
-	/*
-	 * EMAC1 is the board's only wired MAC. The base DTS already enables
-	 * gmac1, but the overlay is loaded against a base DTB that may have
-	 * been rebuilt, so assert it here with the address in the path.
-	 */
-	fragment@4 {
-		target-path = "/soc/ethernet@ff702000";
-
-		__overlay__ {
-			status = "okay";
-		};
-	};
-
-	fragment@5 {
 		target-path = "/";
 
 		__overlay__ {
@@ -155,22 +86,12 @@
 
 				interrupt-parent = <&intc>;
 				/*
-				 * The driver owns f2h_irq0[1] = SPI 41 = GIC 73.
-				 * LEVEL_HIGH is not cosmetic: the status register
-				 * is W1C, so an edge-configured line loses frames
-				 * that complete while the handler runs.
+				 * SPI 41 = GIC 73. LEVEL_HIGH is not cosmetic:
+				 * the status register is W1C, so an
+				 * edge-configured line loses frames that
+				 * complete while the handler runs.
 				 */
 				interrupts = <GIC_SPI 41 IRQ_TYPE_LEVEL_HIGH>;
-				interrupt-names = "frame-done";
-
-				/*
-				 * Both f2h_irq0 lines as wired from the fabric.
-				 * Index 0 (SPI 40, GIC 72) is Core 1's and is
-				 * never requested by Linux; it is recorded here
-				 * so the two-cell encoding is not re-derived by
-				 * hand. Cells: <SPI number type>.
-				 */
-				us,f2h-irq0 = <0 40 4>, <0 41 4>;
 
 				/*
 				 * Never set dma-coherent here. The driver refuses

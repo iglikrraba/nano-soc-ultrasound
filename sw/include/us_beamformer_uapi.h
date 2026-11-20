@@ -10,22 +10,15 @@
  * Ratified by docs/adr/0003-csr-map-and-wire-format.md: the struct sizes, the
  * ioctl numbers and the mmap selectors are a frozen ABI.
  *
- * mmap() windows, selected by the page offset passed to mmap(2). Each selector
- * names a 4 MiB window, and `offset & ~(WINDOW - 1)` picks exactly one arena,
- * so no two arenas can alias:
- *   offset 0x000000  RF_A          5 x (1792 x 128) int16, sample-major
- *   offset 0x400000  RF_B          second RF bank, same geometry
- *   offset 0x800000  accumulator   256 x 768 int32, Q28.4
- *   offset 0xC00000  PIX_A/PIX_B   256 x 768 uint8; PIX_B at +0x30000
+ * mmap() windows, selected by the page offset passed to mmap(2):
+ *   offset 0x000000  RF pool       5 x (1792 x 128) int16, sample-major
+ *   offset 0x400000  accumulator   256 x 768 int32, Q28.4
+ *   offset 0x800000  pixel frame   256 x 768 uint8, 0.235 dB/LSB
  * Each window is US_MMAP_WINDOW_SIZE bytes and is mapped pgprot_writecombine.
- * The window is 4 MiB because each RF bank alone is 5 x 448 KiB = 2,240 KiB:
+ * The window is 4 MiB because the RF arena alone is 5 x 448 KiB = 2,240 KiB:
  * a 2 MiB window cannot hold a whole multi-angle frame. A selector must be a
  * multiple of the window size, because the driver picks the arena with
  * `offset & ~(US_MMAP_WINDOW_SIZE - 1)`.
- *
- * The fabric fills RF bank (FRAME_SEQ & 1) and PIX bank (FRAME_SEQ & 1);
- * user space fills the opposite RF bank with the next frame while it reads the
- * completed pixel bank. See docs/architecture/memory-map.md.
  */
 #ifndef US_BEAMFORMER_UAPI_H
 #define US_BEAMFORMER_UAPI_H
@@ -43,12 +36,9 @@
 #define US_DEVICE_NAME          "us_beamformer"
 
 /* mmap windows (byte offsets, must be page aligned and window-aligned). */
-#define US_MMAP_RF_A            0x00000000u
-#define US_MMAP_RF_B            0x00400000u
-#define US_MMAP_ACC             0x00800000u
-#define US_MMAP_PIXEL           0x00C00000u
-#define US_MMAP_PIXEL_B         (US_MMAP_PIXEL + (US_POOL_PIX_B_OFFSET - \
-						 US_POOL_PIX_A_OFFSET))
+#define US_MMAP_RF              0x00000000u
+#define US_MMAP_ACC             0x00400000u
+#define US_MMAP_PIXEL           0x00800000u
 #define US_MMAP_WINDOW_SIZE     0x00400000u      /* 4 MiB per window */
 
 /* Frame descriptor returned by US_IOCTL_WAIT_FRAME / US_IOCTL_GET_FRAME. */
@@ -72,10 +62,7 @@ struct us_info {
 	uint32_t gain_shift;
 	uint32_t mmap_window;   /* US_MMAP_WINDOW_SIZE                          */
 	uint32_t rf_angle_stride; /* US_RF_BYTES_PER_ANGLE                      */
-	uint32_t rf_bank_stride;  /* bytes between RF_A and RF_B (2,293,760)    */
-	uint32_t pixel_bank_stride; /* bytes between PIX_A and PIX_B (196,608)  */
-	uint32_t n_banks;       /* 2, so bank = FRAME_SEQ & 1                   */
-	uint32_t reserved[3];   /* pad to 64 B                               */
+	uint32_t reserved[6];   /* pad to 64 B                               */
 };
 
 /* Driver-wide counters, all monotonic since open. */
