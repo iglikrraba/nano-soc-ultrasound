@@ -13,7 +13,7 @@
 
 ## Phase 1 — Architecture & Documentation Fixes
 - [x] 1.1 Fix Lane Throughput Semantics (`AGENTS.md` #4, `ADR-0002` Decision 2, `D10.3`, `D16.2`): 16 parallel lanes, 1 channel/lane/clock, 16-to-1 tree emits 1 pixel every 8 clocks (`12.5 Mpix/s -> 15.73 ms/angle`), `sqrt_pipe` `LATENCY = ROOT_BITS + 1 = 18` (`LAG = 17`).
-- [x] 1.2 Replace Stale 5-Multiplier List (`AGENTS.md` #4, `cpcw-datapath.md`, `ADR-0002`, `D10.4`, `D16.4`): remove `d·fs/c`; document exact `5CSEMA4` DSP modes (`18×18/18×19` [2/blk], `18×25`, `20×24`/`27×27` [1/blk]), per-lane vs. shared multipliers, and `row_apod` optimization.
+- [x] 1.2 Replace Stale 5-Multiplier List (`AGENTS.md` #4, `cpcw-datapath.md`, `ADR-0002`, `D10.4`, `D16.4`): remove `d·fs/c`; document the exact `5CSEMA4` DSP modes (`18×18`/`18×19` [2/blk capacity], `18×25`, `20×24`/`27×27` [1/blk]) **and the measured packing** (1 block/multiply for the lane's broadcast/narrow shapes), per-lane vs. shared multipliers, and the `row_apod` optimization. Final numbers in ADR-0002 Amendment 4.
 - [x] 1.3 Standardize Fixed-Point Q-Format Labels, Bit Widths & Rounding Contract (`D8`, `C3`, `C16.5`, `cpcw-datapath.md`, RTL Invariant #9): unified sign-bit convention; `dx` 17b signed `Q10.6`, `|dx|` 16b `UQ10.6`, `r²` 33b `UQ21.12`, `r` 17b `UQ11.6`, `tx` 18b `Q11.6`, `env_pow` 36b `[35:0]`, `env_mag` 18b `[17:0]`; specify two's-complement arithmetic-shift rounding toward `+∞` + `interp_q4` `+0.125 LSB` tie bias.
 - [x] 1.4 Fix Remaining Document Contradictions & Arithmetic Errors: `256 B = 32 beats = two 16-beat bursts` (`D2.4`); `tx_delay_offset` watermark prose (`D2.3`); ROI vs. record `sqrt` bounds (`D8.1`); parity axis (`C2`); `ref_fp64.py` docstring (`C16.16`); `111.67 MB/s` (`D12.1`); `447.6 / 450 / 472.3` ring spans (`D7.2`); `ADR-0002` Context inline strike (`D16.14`); `-0.13% / +8.19% / +16.51%` margins (`D6`); `-49 dB` code `46.5` / `2–7` codes (`C17`); `60,376` FF limit (`D3`/`D10.5`); `KEY0`/`KEY[0]`, `FRAME_SEQ`/`FRAME_COUNT`, `0x034` gap, `1.875 MiB` `udp_ingest.cpp` comment.
 
@@ -28,19 +28,19 @@
 
 ## Phase 3 — Ring Buffer, CSR & RTL Datapath Architecture
 - [x] 3.1 Fix Cross-Slab Prefetch Impossibility & Circular `k[8:0]` / `(j+1) mod 256` Wrap (Locked Option A): two-sided monotonic per-row watermark `floor(row_max[z]) + 1 <= write_k <= floor(row_min[z]) + 511`, remove `j+1` clamp, enforce `|θ| <= 21.0°`; expand `das_lane` exported vectors (`C16.7`) to 128 channels.
-- [ ] 3.2 Prevent VHDL `0 * 'X' = 'X'` Poisoning on Inactive Taps (gate `inside='0'` taps before mult/accum + initialize ring M10Ks).
-- [ ] 3.3 Partition Hilbert Line Buffer (16 row banks or 8+8 Even/Odd parity banks + `x[n+7]` bypass) & add 7-row flush (`+14,336` clocks).
-- [ ] 3.4 Enforce MLAB Lane Delays (~32 MLABs) & Pre-`sqrt` Pipeline Registers (`dx²+z²`, DSP MREG/PREG).
-- [ ] 3.5 Execute Mandatory Pre-RTL Quartus `5CSEMA4U23C6` Skeleton Fit Gate (`16× sqrt_pipe` + DSPs + MLABs + ring/Hann M10Ks + Qsys HPS bridges, `<= 15,880` ALMs, `<= 60,376` FFs, 100 MHz `WNS >= 0`, `WHS >= 0`).
+- [x] 3.2 Prevent VHDL `0 * 'X' = 'X'` Poisoning on Inactive Taps: `inside_0` gates the tap before the multiplier and the accumulator (`rtl/das/das_lane.vhd`, "Inactive-tap gating (Plan 3.2)"); `rf_lane_bank` zero-initialises both Odd/Even M10K arrays so an unwritten word is defined RF, not `'X'`.
+- [x] 3.3 Partition Hilbert Line Buffer & Add Flush: `rtl/mem/hilbert_linebuf.vhd` is **16 row banks × 256 × 32 bit** (16 M10K, 13 data + 3 banking headroom), one bank per output row so the 15 taps read 15 different banks on one clock, plus the `bypass` port for the `x[n+7]` centre tap. The 7-row flush (+14,336 clocks) is a sequencer action: nothing drives rows yet, so it lands with the Phase-1 row sequencer (Next task 2).
+- [x] 3.4 Enforce MLAB Lane Delays & Pre-`sqrt` Pipeline Registers: three 32-word `ramstyle="MLAB"` delay RAMs per lane (`tx` 18 b, `misc` 4 b, `apod` 16 b) replace 19-deep shift chains (11,552 FFs → **17,920 MLAB bits**); `dx` registered before the multiplier, reset removed from data/product registers so PREG is usable. Fit: WNS +0.990 ns at 100 MHz.
+- [x] 3.5 Execute Mandatory Pre-RTL Quartus `5CSEMA4U23C6` Skeleton Fit Gate: **9,280 ALMs (58 %) / 18,761 FFs (31 %) / 165 M10K / 17,920 MLAB / 77 of 84 DSP**, `clk_100` WNS +0.990 ns, WHS +0.188 ns, TNS/THS 0, Fmax **110.99 MHz**, 0 °C +0.917 ns. Critical path 9.01 ns. See `quartus/README.md` and ADR-0002 Amendment 4.
 
 ## Phase 4 — HPS-FPGA, DDR3 Pools, U-Boot, Core 1 Boot, GIC, DT & UDP Ingest
-- [ ] 4.1 Double-Buffer `RF_POOL` (`RF_A/B`) and `PIXEL_POOL` (`PIX_A/B`) inside `8 MiB` `0x3F000000` carve-out with non-aliasing `mmap` selectors (`4 MiB` window or `8 MiB` window) & atomic CSR frame latching.
+- [x] 4.1 Double-Buffer `RF_POOL` (`RF_A/B`) and `PIXEL_POOL` (`PIX_A/B`) inside `8 MiB` `0x3F000000` carve-out with non-aliasing `mmap` selectors (`4 MiB` window or `8 MiB` window) & atomic CSR frame latching: `0x000000`/`0x230000` RF, `0x520000`/`0x550000` PIX, `0x460000` ACC; UAPI selectors `0x400000`/`0x800000`, `uapi_abi_test` passes; frame-boundary latch specified in ADR-0003 §2.1 and re-armed explicitly by the driver.
 - [ ] 4.2 Enforce `F2S_0` two 16-beat bursts/row, `F2S_2` `ACC_POOL`->`PIXEL_POOL` `BVALID` barriers, and `FRAME_DONE` IRQ only after final `PIXEL_POOL` `BVALID`.
 - [ ] 4.3 Specify U-Boot `.rbf` + `APPLYCFG` (from OCRAM while DDR3 idle) + `FPGAPORTRST` sequence, direct `clk_100` bridges, native `altera_pll`, and `pll_locked`-gated reset.
 - [ ] 4.4 Fix Core 1 Boot Live-Fetch Race & BootROM `0x0` Remap Bug (Locked Option B: `0xFFFFFE00` U-Boot `WFE` stub + `DSB` + `CORE1_GO_MAGIC` + `SEV` + `ICIALLU; DSB; ISB`, stack strictly `< 0xFFFFFCC0`).
-- [ ] 4.5 Fix Linux Device Tree Overlay (`&ocram` disabled, `ocram-ecc` disabled, `cpu@1` disabled / `maxcpus=1`, `0x3F000000` 8 MiB `no-map`, EMAC1 `0xFF702000`, `f2h_irq0[0..1]` `<0 40 4>` / `<0 41 4>`).
+- [x] 4.5 Fix Linux Device Tree Overlay: `sw/hps/driver/us_beamformer.dts` disables `sram@ffff0000`, `ocram-ecc@ffd08144` and `cpu@1` (with `maxcpus=1`), declares the `0x3F000000` 8 MiB `no-map` pool, enables EMAC1 at `0xFF702000`, and records `f2h_irq0[0..1]` as `<0 40 4>`, `<0 41 4>`; builds to a 1,127 B `.dtbo`.
 - [x] 4.6 Harden Core 1 GIC Driver (`dsb` before `EOIR`, raw `IAR` contract in `core1_gic.h`); verify Core 0 ownership of `GICD_ICFGR4` / `ITARGETSR18` on hardware.
-- [x] 4.7 Fix `udp_ingest.cpp` `C16.1`/`C16.9`/`C16.11` (`13/13` tests passing; `sysctl net.core.rmem_max >= 4194304` + `SCHED_FIFO` target rootfs hardening pending hardware bring-up).
+- [x] 4.7 Fix `udp_ingest.cpp` `C16.1`/`C16.9`/`C16.11` (`make -C sw/hps/app check` → `PASS udp_ingest: 15 cases` + `PASS core1_loader`; `sysctl net.core.rmem_max >= 4194304` + `SCHED_FIFO` target rootfs hardening pending hardware bring-up).
 
 ## Step 2 evidence (2026-11-19)
 
@@ -51,7 +51,7 @@
 | 0.3 NEON parity | ARM NEON checksum == x86-64 scalar checksum (bit-identical) |
 | 0.3 driver | `us_beamformer.ko` 239,068 B; `.dtbo` 1,127 B |
 | 1.1 lane semantics | 16 lanes × 1 channel/clock, 1 pixel / 8 clocks → 12.5 Mpix/s, 15.73 ms/angle; `LATENCY=18`, `LAG=17` in AGENTS, ADR-0002 A3, datapath |
-| 1.2 DSP | 5 per-lane multiplies = 2.5 blocks/lane = 40/84; +2 shared 18×25, +4 Hilbert, +1 envelope = 47/84, 37 free |
+| 1.2 DSP | **Measured, not estimated**: 4 lane multipliers = 64 blocks + 2 array row mults + 2 `tx_steer` (`18×25`) + 8 `hilbert_fir` + 1 `envelope` = **77/84**, 7 free; `frac·Δ` ALM shift-add and `log2_lut` = 0 DSP |
 | 1.3 Q formats | `dx` 17b Q10.6, `|dx|` 16b UQ10.6, `r²` 33b UQ21.12, `r` 17b UQ11.6, `tx` 18b Q11.6, `env_pow` 36b, `env_mag` 18b; rounding ties→+∞ documented and tested |
 | 1.4 contradictions | 32 beats/two bursts, 111.67 MB/s, −0.13/+8.19/+16.51 %, 60,376 FF, 0x034 closed, FRAME_SEQ/FRAME_COUNT split, parity axis = axial, docstring fixed, 21° bound |
 | 2.1 angles | Q2.21 `ANGLE_COS_SIN` @0x070..0x097; integer CORDIC (worst 5.5e-7 rad); `|θ|≤21.0°` rejected not clamped |
@@ -64,3 +64,14 @@
 | 4.2 `F2S_2` spec | dual-stream order specified (ADR-0003 §5, datapath, AGENTS #3); RTL enforcement is still open |
 | C16.7 vectors | `das_lane` 8 × 128, rel 0…510, poisoned `even[0]`, apod 0 edges, negative RF |
 | regression | `uv run pytest` **106 passed**; `sim/sqrt_pipe` 6/6; `sim/smoke` 3/3; `make -C sw/hps/app check` PASS |
+
+## Step 3 evidence (2026-11-21) — integration sync and pre-bring-up verification
+
+| Check | Result |
+| --- | --- |
+| 3.5 fit gate | `quartus_sh --flow compile quartus/nano_soc_us` **fitter successful**: 9,280 ALMs (58 %), 18,761 FFs (31 %), 165 M10K (61 %), 17,920 MLAB bits, **77/84 DSP (92 %)** |
+| 3.5 timing | `clk_100` **WNS +0.990 ns**, WHS +0.188 ns, TNS/THS 0.000, **Fmax 110.99 MHz**; critical path 9.01 ns |
+| 3.5 artefacts | `quartus/hps_isw_handoff/hps_subsys_hps_0/` populated; `quartus/output_files/nano_soc_us.sof` written |
+| 3.2/3.3/3.4 | lane tap gating + zero-init ring; 16-bank Hilbert line buffer with `x[n+7]` bypass; three 32-word MLAB delay RAMs per lane |
+| DSP breakdown | 64 lane + 2 array row + 2 `tx_steer` + 8 `hilbert_fir` + 1 `envelope` = 77; `frac·Δ` and `log2_lut` = 0 DSP |
+| `tx_steer` contract | 4-clock lead: the sequencer must launch `xp/z` four clocks before the `ch=0..7` group (ADR-0002 Amendment 4 §5) |

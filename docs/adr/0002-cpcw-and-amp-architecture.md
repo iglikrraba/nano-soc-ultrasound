@@ -258,3 +258,69 @@ It changes no interface: the shapes, widths and bus roles stay as decided above.
    of the Q15.0 input; the RTL must add the same constant or parity drifts by a
    fraction of a code everywhere.
 
+## Amendment 4 — 2026-11-21: the fit gate supersedes the DSP estimate
+
+Amendment 3's multiplier table and its **2.5 blocks per lane / 40 of 84** total were
+an estimate from `18×18`/`18×19` documentation. The 5CSEMA4 fit gate measured what
+the fitter actually packs, and the estimate did not hold. This amendment replaces it
+with the measured numbers. No interface changes: shapes, widths, bus roles and the
+Q-format contract are unchanged.
+
+1. **Packing is one multiplier per block for every lane shape.** An isolated
+   16-instance experiment (same device, same clock, registered inputs and outputs)
+   measured `18×18` at **0.5 blocks/multiply** only when each half has its own
+   registered operand; a broadcast operand (`inv_z`, `two_fnum` from the CSR) or any
+   narrower form costs a whole block:
+
+   | Shape | Instances | Blocks | Blocks/multiply |
+   | --- | --- | --- | --- |
+   | `18×18` unsigned, per-instance operand registers | 16 | 8 | **0.50** |
+   | `18×18` unsigned, one shared B register | 16 | 15 | 0.94 |
+   | `19×17` signed (`rf_i·apod`) | 16 | 15 | 0.94 |
+   | `17×17` signed squarer | 16 | 15 | 0.94 |
+   | `18×7` signed (`frac·Δ`) | 16 | 15 | 0.94 |
+   | `16×14` unsigned (`|dx|·2F#`) | 16 | 15 | 0.94 |
+
+   Two-per-block is the exception, not the rule. The lane therefore costs **4 blocks
+   per lane, 64 in the array**, not 2.5 and 40.
+
+2. **`frac·Δ` moved out of the DSP: 6-term ALM shift-add, 0 DSP.** `= (a << 3) +
+   round((b - a)·frac, 3)` with `frac` the 6-bit UQ0.6 sample fraction. Bit-exact
+   against `round((b-a)·(frac<<9), 12)` on all 16,384 input vectors; the previous
+   `>>2` form failed 16,057 of them. This removed the one 18×7 multiplier the
+   measurements said would never share a block: 80 multipliers in 73 blocks became
+   **64 multipliers in 64 blocks**, and the two Hilbert taps an earlier fit had
+   pushed into logic came back into DSP blocks.
+
+3. **Measured demand, 77 of 84 blocks.** `das_lane` ×16 = 64; `das_array` row
+   constants (`z²`, `ch·pitch`) = 2; `tx_steer` (`z·cos`, `dx·sin`, `18×25`) = 2;
+   `hilbert_fir` (4 pre-subtracted antisymmetric pairs) = 8; `envelope` (`I² + Q²`)
+   = 1. `log2_lut` is **0 DSP** (a balanced six-term partial-product tree replaces
+   the 13×6 interpolation multiply). Total **77/84**, 7 free.
+
+4. **Full fit, `quartus_sh --flow compile quartus/nano_soc_us`, Quartus 25.1std
+   Lite, `5CSEMA4U23C6`, slow 1100 mV 85 °C:** 9,280 ALMs of 15,880 (58 %), 18,761
+   FFs of 60,376 (31 %), 165 M10Ks of 270 (61 %), 17,920 MLAB bits, 77 of 84 DSP
+   blocks (92 %), 104 pins, 1 PLL. `clk_100` **WNS +0.990 ns, WHS +0.188 ns, TNS/THS
+   0, Fmax 110.99 MHz** (critical path 9.01 ns:
+   `das_lane|u_1 → u·inv_z → ndx_0 < 128 compare → inside_0 → dly_misc`). The
+   0 °C corner is +0.917 ns. ALMs and M10Ks are the tight resources for the next
+   feature, not DSP.
+
+5. **`tx_steer` is four clocks deep, and the sequencer must respect it.**
+   Two `signed_mul_pipe` registers, the sum and the saturating output mean `tx(t)`
+   is the transmit leg of the pixel whose `xp` was presented at `t-4`. The lane
+   contract is that `xp_q6` and `tx_q6` describe the same pixel in the same cycle.
+   While `xp_q6` is a CSR register (the current skeleton) the skew is invisible; the
+   Phase-1 pixel sequencer must launch `xp/z` **four clocks before** the `ch=0..7`
+   group (or delay the group by four). Delaying `xp` alone in `das_array` is not a
+   fix: it moves the geometry relative to the channel group and the 8-cycle pixel
+   accumulator. `tb_das_lane` proves the lane side with coherent `xp/tx`.
+
+6. **Lane cycle map, measured not inferred.** `n+1` `dx_0`, `n+20` `sqrt_y`, `n+22`
+   tap/frac, `n+24` `a_g`, `n+26` `rf_i`, `n+28` `acc_24`; `C_PIPE_LAT = 28` in
+   `cpcw_pkg`. The alignment is three separate read offsets
+   (`C_RD_TX = c_delay_len-2`, `C_RD_MISC = c_delay_len-1`, `C_RD_APOD = c_delay_len`)
+   into 32-word MLAB delay RAMs, `frac` riding with the ring data, and `acc_valid`
+   aligned to `acc_24`. Source: `rtl/das/das_lane.vhd` and `quartus/README.md`.
+

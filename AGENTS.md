@@ -82,12 +82,18 @@ Interfaces are frozen. Changing any of these is an ADR first (see ADR-0002).
    (8 channels per lane). All 16 lanes collaborate on one shared pixel `(x_p, z)` over
    8 clocks, summing through a 16-to-1 tree, so the array emits **1 beamformed pixel
    every 8 clocks**: `16 lanes × 100 MHz / 128 channels = 12.5 Mpix/s → 15.73 ms/angle`.
-   Each lane costs **5 multipliers per clock** (`dx²`, `|dx|·2F#`, `·1/z`, `frac·Δ`,
-   `rf_i·row_apod`); in `18×18`/`18×19` DSP mode (2 multipliers per block) that is
-   **2.5 blocks per lane = 40 of 84 blocks**. The two shared `18×25` steering
-   multiplies, the 15-tap Hilbert (4 blocks) and the envelope (1) live in the
-   remaining 44. Each lane has a **17-stage pipelined `sqrt`** with
-   `LATENCY = ROOT_BITS + 1 = 18` clocks (`LAG = 17`), one result per clock, no stalls.
+   Each lane costs **4 DSP multipliers** (`dx²`, `|dx|·2F#`, `·1/z`, `rf_i·row_apod`);
+   `frac·Δ` is a 6-term ALM shift-add and costs **0 DSP**. Measured Cyclone V packing
+   is **one multiplier per block** for these shapes (broadcast `inv_z`/`two_fnum`
+   operands; narrow `17×17`, `16×14`, `19×17` forms), so the array is **64 lane DSPs
+   + 2 row constants = 66**. The two shared `18×25` steering multiplies (2), the
+   15-tap Hilbert (8) and the envelope (1) bring the measured total to **77 of 84
+   DSPs**. Full fit (Quartus 25.1std, `5CSEMA4U23C6`): **9,280 ALMs (58 %), 18,761 FFs
+   (31 %), 165 M10Ks, 17,920 MLAB bits, 77/84 DSP, `clk_100` WNS +0.990 ns,
+   Fmax 110.99 MHz**; `log2_lut` is 0 DSP. Each lane has a **17-stage pipelined
+   `sqrt`** with `LATENCY = ROOT_BITS + 1 = 18` clocks (`LAG = 17`), one result per
+   clock, no stalls. `tx_steer` is 4 clocks deep, so the Phase-1 pixel sequencer
+   must launch `xp/z` **4 clocks before** the `ch=0..7` group.
 5. **RF ring is 128 M10K, int16, Odd/Even interleaved**: `512` samples × `128` channels
    (8 channels per lane), no truncation and no duplication. Even-indexed samples sit in
    the Even blocks, odd in the Odd, so an interpolation pair is always in two different

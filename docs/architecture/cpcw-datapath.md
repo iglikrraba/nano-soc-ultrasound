@@ -304,6 +304,16 @@ and `log2` run **once per frame on the final angle**, streaming through a 16-row
 before the uint8 write. This is what keeps the post-DAS DSP cost off the per-angle
 critical path.
 
+**`tx_steer` is four clocks deep, and that is a sequencer contract, not a detail.**
+Two `signed_mul_pipe` registers (`z·cosθ`, `(x_p−x_c)·sinθ`), the sum and the
+saturating output mean `tx(t)` is the transmit leg of the pixel whose `xp` was
+presented at `t−4`. The lane requires `xp_q6` and `tx_q6` to describe the **same pixel
+in the same cycle**. While `xp_q6` is a CSR register (the current skeleton) the skew is
+invisible; the Phase-1 pixel sequencer must launch `xp/z` **four clocks before** the
+`ch=0..7` group (or delay the group by four). Delaying `xp` alone inside `das_array` is
+not a fix: it moves the geometry relative to the channel group and the 8-cycle pixel
+accumulator. `tb_das_lane` proves the lane side with coherent `xp/tx`.
+
 ## Fixed-point formats — ratified
 
 **Status: ratified 2026-11-18 by `host/ref_fixed.py` against `ref_fp64`**, re-verified
@@ -371,11 +381,12 @@ round-to-nearest — the last stage already holds the exact remainder `x − r²
 rounding is `rem > root` and costs **zero DSP blocks** (a multiplier for `r·r` would
 be one per lane for nothing).
 
-Implemented in `rtl/dsp/sqrt_pipe.vhd` as a generic entity (`c_radicand_bits`,
-`c_root_bits`), 18 clocks from input to output, one result per clock, no stalls. The
-envelope instance is the same entity at **36 → 18** (`tb/sqrt_pipe_harness.vhd`
-elaborates both). `sim/sqrt_pipe` checks all 4,366 exported vectors at both outputs,
-plus bubbles and a mid-stream reset.
+Implemented in `rtl/dsp/sqrt_pipe.vhd` as a generic entity (`ROOT_BITS`,
+`RADICAND_BITS`, `ROUND_TO_NEAREST`), `ROOT_BITS + 1` clocks from input to output,
+one result per clock, no stalls. The envelope instance is the same entity at
+**37 → 18** (`sim/sqrt_pipe/tb_sqrt_pipe.vhd` elaborates the 33/17 rounded, the 33/17
+truncating and the 37/18 envelope instance together). `sim/sqrt_pipe` checks all
+4,366 exported vectors at both outputs, plus bubbles and a mid-stream reset.
 
 Three deliberate choices. Geometry and the delay are in **samples at 1/64**, because
 a millimetre-scaled Q8.8 (3.9 µm) resolves only 0.05 sample at 20.8 MHz and 0.12 at
@@ -461,25 +472,37 @@ not fit. The 16-to-1 tree is what makes the budget close.)
 ### DSP budget and the exact Cyclone V modes
 
 An A4 block holds **two `18×18` multipliers** (`18×18`/`18×19` modes) or **one**
-wider multiplier (`18×25`, `20×24`, `27×27`). Per lane, per clock:
+wider multiplier (`18×25`, `20×24`, `27×27`). That is the *capacity*, not what the
+fitter achieves: the fit gate measured **one multiplier per block** for every lane
+shape, because the lane's `inv_z`/`two_fnum` operands are broadcast from the CSR
+rather than held per instance, and `17×17`/`16×14`/`19×17` are not the full-width
+`18×18` pair case. Per lane, per clock:
 
-| # | Multiply | Operands | Mode | Blocks/lane |
+| # | Multiply | Operands | Mode | Blocks/lane (measured) |
 | --- | --- | --- | --- | --- |
-| 1 | `dx²` | 17×17 signed | `18×18` | 0.5 |
-| 2 | `\|dx\|·2F#` | 16×14 unsigned | `18×18` | 0.5 |
-| 3 | `((\|dx\|·2F#)>>6)·inv_z` | 18×10 (`S=22`) | `18×18` | 0.5 |
-| 4 | `frac·Δ` | 6×17 signed | `18×18` | 0.5 |
-| 5 | `rf_i·row_apod` | 19×16 (`Q15.3 × Q1.15`) | `18×19` | 0.5 |
-| | | | **total** | **2.5** |
+| 1 | `dx²` | 17×17 signed | `18×18` | 1.0 |
+| 2 | `\|dx\|·2F#` | 16×14 unsigned | `18×18` | 1.0 |
+| 3 | `((\|dx\|·2F#)>>6)·inv_z` | 18×10 (`S=22`) | `18×18` | 1.0 |
+| 4 | `rf_i·row_apod` | 19×16 (`Q15.3 × Q1.15`) | `18×19` | 1.0 |
+| | `frac·Δ` | 6×17 → **ALM shift-add** | — | **0** |
+| | | | **total** | **4.0** |
 
-16 lanes × 2.5 = **40 of 84 blocks**. There is no `d·fs/c` term: the geometry is
-already in samples. Two multipliers are **shared, not per lane**: the `tx` leg's
-`z·cosθ` and `(x_p−x_c)·sinθ` need 16×22 operands, so they are `18×25` mode, one block
-each. The post-DAS Hilbert (8 non-zero taps) is 4 blocks and the envelope `18×18` is
-1, so the full datapath is **47 of 84**, leaving 37.
+16 lanes × 4 = **64 blocks**. There is no `d·fs/c` term: the geometry is already in
+samples. Two multipliers are **shared, not per lane**: the `tx` leg's `z·cosθ` and
+`(x_p−x_c)·sinθ` need 16×22 operands, so they are `18×25` mode, one block each, and
+`das_array`'s row constants (`z²`, `ch·pitch`) take 2 more. The post-DAS Hilbert (4
+antisymmetric pair multiplies after pre-subtraction) is 8 blocks, the envelope
+`18×18` is 1, and `log2_lut` is **0**, so the measured full datapath is **77 of 84**,
+leaving 7. Measured by `quartus_sh --flow compile quartus/nano_soc_us` (Option 1 fit,
+2026-11-20); the estimate this table replaces (2.5 blocks/lane, 47 total) was 1.8×
+optimistic. See ADR-0002 Amendment 4.
 
-Two choices keep it there:
+Three choices keep it there:
 
+* **`frac·Δ` is a six-term ALM shift-add, not a multiplier.** `= (a << 3) +
+  round((b - a)·frac, 3)` on the 6-bit UQ0.6 fraction, bit-exact on all 16,384
+  vectors. It removed the 18×7 multiplier the measurements said would never share a
+  block — the one shape that was guaranteed one block per lane.
 * **`rf_i` is 19-bit Q15.3, not 20-bit Q15.4.** Q15.3 of a full-scale int16 reaches
   `32767·8 = 262,136 < 2¹⁸`, so `rf_i·row_apod` stays in `18×19` mode. Q15.4 would
   force `20×24` (1 block/lane, **+8 blocks**). Measured cost of the extra fraction
@@ -498,7 +521,24 @@ but no accuracy benefit that survives the display. `S = 22` is adopted.
 
 The earlier "15 angles / 30 FPS does not fit" alarm is withdrawn: it assumed a fixed
 15-angle CPWC, which is not the baseline. `N_pw` is a CSR field in {1, 3, 5}, and at 5
-angles the A4 still has 12.7 FPS and 37 spare DSP blocks.
+angles the A4 still has 12.7 FPS and 7 spare DSP blocks.
+
+### Measured fit (Option 1, Quartus 25.1std, `5CSEMA4U23C6`)
+
+| Resource | Measured | Budget | % |
+| --- | --- | --- | --- |
+| ALMs | 9,280 | 15,880 | 58 % |
+| Registers (FF) | 18,761 | 60,376 | 31 % |
+| M10K blocks | 165 | 270 | 61 % |
+| MLAB memory bits | 17,920 | — | — |
+| DSP blocks | **77** | 84 | 92 % |
+| `clk_100` WNS / WHS | **+0.990 / +0.188 ns** | ≥ 0 | — |
+| Fmax | **110.99 MHz** | 100 MHz | 1.11× |
+
+The critical path is 9.01 ns:
+`das_lane|u_1 → u·inv_z (18×18 DSP) → ndx_0 < 128 compare → inside_0 → dly_misc`.
+ALMs (58 %) and M10Ks (61 %) are the tight resources for the next feature; DSP is
+at 92 % with 7 free, so no registered `inv_z` copy is needed.
 
 ## F2S traffic
 
@@ -637,8 +677,9 @@ the two cannot drift.
 9. ~~`d·fs/c`, the divide by `z`, the second apodisation multiply, the 20-bit `rf_i`
    and the 37/19-bit envelope `sqrt`.~~ **Resolved 2026-11-19**: geometry is in
    samples; `z` uses a 10-bit per-row reciprocal (`S = 22`); `row_apod` is precomputed
-   at row rate; `rf_i` is 19-bit Q15.3; the envelope is 36 → 18. The lane total is
-   2.5 DSP blocks (40 of 84), and the measured parity is in the table above.
+   at row rate; `rf_i` is 19-bit Q15.3; the envelope is 36 → 18. The lane is **4 DSP
+   blocks (64 in the array), 77 of 84 total, measured** (ADR-0002 Amendment 4), and
+   the measured parity is in the table above.
 10. **Log peak is one frame lagged** (`LOG_REF_PEAK` / `FRAME_PEAK_ENV`, ADR-0003 §6).
     Software must write the previous frame's `FRAME_PEAK_ENV` before releasing the next
     frame; leaving `LOG_REF_PEAK = 0` falls back to the in-frame peak and is a debug
