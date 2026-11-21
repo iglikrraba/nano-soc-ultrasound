@@ -1190,7 +1190,8 @@ int Daemon::run_once(int timeout_ms)
 	if (pr == 0)
 		return 0;
 
-	if (link_slot >= 0 && (pfd[link_slot].revents & POLLIN) != 0) {
+	if (link_slot >= 0 &&
+	    (pfd[link_slot].revents & (POLLIN | POLLHUP | POLLERR)) != 0) {
 		link_ready = true;
 		if (link_.listening()) {
 			(void)link_.accept(&e);
@@ -1213,7 +1214,8 @@ int Daemon::run_once(int timeout_ms)
 		}
 	}
 
-	if (rf_slot >= 0 && (pfd[rf_slot].revents & POLLIN) != 0) {
+	if (rf_slot >= 0 &&
+	    (pfd[rf_slot].revents & (POLLIN | POLLERR)) != 0) {
 		rf_ready = true;
 		int r = rf_.poll_once();
 
@@ -1225,7 +1227,8 @@ int Daemon::run_once(int timeout_ms)
 		}
 	}
 
-	if (bf_slot >= 0 && (pfd[bf_slot].revents & POLLIN) != 0) {
+	if (bf_slot >= 0 &&
+	    (pfd[bf_slot].revents & (POLLIN | POLLERR)) != 0) {
 		us_frame_info fi;
 
 		memset(&fi, 0, sizeof(fi));
