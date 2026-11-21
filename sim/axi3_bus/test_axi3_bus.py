@@ -1,0 +1,1523 @@
+"""AXI3 bus regression: CSR slave, F2S_0 read DMA and F2S_2 write DMA.
+
+Four links are exercised through cocotb BFMs, not through a behavioural AXI
+model:
+
+* ``Lwh2fMasterBFM`` drives the 32-bit LWH2F link into ``axi3_csr_slave`` +
+  ``cpcw_csr``. It can present AW and W out of order, randomise VALID/READY
+  timing and uses a fresh 12-bit ID per transaction.
+* ``Axi3SlaveBFM`` models SDRAM behind the 64-bit F2S links. It randomises
+  ``ARREADY``/``RVALID``/``AWREADY``/``WREADY``/``BVALID``, stores WSTRB-honest
+  bytes in a sparse byte memory, and asserts the AXI3 rules on every transfer:
+  ``AxLEN <= 15``, 64-bit beats, INCR, 8-byte-aligned start addresses, no burst
+  crossing 4 KB, WLAST exactly on the last beat, and no BVALID before WLAST.
+
+Coverage:
+
+1. every CSR offset (RW readback with masks/sign extension, RO inputs, WO
+   reads-as-zero, reserved reads-as-zero), byte WSTRB merging, the GO shadow
+   pulses, APOD_WR lane/index/data and GEOM_WE row/sel/data;
+2. W1C hold/clear and the level-sensitive ``irq0``: the status bit and the IRQ
+   line stay asserted until a byte-0 strobe writes 1 to the bit;
+3. directed and randomised CSR traffic with AW/W out of order;
+4. the read DMA on a 4 KB-aligned base (exactly two 16-beat bursts per row) and
+   on an 8-byte-aligned base that straddles 4 KB (short/16/short bursts), with
+   the ring watermark loaded from ``floor(row_max)+1 <= write_k <=
+   floor(row_min)+511``;
+5. watermark backpressure: 512 rows fill, the reader parks in WM_WAIT, and
+   advancing ``row_min`` releases exactly the remaining rows;
+6. directed, unaligned and randomised write runs, including an AWADDR below a
+   4 KB boundary with a partial first beat, WSTRB holes and a partial last
+   beat;
+7. the F2S_2 barrier: a pixel command queued while the final ACC burst is
+   draining puts no pixel AW on the bus until the ACC BRESP returns, and
+   ``frame_done`` is registered from the final pixel BRESP, never WLAST;
+8. ``acc_drained`` gates the next F2S_1 read: the first read AR is observed
+   after the final ACC B, on a separate bus.
+"""
+
+from __future__ import annotations
+
+import random
+from dataclasses import dataclass
+
+import cocotb
+from cocotb.clock import Clock
+from cocotb.triggers import RisingEdge, Timer, with_timeout
+from cocotb.utils import get_sim_time
+
+CLK_PERIOD_NS = 10  # 100 MHz fabric clock
+
+# Pool bases from ADR-0003 section 2 (only used as distinct test addresses).
+RF_POOL = 0x3F000000
+ACC_POOL = 0x3F460000
+PIX_POOL = 0x3F520000
+
+# CSR offsets from cpcw_csr.vhd.
+CSR_VERSION = 0x000
+CSR_CTRL = 0x004
+CSR_STATUS = 0x008
+CSR_GAIN = 0x00C
+CSR_F2S0_BASE = 0x010
+CSR_F2S0_BEATS = 0x014
+CSR_F2S0_GO = 0x018
+CSR_F2S0_COUNT = 0x01C
+CSR_F2S1_BASE = 0x020
+CSR_F2S1_BEATS = 0x024
+CSR_F2S1_GO = 0x028
+CSR_F2S1_COUNT = 0x02C
+CSR_F2S2_BASE = 0x030
+CSR_F2S2_BEATS = 0x034
+CSR_F2S2_GO = 0x038
+CSR_F2S2_COUNT = 0x03C
+CSR_XP = 0x040
+CSR_Z = 0x044
+CSR_PITCH = 0x048
+CSR_TWO_FNUM = 0x04C
+CSR_INV_Z = 0x050
+CSR_TX = 0x054
+CSR_COS = 0x058
+CSR_SIN = 0x05C
+CSR_X_FIRST = 0x060
+CSR_LOG_REF = 0x0A0
+CSR_FRAME_PEAK = 0x0A4
+CSR_APOD_WR = 0x0A8
+CSR_APOD_DATA = 0x0AC
+CSR_GEOM_ROW = 0x0B0
+CSR_GEOM_SEL = 0x0B4
+CSR_GEOM_DATA = 0x0B8
+CSR_GEOM_WE = 0x0BC
+CSR_ROW_INDEX = 0x0C0
+CSR_COL_INDEX = 0x0C4
+CSR_FRAME_SEQ = 0x0C8
+CSR_SCRATCH = 0x0CC
+
+
+# --------------------------------------------------------------------- helpers
+_clock_task = None
+
+
+def ensure_clock(dut) -> None:
+    """Start the 100 MHz clock once per simulation, or restart it if cocotb
+    killed the previous test's task."""
+    global _clock_task
+    if _clock_task is None or _clock_task.done():
+        _clock_task = cocotb.start_soon(Clock(dut.clk, CLK_PERIOD_NS, unit="ns").start())
+
+
+async def tick(dut) -> None:
+    """Advance to 1 ns after the next rising edge.
+
+    Every model samples and drives in that window: the value read is stable
+    for the cycle that starts at the edge, and the value driven is seen by the
+    next edge. This keeps handshakes unambiguous.
+    """
+    await RisingEdge(dut.clk)
+    await Timer(1, unit="ns")
+
+
+def now_ns() -> int:
+    return int(get_sim_time(unit="ns"))
+
+
+def sign_extend(value: int, bits: int) -> int:
+    value &= (1 << bits) - 1
+    if value & (1 << (bits - 1)):
+        value -= 1 << bits
+    return value & 0xFFFFFFFF
+
+
+def byte_merge(old: int, new: int, strb: int) -> int:
+    out = 0
+    for b in range(4):
+        src = new if (strb >> b) & 1 else old
+        out |= ((src >> (8 * b)) & 0xFF) << (8 * b)
+    return out
+
+
+IDLE_INPUTS = (
+    # CSR AXI slave inputs
+    "csr_awid", "csr_awaddr", "csr_awlen", "csr_awsize", "csr_awburst",
+    "csr_awlock", "csr_awcache", "csr_awprot", "csr_awvalid",
+    "csr_wid", "csr_wdata", "csr_wstrb", "csr_wlast", "csr_wvalid",
+    "csr_bready",
+    "csr_arid", "csr_araddr", "csr_arlen", "csr_arsize", "csr_arburst",
+    "csr_arlock", "csr_arcache", "csr_arprot", "csr_arvalid", "csr_rready",
+    "csr_f2s0_done", "csr_f2s1_done", "csr_f2s2_done", "csr_any_err",
+    "csr_f2s0_count", "csr_f2s1_count", "csr_f2s2_count", "csr_frame_peak",
+    "csr_frame_done", "csr_frame_seq",
+    # F2S_0 read DMA
+    "rd_start", "rd_base", "rd_n_rows", "rd_row_min", "rd_row_max",
+    "rd_arready", "rd_rdata", "rd_rresp", "rd_rlast", "rd_rid", "rd_rvalid",
+    "rd_dout_ready",
+    # F2S_2 write DMA
+    "wr_start", "wr_is_pixel", "wr_base", "wr_n_bytes",
+    "wr_din", "wr_din_bytes", "wr_din_valid",
+    "wr_awready", "wr_wready", "wr_bresp", "wr_bid", "wr_bvalid",
+)
+
+
+async def bring_up(dut) -> None:
+    ensure_clock(dut)
+    for name in IDLE_INPUTS:
+        getattr(dut, name).value = 0
+    dut.rst_n.value = 0
+    for _ in range(5):
+        await RisingEdge(dut.clk)
+    dut.rst_n.value = 1
+    for _ in range(2):
+        await RisingEdge(dut.clk)
+    await Timer(1, unit="ns")
+
+
+async def wait_signal(dut, handle, max_cycles: int, label: str) -> int:
+    for cycles in range(max_cycles):
+        await tick(dut)
+        if int(handle.value) == 1:
+            return cycles
+    raise AssertionError(f"timeout ({max_cycles} cycles) waiting for {label}")
+
+
+async def collect_stream(dut, count: int, max_cycles: int) -> list[int]:
+    """Consume `count` 64-bit beats from the read DMA's dout stream."""
+    out: list[int] = []
+    dut.rd_dout_ready.value = 1
+    for _ in range(max_cycles):
+        valid = int(dut.rd_dout_valid.value)
+        data = int(dut.rd_dout.value)
+        await tick(dut)
+        if valid:
+            out.append(data)
+            if len(out) == count:
+                break
+    dut.rd_dout_ready.value = 0
+    assert len(out) == count, f"dout drained {len(out)} of {count} beats"
+    return out
+
+
+# ------------------------------------------------------------------------- bus
+BUS_NAMES = (
+    "awid", "awaddr", "awlen", "awsize", "awburst", "awlock", "awcache",
+    "awprot", "awvalid", "awready",
+    "wid", "wdata", "wstrb", "wlast", "wvalid", "wready",
+    "bid", "bresp", "bvalid", "bready",
+    "arid", "araddr", "arlen", "arsize", "arburst", "arlock", "arcache",
+    "arprot", "arvalid", "arready",
+    "rid", "rdata", "rresp", "rlast", "rvalid", "rready",
+)
+
+
+class Bus:
+    def __init__(self, dut, prefix: str):
+        self.clk = dut.clk
+        missing = object()
+        for name in BUS_NAMES:
+            handle = getattr(dut, prefix + name, missing)
+            if handle is not missing:
+                setattr(self, name, handle)
+
+    async def cycle(self) -> None:
+        await RisingEdge(self.clk)
+        await Timer(1, unit="ns")
+
+
+# --------------------------------------------------------- AXI3 master (LWH2F)
+class Lwh2fMasterBFM:
+    """AXI3 master for the 32-bit, 20-bit-address LWH2F slave."""
+
+    def __init__(self, dut, seed: int = 0, p_ready: float = 0.75):
+        self.bus = Bus(dut, "csr_")
+        self.rng = random.Random(seed)
+        self.p_ready = p_ready
+
+    async def _drive_aw(self, addr: int, ident: int, delay: int) -> None:
+        bus = self.bus
+        for _ in range(delay):
+            await bus.cycle()
+        bus.awid.value = ident
+        bus.awaddr.value = addr
+        bus.awlen.value = 0
+        bus.awsize.value = 2  # 4 bytes
+        bus.awburst.value = 1  # INCR
+        bus.awlock.value = 0
+        bus.awcache.value = 0xF
+        bus.awprot.value = 0
+        bus.awvalid.value = 1
+        while True:
+            ready = int(bus.awready.value)
+            await bus.cycle()
+            if ready:
+                break
+        bus.awvalid.value = 0
+
+    async def _drive_w(self, data: int, strb: int, ident: int, delay: int) -> None:
+        bus = self.bus
+        for _ in range(delay):
+            await bus.cycle()
+        bus.wid.value = ident
+        bus.wdata.value = data
+        bus.wstrb.value = strb
+        bus.wlast.value = 1
+        bus.wvalid.value = 1
+        while True:
+            ready = int(bus.wready.value)
+            await bus.cycle()
+            if ready:
+                break
+        bus.wvalid.value = 0
+
+    async def write(self, addr: int, data: int, strb: int = 0xF, ident: int = 0,
+                    w_first: bool = False, aw_delay: int = 0, w_delay: int = 0) -> None:
+        if w_first:
+            aw = cocotb.start_soon(self._drive_aw(addr, ident, aw_delay + 2))
+            w = cocotb.start_soon(self._drive_w(data, strb, ident, w_delay))
+        else:
+            aw = cocotb.start_soon(self._drive_aw(addr, ident, aw_delay))
+            w = cocotb.start_soon(self._drive_w(data, strb, ident, w_delay))
+        await aw
+        await w
+
+        bus = self.bus
+        await bus.cycle()
+        for _ in range(200):
+            bvalid = int(bus.bvalid.value)
+            bresp = int(bus.bresp.value)
+            bid = int(bus.bid.value)
+            bready = 1 if self.rng.random() < self.p_ready else 0
+            bus.bready.value = bready
+            await bus.cycle()
+            if bvalid and bready:
+                bus.bready.value = 0
+                assert bresp == 0, f"BRESP {bresp} for write {addr:#x}"
+                assert bid == ident, f"BID {bid} != AWID {ident}"
+                return
+        raise AssertionError(f"timeout waiting for B of write {addr:#x}")
+
+    async def read(self, addr: int, ident: int = 0) -> int:
+        bus = self.bus
+        await bus.cycle()
+        bus.arid.value = ident
+        bus.araddr.value = addr
+        bus.arlen.value = 0
+        bus.arsize.value = 2
+        bus.arburst.value = 1
+        bus.arlock.value = 0
+        bus.arcache.value = 0xF
+        bus.arprot.value = 0
+        bus.arvalid.value = 1
+        while True:
+            ready = int(bus.arready.value)
+            await bus.cycle()
+            if ready:
+                break
+        bus.arvalid.value = 0
+
+        for _ in range(200):
+            rvalid = int(bus.rvalid.value)
+            rdata = int(bus.rdata.value)
+            rresp = int(bus.rresp.value)
+            rlast = int(bus.rlast.value)
+            rid = int(bus.rid.value)
+            rready = 1 if self.rng.random() < self.p_ready else 0
+            bus.rready.value = rready
+            await bus.cycle()
+            if rvalid and rready:
+                bus.rready.value = 0
+                assert rresp == 0, f"RRESP {rresp} for read {addr:#x}"
+                assert rlast == 1, f"RLAST low on single-beat read {addr:#x}"
+                assert rid == ident, f"RID {rid} != ARID {ident}"
+                return rdata
+        raise AssertionError(f"timeout waiting for R of read {addr:#x}")
+
+
+# -------------------------------------------------------- AXI3 slave (SDRAM BFM)
+class Axi3SlaveBFM:
+    """Random-latency AXI3 slave with a sparse byte memory and protocol checks."""
+
+    def __init__(self, dut, prefix: str, seed: int = 0, p_ready: float = 0.55,
+                 max_b_delay: int = 5, max_r_delay: int = 4,
+                 read_channel: bool = True, write_channel: bool = True):
+        self.bus = Bus(dut, prefix)
+        self.prefix = prefix
+        self.rng = random.Random(seed)
+        self.p_ready = p_ready
+        self.max_b_delay = max_b_delay
+        self.max_r_delay = max_r_delay
+        self.read_channel = read_channel
+        self.write_channel = write_channel
+
+        self.mem: dict[int, int] = {}
+        self.events: list[dict] = []
+        self.errors: list[str] = []
+
+        # write path
+        self.aw_desc: dict | None = None
+        self.w_beats: list[dict] = []
+        self.b_pending = False
+        self.b_delay = 0
+        self.b_addr = 0
+
+        # read path
+        self.ar_desc: dict | None = None
+        self.r_delay = 0
+        self.r_beat = 0
+
+        self._tasks: list = []
+
+    # -- memory model -------------------------------------------------------
+    def mem_byte(self, addr: int) -> int:
+        return self.mem.get(addr & 0xFFFFFFFF, (addr * 37 + 0x5A) & 0xFF)
+
+    def write_byte(self, addr: int, value: int) -> None:
+        self.mem[addr & 0xFFFFFFFF] = value & 0xFF
+
+    def read_word(self, addr: int, nbytes: int = 8) -> int:
+        return int.from_bytes(bytes(self.mem_byte(addr + i) for i in range(nbytes)),
+                              "little")
+
+    def read_bytes(self, addr: int, count: int) -> bytes:
+        return bytes(self.mem_byte(addr + i) for i in range(count))
+
+    def expected_words(self, addr: int, count: int) -> list[int]:
+        return [self.read_word(addr + 8 * i, 8) for i in range(count)]
+
+    # -- logging ------------------------------------------------------------
+    def log(self, kind: str, **fields) -> None:
+        self.events.append({"kind": kind, "t": now_ns(), **fields})
+
+    def fail(self, msg: str) -> None:
+        self.errors.append(msg)
+
+    def assert_ok(self) -> None:
+        assert not self.errors, "AXI3 BFM protocol errors:\n  " + "\n  ".join(self.errors[:12])
+
+    # -- channel coroutines -------------------------------------------------
+    async def _aw_chan(self) -> None:
+        bus = self.bus
+        bus.awready.value = 0
+        await bus.cycle()
+        prev_valid = 0
+        prev_ready = 0
+        cur = None
+        held = None
+        while True:
+            if prev_valid and prev_ready:
+                if self.aw_desc is not None:
+                    self.fail(f"AW {cur['addr']:#x} with a burst still in flight")
+                self.aw_desc = cur
+                self._check_aw(cur)
+                self.log("AW", addr=cur["addr"], length=cur["len"], ident=cur["id"])
+                self._maybe_complete_burst()
+                held = None
+            elif prev_valid:
+                if held is None:
+                    held = cur
+                elif cur != held:
+                    self.fail(f"AW payload changed while stalled at {cur['addr']:#x}")
+
+            ready = 1 if self.rng.random() < self.p_ready else 0
+            bus.awready.value = ready
+            prev_valid = int(bus.awvalid.value)
+            prev_ready = ready
+            if prev_valid:
+                cur = {
+                    "addr": int(bus.awaddr.value),
+                    "len": int(bus.awlen.value),
+                    "size": int(bus.awsize.value),
+                    "burst": int(bus.awburst.value),
+                    "id": int(bus.awid.value),
+                }
+            await bus.cycle()
+
+    def _check_aw(self, cur: dict) -> None:
+        if cur["len"] > 15:
+            self.fail(f"AWLEN {cur['len']} > 15")
+        if cur["size"] != 3:
+            self.fail(f"AWSIZE {cur['size']} != 3 (64-bit beats)")
+        if cur["burst"] != 1:
+            self.fail(f"AWBURST {cur['burst']} != INCR")
+        if cur["addr"] & 7:
+            self.fail(f"AWADDR {cur['addr']:#x} not 8-byte aligned")
+        span = (cur["len"] + 1) * 8
+        if (cur["addr"] & 0xFFF) + span > 0x1000:
+            self.fail(f"AW burst {cur['addr']:#x}+{span} crosses 4 KB")
+
+    async def _w_chan(self) -> None:
+        bus = self.bus
+        bus.wready.value = 0
+        await bus.cycle()
+        prev_valid = 0
+        prev_ready = 0
+        cur = None
+        while True:
+            if prev_valid and prev_ready:
+                self.w_beats.append(cur)
+                if cur["last"]:
+                    self.log("WLAST", ident=cur["id"])
+                self._maybe_complete_burst()
+
+            ready = 1 if self.rng.random() < self.p_ready else 0
+            bus.wready.value = ready
+            prev_valid = int(bus.wvalid.value)
+            prev_ready = ready
+            if prev_valid:
+                cur = {
+                    "data": int(bus.wdata.value),
+                    "strb": int(bus.wstrb.value),
+                    "last": int(bus.wlast.value),
+                    "id": int(bus.wid.value),
+                }
+            await bus.cycle()
+
+    def _maybe_complete_burst(self) -> None:
+        if self.aw_desc is None or not self.w_beats:
+            return
+        if not self.w_beats[-1]["last"]:
+            return
+        if self.b_pending:
+            return
+
+        desc = self.aw_desc
+        beats = desc["len"] + 1
+        if len(self.w_beats) != beats:
+            self.fail(
+                f"burst {desc['addr']:#x}: {len(self.w_beats)} W beats for LEN={desc['len']}"
+            )
+        for i, beat in enumerate(self.w_beats):
+            addr = desc["addr"] + 8 * i
+            for byte in range(8):
+                if (beat["strb"] >> byte) & 1:
+                    self.write_byte(addr + byte, beat["data"] >> (8 * byte))
+        self.b_addr = desc["addr"]
+        self.b_pending = True
+        self.b_delay = self.rng.randint(0, self.max_b_delay)
+        self.w_beats = []
+
+    async def _b_chan(self) -> None:
+        bus = self.bus
+        bus.bvalid.value = 0
+        bus.bid.value = 0
+        bus.bresp.value = 0
+        await bus.cycle()
+        bvalid = 0
+        prev_bready = 0
+        while True:
+            if bvalid and prev_bready:
+                bus.bvalid.value = 0
+                bvalid = 0
+                self.log("B", addr=self.b_addr, resp=int(bus.bresp.value))
+                self.b_pending = False
+                self.aw_desc = None
+
+            if not bvalid and self.b_pending:
+                if self.b_delay > 0:
+                    self.b_delay -= 1
+                else:
+                    bus.bid.value = self.aw_desc["id"]
+                    bus.bresp.value = 0
+                    bus.bvalid.value = 1
+                    bvalid = 1
+                    self.log("BVALID", addr=self.b_addr)
+            prev_bready = int(bus.bready.value)
+            await bus.cycle()
+
+    async def _ar_chan(self) -> None:
+        bus = self.bus
+        bus.arready.value = 0
+        await bus.cycle()
+        prev_valid = 0
+        prev_ready = 0
+        cur = None
+        held = None
+        while True:
+            if prev_valid and prev_ready:
+                if self.ar_desc is not None:
+                    self.fail(f"AR {cur['addr']:#x} with a read still in flight")
+                self.ar_desc = cur
+                self._check_ar(cur)
+                self.r_delay = self.rng.randint(0, self.max_r_delay)
+                self.r_beat = 0
+                self.log("AR", addr=cur["addr"], length=cur["len"], ident=cur["id"])
+                held = None
+            elif prev_valid:
+                if held is None:
+                    held = cur
+                elif cur != held:
+                    self.fail(f"AR payload changed while stalled at {cur['addr']:#x}")
+
+            ready = 0 if self.ar_desc is not None else (
+                1 if self.rng.random() < self.p_ready else 0)
+            bus.arready.value = ready
+            prev_valid = int(bus.arvalid.value)
+            prev_ready = ready
+            if prev_valid:
+                cur = {
+                    "addr": int(bus.araddr.value),
+                    "len": int(bus.arlen.value),
+                    "size": int(bus.arsize.value),
+                    "burst": int(bus.arburst.value),
+                    "id": int(bus.arid.value),
+                }
+            await bus.cycle()
+
+    def _check_ar(self, cur: dict) -> None:
+        if cur["len"] > 15:
+            self.fail(f"ARLEN {cur['len']} > 15")
+        if cur["size"] != 3:
+            self.fail(f"ARSIZE {cur['size']} != 3 (64-bit beats)")
+        if cur["burst"] != 1:
+            self.fail(f"ARBURST {cur['burst']} != INCR")
+        if cur["addr"] & 7:
+            self.fail(f"ARADDR {cur['addr']:#x} not 8-byte aligned")
+        span = (cur["len"] + 1) * 8
+        if (cur["addr"] & 0xFFF) + span > 0x1000:
+            self.fail(f"AR burst {cur['addr']:#x}+{span} crosses 4 KB")
+
+    async def _r_chan(self) -> None:
+        bus = self.bus
+        bus.rdata.value = 0
+        bus.rlast.value = 0
+        bus.rresp.value = 0
+        bus.rvalid.value = 0
+        await bus.cycle()
+        rvalid = 0
+        prev_rready = 0
+        gap = 0
+        while True:
+            if rvalid and prev_rready:
+                self.r_beat += 1
+                rvalid = 0
+                bus.rvalid.value = 0
+                if self.r_beat >= self.ar_desc["len"] + 1:
+                    self.log("RLAST", ident=self.ar_desc["id"])
+                    self.ar_desc = None
+                    gap = 0
+                else:
+                    gap = self.rng.choice([0, 0, 0, 1, 1, 2])
+
+            if not rvalid and self.ar_desc is not None:
+                if self.r_delay > 0:
+                    self.r_delay -= 1
+                elif gap > 0:
+                    gap -= 1
+                else:
+                    addr = self.ar_desc["addr"] + 8 * self.r_beat
+                    bus.rid.value = self.ar_desc["id"]
+                    bus.rdata.value = self.read_word(addr, 8)
+                    bus.rlast.value = 1 if self.r_beat == self.ar_desc["len"] else 0
+                    bus.rresp.value = 0
+                    bus.rvalid.value = 1
+                    rvalid = 1
+            prev_rready = int(bus.rready.value)
+            await bus.cycle()
+
+    def start(self) -> None:
+        if self.write_channel:
+            self._tasks.append(cocotb.start_soon(self._aw_chan()))
+            self._tasks.append(cocotb.start_soon(self._w_chan()))
+            self._tasks.append(cocotb.start_soon(self._b_chan()))
+        if self.read_channel:
+            self._tasks.append(cocotb.start_soon(self._ar_chan()))
+            self._tasks.append(cocotb.start_soon(self._r_chan()))
+
+    def stop(self) -> None:
+        for task in self._tasks:
+            task.cancel()
+        self._tasks = []
+
+
+# --------------------------------------------------------------- CSR monitor
+class CsrMonitor:
+    """Capture one-cycle shadow-write pulses and the IRQ level each cycle."""
+
+    def __init__(self, dut):
+        self.dut = dut
+        self.go = [0, 0, 0]
+        self.apod: list[tuple[int, int, int]] = []
+        self.geom: list[tuple[int, int, int]] = []
+        self.irq_samples: list[int] = []
+        self.done_times: list[int] = []
+        self.frame_times: list[int] = []
+        self._task = None
+
+    async def run(self) -> None:
+        dut = self.dut
+        prev_go = [0, 0, 0]
+        prev_done = 0
+        prev_frame = 0
+        while True:
+            await tick(dut)
+            for i in range(3):
+                value = int(getattr(dut, f"csr_f2s{i}_go").value)
+                if value and not prev_go[i]:
+                    self.go[i] += 1
+                prev_go[i] = value
+            if int(dut.csr_apod_we.value):
+                self.apod.append((
+                    int(dut.csr_apod_lane.value),
+                    int(dut.csr_apod_addr.value),
+                    int(dut.csr_apod_data.value),
+                ))
+            if int(dut.csr_geom_we.value):
+                self.geom.append((
+                    int(dut.csr_geom_row.value),
+                    int(dut.csr_geom_sel.value),
+                    int(dut.csr_geom_data.value),
+                ))
+            self.irq_samples.append(int(dut.csr_irq0.value))
+            done = int(dut.wr_done.value)
+            frame = int(dut.wr_frame_done.value)
+            if done and not prev_done:
+                self.done_times.append(now_ns())
+            if frame and not prev_frame:
+                self.frame_times.append(now_ns())
+            prev_done = done
+            prev_frame = frame
+
+    def start(self) -> None:
+        self._task = cocotb.start_soon(self.run())
+
+    def stop(self) -> None:
+        if self._task is not None:
+            self._task.cancel()
+            self._task = None
+
+
+# --------------------------------------------------------------------- rig
+class Rig:
+    def __init__(self, dut, seed: int = 0):
+        self.dut = dut
+        self.csr = Lwh2fMasterBFM(dut, seed=seed ^ (0xC5 << 8))
+        self.rd = Axi3SlaveBFM(dut, "rd_", seed=seed ^ 0x1234,
+                               read_channel=True, write_channel=False)
+        self.wr = Axi3SlaveBFM(dut, "wr_", seed=seed ^ 0x5678,
+                               read_channel=False, write_channel=True)
+        self.mon = CsrMonitor(dut)
+
+    async def start(self) -> None:
+        await bring_up(self.dut)
+        self.rd.start()
+        self.wr.start()
+        self.mon.start()
+        await tick(self.dut)
+
+    def stop(self) -> None:
+        self.rd.stop()
+        self.wr.stop()
+        self.mon.stop()
+
+    def check(self) -> None:
+        self.rd.assert_ok()
+        self.wr.assert_ok()
+
+
+# --------------------------------------------------------------- CSR helpers
+REGS_RW = [
+    # (offset, width, signed)
+    (CSR_CTRL, 8, False),
+    (CSR_GAIN, 6, False),
+    (CSR_F2S0_BASE, 32, False),
+    (CSR_F2S0_BEATS, 5, False),
+    (CSR_F2S1_BASE, 32, False),
+    (CSR_F2S1_BEATS, 5, False),
+    (CSR_F2S2_BASE, 32, False),
+    (CSR_F2S2_BEATS, 5, False),
+    (CSR_XP, 16, True),
+    (CSR_Z, 16, False),
+    (CSR_PITCH, 16, True),
+    (CSR_TWO_FNUM, 14, False),
+    (CSR_INV_Z, 18, False),
+    (CSR_TX, 18, True),
+    (CSR_COS, 24, True),
+    (CSR_SIN, 24, True),
+    (CSR_LOG_REF, 16, False),
+    (CSR_APOD_DATA, 16, False),
+    (CSR_GEOM_ROW, 10, False),
+    (CSR_GEOM_SEL, 2, False),
+    (CSR_GEOM_DATA, 32, False),
+    (CSR_ROW_INDEX, 10, False),
+    (CSR_COL_INDEX, 8, False),
+    (CSR_SCRATCH, 32, False),
+]
+REGS_RW += [(CSR_X_FIRST + 4 * i, 16, True) for i in range(16)]
+
+
+def reg_expected(offset: int, width: int, signed: bool, value: int) -> int:
+    value &= (1 << width) - 1
+    return sign_extend(value, width) if signed else value
+
+
+def reg_pattern(offset: int, width: int, signed: bool) -> int:
+    value = (0xA5A5A5A5 ^ (offset * 0x01010101)) & ((1 << width) - 1)
+    if signed:
+        value |= 1 << (width - 1)
+    return value
+
+
+async def check_csr_offsets(rig: Rig) -> None:
+    dut = rig.dut
+    csr = rig.csr
+
+    version = await csr.read(CSR_VERSION)
+    assert version == 0x0003_0000, f"VERSION {version:#010x}"
+
+    # Read-only live inputs.
+    dut.csr_f2s0_count.value = 0x1234
+    dut.csr_f2s1_count.value = 0x2345
+    dut.csr_f2s2_count.value = 0x3456
+    dut.csr_frame_peak.value = 0x2ABCD
+    dut.csr_frame_seq.value = 0x4567
+    assert await csr.read(CSR_F2S0_COUNT) == 0x1234
+    assert await csr.read(CSR_F2S1_COUNT) == 0x2345
+    assert await csr.read(CSR_F2S2_COUNT) == 0x3456
+    assert await csr.read(CSR_FRAME_PEAK) == 0x2ABCD
+    assert await csr.read(CSR_FRAME_SEQ) == 0x4567
+
+    # Every RW register: full strobe, then read back through the read mux.
+    for offset, width, signed in REGS_RW:
+        value = reg_pattern(offset, width, signed)
+        await csr.write(offset, value, strb=0xF,
+                        ident=(offset >> 2) & 0xFFF)
+        got = await csr.read(offset, ident=(offset >> 2) & 0xFFF)
+        want = reg_expected(offset, width, signed, value)
+        assert got == want, (
+            f"offset {offset:#05x}: wrote {value:#010x}, read {got:#010x}, "
+            f"want {want:#010x}"
+        )
+
+    # The read address must be independent of the last written address.
+    await csr.write(CSR_SCRATCH, 0xCAFE1234)
+    await csr.write(CSR_F2S0_BASE, 0xDEADBEEF)
+    assert await csr.read(CSR_SCRATCH) == 0xCAFE1234, "read used the AW address"
+    assert await csr.read(CSR_F2S0_BASE) == 0xDEADBEEF
+    assert await csr.read(CSR_SCRATCH) == 0xCAFE1234
+
+    # Write-only registers read as zero.
+    for offset in (CSR_F2S0_GO, CSR_F2S1_GO, CSR_F2S2_GO,
+                   CSR_APOD_WR, CSR_GEOM_WE):
+        assert await csr.read(offset) == 0, f"WO {offset:#05x} reads non-zero"
+
+    # Reserved / unmapped offsets read as zero, and writes are ignored.
+    for offset in (0x0D0, 0x0F0, 0x100, 0x3FC):
+        assert await csr.read(offset) == 0, f"reserved {offset:#05x} non-zero"
+        await csr.write(offset, 0xFFFFFFFF)
+        assert await csr.read(offset) == 0
+
+    # Byte WSTRB merging, including the signed 16/24-bit readback paths.
+    await csr.write(CSR_SCRATCH, 0x00000000)
+    await csr.write(CSR_SCRATCH, 0x11223344, strb=0x1)
+    assert await csr.read(CSR_SCRATCH) == 0x00000044
+    await csr.write(CSR_SCRATCH, 0x55667788, strb=0x2)
+    assert await csr.read(CSR_SCRATCH) == 0x00007744
+    await csr.write(CSR_SCRATCH, 0x99AABBCC, strb=0x4)
+    assert await csr.read(CSR_SCRATCH) == 0x00AA7744
+    await csr.write(CSR_SCRATCH, 0xDDEEFF11, strb=0x8)
+    assert await csr.read(CSR_SCRATCH) == 0xDDAA7744
+    await csr.write(CSR_SCRATCH, 0xFFFFFFFF, strb=0x0)
+    assert await csr.read(CSR_SCRATCH) == 0xDDAA7744, "zero strobe wrote"
+
+    await csr.write(CSR_XP, 0x00000000)
+    await csr.write(CSR_XP, 0x00000034, strb=0x1)
+    assert await csr.read(CSR_XP) == 0x34
+    await csr.write(CSR_XP, 0x0000AB00, strb=0x2)
+    assert await csr.read(CSR_XP) == 0xFFFFAB34, "XP partial strobe / sign extend"
+
+    await csr.write(CSR_COS, 0x00000000)
+    await csr.write(CSR_COS, 0x00000034, strb=0x1)
+    await csr.write(CSR_COS, 0x00001200, strb=0x2)
+    await csr.write(CSR_COS, 0x00AB0000, strb=0x4)
+    assert await csr.read(CSR_COS) == 0xFFAB1234, "COS partial strobe / sign extend"
+
+    # Datapath-control outputs.
+    await csr.write(CSR_CTRL, 0x00000019)  # enable=1, N_pw=3
+    assert int(dut.csr_enable.value) == 1
+    assert int(dut.csr_n_pw.value) == 3
+    await csr.write(CSR_GAIN, 0x0000002A)  # shift 10, debug x2
+    assert int(dut.csr_gain_shift.value) == 10
+    assert int(dut.csr_debug_x2.value) == 1
+
+    # GO pulses: only byte 0 can trigger.
+    before = list(rig.mon.go)
+    await csr.write(CSR_F2S0_GO, 1)
+    await csr.write(CSR_F2S1_GO, 1)
+    await csr.write(CSR_F2S2_GO, 1)
+    await csr.write(CSR_F2S0_GO, 1, strb=0x2)
+    await tick(dut)
+    assert rig.mon.go == [before[0] + 1, before[1] + 1, before[2] + 1], (
+        f"GO pulse counts {rig.mon.go}, expected {before} plus one each"
+    )
+
+    # APOD_WR carries lane/index in the same word as the trigger; the shadow
+    # port must see the live WDATA, not the previous register.
+    await csr.write(CSR_APOD_DATA, 0xBEEF)
+    await csr.write(CSR_APOD_WR, 0x8000 | (0x2A << 4) | 0x5)
+    await tick(dut)
+    assert rig.mon.apod[-1] == (5, 0x2A, 0xBEEF), f"APOD shadow {rig.mon.apod[-1]}"
+
+    # GEOM_WE triggers the registered row/sel/data.
+    await csr.write(CSR_GEOM_ROW, 123)
+    await csr.write(CSR_GEOM_SEL, 2)
+    await csr.write(CSR_GEOM_DATA, 0xDEADBEEF)
+    await csr.write(CSR_GEOM_WE, 1)
+    await tick(dut)
+    assert rig.mon.geom[-1] == (123, 2, 0xDEADBEEF), f"GEOM shadow {rig.mon.geom[-1]}"
+
+
+async def check_csr_w1c(rig: Rig) -> None:
+    dut = rig.dut
+    csr = rig.csr
+
+    # Clear any bits left by the register sweep.
+    await csr.write(CSR_STATUS, 0x3F, strb=0x1)
+    await tick(dut)
+    assert int(dut.csr_irq0.value) == 0
+
+    # FRAME_DONE is a one-cycle event; the status bit must latch it.
+    dut.csr_frame_done.value = 1
+    await tick(dut)
+    dut.csr_frame_done.value = 0
+    await tick(dut)
+    await tick(dut)
+    assert (await csr.read(CSR_STATUS)) & 0x01, "FRAME_DONE did not latch"
+    assert int(dut.csr_irq0.value) == 1, "irq0 did not assert"
+
+    # Level-sensitive hold: no edge, no handler, still high 50 clocks later.
+    for _ in range(50):
+        await tick(dut)
+        assert int(dut.csr_irq0.value) == 1, "irq0 dropped without W1C"
+
+    # A W1C store that does not cover byte 0 must not acknowledge.
+    await csr.write(CSR_STATUS, 0x00000001, strb=0x2)
+    await tick(dut)
+    assert (await csr.read(CSR_STATUS)) & 0x01, "byte-1 strobe cleared bit 0"
+    assert int(dut.csr_irq0.value) == 1
+
+    # The byte-0 W1C clears it.
+    await csr.write(CSR_STATUS, 0x00000001, strb=0x1)
+    await tick(dut)
+    await tick(dut)
+    assert ((await csr.read(CSR_STATUS)) & 0x01) == 0
+    assert int(dut.csr_irq0.value) == 0, "irq0 did not drop after W1C"
+
+    # A different bit does not disturb bit 0, and an event wins over a
+    # coincident clear of the other bit.
+    dut.csr_f2s0_done.value = 1
+    await tick(dut)
+    dut.csr_f2s0_done.value = 0
+    await tick(dut)
+    assert (await csr.read(CSR_STATUS)) & 0x04, "F2S0_DONE did not latch"
+    assert int(dut.csr_irq0.value) == 0, "F2S0_DONE must not raise irq0"
+    await csr.write(CSR_STATUS, 0x00000004, strb=0x1)
+    await tick(dut)
+    assert ((await csr.read(CSR_STATUS)) & 0x04) == 0
+
+    # ERROR bit and a full clear.
+    dut.csr_any_err.value = 1
+    dut.csr_frame_done.value = 1
+    await tick(dut)
+    dut.csr_any_err.value = 0
+    dut.csr_frame_done.value = 0
+    await tick(dut)
+    status = await csr.read(CSR_STATUS)
+    assert (status & 0x21) == 0x21, f"ERROR/FRAME_DONE latching {status:#x}"
+    assert int(dut.csr_irq0.value) == 1
+    await csr.write(CSR_STATUS, 0xFF, strb=0x1)
+    await tick(dut)
+    assert ((await csr.read(CSR_STATUS)) & 0x3F) == 0
+    assert int(dut.csr_irq0.value) == 0
+
+
+async def check_csr_random(rig: Rig) -> None:
+    """Out-of-order AW/W, random byte strobes and random IDs, against a model."""
+    csr = rig.csr
+    rng = random.Random(0x5EED)
+    offsets = [CSR_SCRATCH, CSR_F2S0_BASE, CSR_XP, CSR_COS]
+    model = {offset: 0 for offset in offsets}
+
+    for _ in range(40):
+        offset = rng.choice(offsets)
+        data = rng.getrandbits(32)
+        strb = rng.getrandbits(4)
+        ident = rng.getrandbits(12)
+        w_first = rng.random() < 0.5
+        aw_delay = rng.randrange(0, 5)
+        w_delay = rng.randrange(0, 5)
+        await csr.write(offset, data, strb=strb, ident=ident,
+                        w_first=w_first, aw_delay=aw_delay, w_delay=w_delay)
+        model[offset] = byte_merge(model[offset], data, strb)
+        got = await csr.read(offset, ident=rng.getrandbits(12))
+        if offset == CSR_XP:
+            want = sign_extend(model[offset] & 0xFFFF, 16)
+        elif offset == CSR_COS:
+            want = sign_extend(model[offset] & 0xFFFFFF, 24)
+        else:
+            want = model[offset]
+        assert got == want, (
+            f"random CSR {offset:#05x}: read {got:#010x}, want {want:#010x} "
+            f"(strb={strb:x})"
+        )
+
+
+# ------------------------------------------------------------- read DMA tests
+def check_ar_shape(events: list[dict], expected: list[tuple[int, int]]) -> None:
+    ars = [(event["addr"], event["length"]) for event in events if event["kind"] == "AR"]
+    assert ars == expected, f"AR sequence\n  got  {ars}\n  want {expected}"
+
+
+async def read_run(rig: Rig, base: int, n_rows: int, row_min: int, row_max: int,
+                   max_cycles: int) -> list[int]:
+    dut = rig.dut
+    dut.rd_base.value = base
+    dut.rd_n_rows.value = n_rows
+    dut.rd_row_min.value = row_min
+    dut.rd_row_max.value = row_max
+    dut.rd_start.value = 1
+    await tick(dut)
+    dut.rd_start.value = 0
+
+    collector = cocotb.start_soon(collect_stream(dut, n_rows * 32, max_cycles))
+    await wait_signal(dut, dut.rd_done, max_cycles, "read DMA done")
+    beats = await with_timeout(collector, 20, "ms")
+    return beats
+
+
+@cocotb.test()
+async def csr_offsets_directed(dut) -> None:
+    """All CSR offsets, byte WSTRB, shadow pulses and datapath-control outputs."""
+    rig = Rig(dut, seed=1)
+    await rig.start()
+    try:
+        await check_csr_offsets(rig)
+    finally:
+        rig.check()
+        rig.stop()
+
+
+@cocotb.test()
+async def csr_out_of_order_randomised(dut) -> None:
+    """AW/W in either order, random strobes/IDs, merged values against a model."""
+    rig = Rig(dut, seed=2)
+    await rig.start()
+    try:
+        await check_csr_random(rig)
+    finally:
+        rig.check()
+        rig.stop()
+
+
+@cocotb.test()
+async def csr_w1c_irq_hold_clear(dut) -> None:
+    """W1C status and the level-sensitive irq0 line."""
+    rig = Rig(dut, seed=3)
+    await rig.start()
+    try:
+        await check_csr_w1c(rig)
+    finally:
+        rig.check()
+        rig.stop()
+
+
+@cocotb.test()
+async def read_directed_two_bursts(dut) -> None:
+    """4 KB-aligned base: exactly two 16-beat bursts per 256 B depth row."""
+    rig = Rig(dut, seed=4)
+    await rig.start()
+    try:
+        base = 0x1000
+        beats = await read_run(rig, base, n_rows=2, row_min=0, row_max=0,
+                               max_cycles=20000)
+        check_ar_shape(rig.rd.events, [
+            (0x1000, 15), (0x1080, 15),
+            (0x1100, 15), (0x1180, 15),
+        ])
+        expected = []
+        for row in range(2):
+            expected += rig.rd.expected_words(base + 256 * row, 32)
+        assert beats == expected, "read data mismatch"
+
+        assert int(dut.rd_write_k.value) == 1
+        assert int(dut.rd_k_valid.value) == 1
+        assert int(dut.rd_row_ready.value) == 1  # write_k=1 >= floor(0)+1
+        assert int(dut.rd_busy.value) == 0
+        assert int(dut.rd_err.value) == 0
+        assert int(dut.rd_wm_err.value) == 0
+
+        # A sub-8-byte base is not a legal 64-bit AXI beat: reject it without
+        # putting a misaligned AR on the bus.
+        ar_before = sum(1 for event in rig.rd.events if event["kind"] == "AR")
+        dut.rd_base.value = 0x9001
+        dut.rd_n_rows.value = 1
+        dut.rd_row_min.value = 0
+        dut.rd_row_max.value = 0
+        dut.rd_start.value = 1
+        await tick(dut)
+        dut.rd_start.value = 0
+        await wait_signal(dut, dut.rd_done, 2000, "unaligned read reject")
+        assert int(dut.rd_err.value) == 1
+        assert sum(1 for event in rig.rd.events if event["kind"] == "AR") == ar_before
+    finally:
+        rig.check()
+        rig.stop()
+
+
+@cocotb.test()
+async def read_unaligned_crosses_4k(dut) -> None:
+    """8-byte-aligned base below a 4 KB boundary: short/16/short bursts."""
+    rig = Rig(dut, seed=5)
+    await rig.start()
+    try:
+        base = 0x1FF8
+        beats = await read_run(rig, base, n_rows=2, row_min=0, row_max=0,
+                               max_cycles=20000)
+        check_ar_shape(rig.rd.events, [
+            (0x1FF8, 0),
+            (0x2000, 15), (0x2080, 14),
+            (0x20F8, 15),
+            (0x2178, 15),
+        ])
+        expected = []
+        for row in range(2):
+            expected += rig.rd.expected_words(base + 256 * row, 32)
+        assert beats == expected, "unaligned read data mismatch"
+        assert int(dut.rd_err.value) == 0
+        assert int(dut.rd_wm_err.value) == 0
+    finally:
+        rig.check()
+        rig.stop()
+
+
+@cocotb.test()
+async def read_watermark_backpressure(dut) -> None:
+    """512 rows fill, the reader parks, and row_min releases the rest."""
+    rig = Rig(dut, seed=6)
+    await rig.start()
+    try:
+        n_rows = 520
+        base = 0x3000
+        dut.rd_base.value = base
+        dut.rd_n_rows.value = n_rows
+        dut.rd_row_min.value = 0      # floor(0) + 511 = 511
+        dut.rd_row_max.value = 0
+        dut.rd_start.value = 1
+        await tick(dut)
+        dut.rd_start.value = 0
+
+        collector = cocotb.start_soon(
+            collect_stream(dut, n_rows * 32, max_cycles=120000))
+
+        # 520 rows at two 16-beat bursts: park at write_k=511, row 512.
+        await wait_signal(dut, dut.rd_wm_block, 80000, "watermark park")
+        assert int(dut.rd_write_k.value) == 511, (
+            f"parked at write_k={int(dut.rd_write_k.value)}, expected 511")
+        ar_count = sum(1 for event in rig.rd.events if event["kind"] == "AR")
+        assert ar_count == 512 * 2, f"{ar_count} ARs, expected 1024"
+
+        # Hold for 100 clocks: no new AR, no movement.
+        for _ in range(100):
+            await tick(dut)
+        assert int(dut.rd_wm_block.value) == 1
+        assert int(dut.rd_write_k.value) == 511
+        assert sum(1 for event in rig.rd.events if event["kind"] == "AR") == ar_count
+        assert all(event["addr"] < base + 512 * 256
+                   for event in rig.rd.events if event["kind"] == "AR")
+
+        # floor(20) + 511 = 531 releases rows 512..519. row_min is UQ12.6.
+        dut.rd_row_min.value = 20 << 6
+        await wait_signal(dut, dut.rd_done, 40000, "read finish after release")
+        beats = await with_timeout(collector, 20, "ms")
+        assert len(beats) == n_rows * 32
+        assert int(dut.rd_write_k.value) == n_rows - 1
+        assert int(dut.rd_wm_err.value) == 0
+        assert int(dut.rd_err.value) == 0
+        assert int(dut.rd_row_ready.value) == 1
+        assert any(event["addr"] >= base + 512 * 256
+                   for event in rig.rd.events if event["kind"] == "AR")
+    finally:
+        rig.check()
+        rig.stop()
+
+
+@cocotb.test()
+async def read_randomised(dut) -> None:
+    """Random bases across 4 KB boundaries, random lengths, randomised stalls."""
+    rig = Rig(dut, seed=7)
+    rng = random.Random(0xB0A2D)
+    await rig.start()
+    try:
+        for run in range(3):
+            base = (rng.randrange(0x8000, 0xC000) & ~7)
+            n_rows = rng.randrange(1, 6)
+            row_max = rng.randrange(0, max(1, n_rows - 1))
+            beats = await read_run(rig, base, n_rows, row_min=0, row_max=row_max,
+                                   max_cycles=20000)
+            expected = []
+            for row in range(n_rows):
+                expected += rig.rd.expected_words(base + 256 * row, 32)
+            assert beats == expected, f"random read run {run} data mismatch"
+            assert int(dut.rd_err.value) == 0
+            assert int(dut.rd_wm_err.value) == 0
+            assert int(dut.rd_write_k.value) == n_rows - 1
+            assert int(dut.rd_row_ready.value) == int(n_rows - 1 >= row_max + 1)
+            await tick(dut)
+    finally:
+        rig.check()
+        rig.stop()
+
+
+@cocotb.test()
+async def read_watermark_bounds(dut) -> None:
+    """The lower side gates row_ready; a window wider than 510 flags wm_err."""
+    rig = Rig(dut, seed=12)
+    await rig.start()
+    try:
+        # row_max floor 5 -> need 6; ten rows leave write_k = 9, so ready.
+        beats = await read_run(rig, 0x9000, n_rows=10, row_min=0,
+                               row_max=5 << 6, max_cycles=20000)
+        assert beats == sum((rig.rd.expected_words(0x9000 + 256 * r, 32)
+                             for r in range(10)), [])
+        assert int(dut.rd_row_ready.value) == 1
+        assert int(dut.rd_wm_err.value) == 0
+
+        # row_max floor 20 -> need 21; ten rows leave write_k = 9, not ready.
+        await read_run(rig, 0xA000, n_rows=10, row_min=0,
+                       row_max=20 << 6, max_cycles=20000)
+        assert int(dut.rd_row_ready.value) == 0
+        assert int(dut.rd_wm_err.value) == 0
+
+        # A row whose span exceeds 510 samples cannot fit the ring: the
+        # lower side (601) is above the upper side (511).
+        beats = await read_run(rig, 0xB000, n_rows=2, row_min=0,
+                               row_max=600 << 6, max_cycles=20000)
+        assert beats == sum((rig.rd.expected_words(0xB000 + 256 * r, 32)
+                             for r in range(2)), [])
+        assert int(dut.rd_wm_err.value) == 1, "span > 510 not flagged"
+        assert int(dut.rd_row_ready.value) == 0
+        assert int(dut.rd_err.value) == 0
+    finally:
+        rig.check()
+        rig.stop()
+
+
+# ------------------------------------------------------------ write DMA tests
+async def feed_stream(dut, payload: bytes, chunks: list[int]) -> None:
+    """Feed a byte stream through din/din_bytes, one handshake per word."""
+    offset = 0
+    index = 0
+    while offset < len(payload):
+        count = min(chunks[index % len(chunks)], len(payload) - offset)
+        word = int.from_bytes(payload[offset:offset + count].ljust(8, b"\0"), "little")
+        dut.wr_din.value = word
+        dut.wr_din_bytes.value = count
+        dut.wr_din_valid.value = 1
+        for _ in range(5000):
+            ready = int(dut.wr_din_ready.value)
+            await tick(dut)
+            if ready:
+                break
+        else:
+            raise AssertionError(f"din stalled at byte {offset}")
+        dut.wr_din_valid.value = 0
+        offset += count
+        index += 1
+
+
+async def start_write(dut, is_pixel: int, base: int, n_bytes: int) -> None:
+    dut.wr_is_pixel.value = is_pixel
+    dut.wr_base.value = base
+    dut.wr_n_bytes.value = n_bytes
+    dut.wr_start.value = 1
+    await tick(dut)
+    dut.wr_start.value = 0
+
+
+async def write_run(rig: Rig, is_pixel: int, base: int, payload: bytes,
+                    chunks: list[int], max_cycles: int = 30000) -> None:
+    dut = rig.dut
+    await start_write(dut, is_pixel, base, len(payload))
+    await feed_stream(dut, payload, chunks)
+    if is_pixel:
+        await wait_signal(dut, dut.wr_frame_done, max_cycles, "frame_done")
+    else:
+        await wait_signal(dut, dut.wr_done, max_cycles, "acc done")
+    # Let the final registers settle.
+    for _ in range(3):
+        await tick(dut)
+
+
+def check_guard(bfm: Axi3SlaveBFM, base: int, length: int,
+                before: int = 4, after: int = 8) -> None:
+    for addr in range(base - before, base):
+        assert bfm.mem_byte(addr) == (addr * 37 + 0x5A) & 0xFF, (
+            f"guard byte {addr:#x} was overwritten")
+    for addr in range(base + length, base + length + after):
+        assert bfm.mem_byte(addr) == (addr * 37 + 0x5A) & 0xFF, (
+            f"guard byte {addr:#x} was overwritten")
+
+
+def check_memory(bfm: Axi3SlaveBFM, base: int, payload: bytes) -> None:
+    got = bfm.read_bytes(base, len(payload))
+    assert got == payload, (
+        f"memory mismatch at {base:#x}: "
+        f"first difference byte {next(i for i,(a,b) in enumerate(zip(got,payload)) if a != b)}"
+    )
+
+
+@cocotb.test()
+async def write_directed_acc_and_pixel(dut) -> None:
+    """Directed ACC (128 B, one 16-beat burst) and unaligned pixel (3 beats)."""
+    rig = Rig(dut, seed=8)
+    await rig.start()
+    try:
+        rng = random.Random(0xACC)
+        acc = bytes(rng.randrange(256) for _ in range(128))
+        acc_base = 0x4000
+        await write_run(rig, is_pixel=0, base=acc_base, payload=acc, chunks=[8])
+        check_memory(rig.wr, acc_base, acc)
+        check_guard(rig.wr, acc_base, len(acc))
+        assert int(dut.wr_err.value) == 0
+        assert int(dut.wr_acc_drained.value) == 1
+        assert rig.mon.frame_times == [], "frame_done on an ACC run"
+
+        aws = [(event["addr"], event["length"])
+               for event in rig.wr.events if event["kind"] == "AW"]
+        assert aws == [(acc_base, 15)], f"ACC AWs {aws}"
+        assert sum(1 for event in rig.wr.events if event["kind"] == "B") == 1
+
+        pixel = bytes(rng.randrange(256) for _ in range(20))
+        pix_base = 0x5003
+        await write_run(rig, is_pixel=1, base=pix_base, payload=pixel,
+                        chunks=[8, 8, 4])
+        check_memory(rig.wr, pix_base, pixel)
+        check_guard(rig.wr, pix_base, len(pixel), before=3, after=8)
+        assert int(dut.wr_err.value) == 0
+        assert len(rig.mon.frame_times) == 1, "frame_done not pulsed exactly once"
+
+        aws = [(event["addr"], event["length"])
+               for event in rig.wr.events if event["kind"] == "AW"]
+        assert aws[-1] == (0x5000, 2), f"pixel AW {aws[-1]}, expected (0x5000, 2)"
+    finally:
+        rig.check()
+        rig.stop()
+
+
+@cocotb.test()
+async def write_unaligned_crosses_4k(dut) -> None:
+    """AWADDR below 4 KB with a WSTRB hole, then 16-beat bursts across the page."""
+    rig = Rig(dut, seed=9)
+    rng = random.Random(0x4C4)
+    await rig.start()
+    try:
+        base = 0x4FF3
+        payload = bytes(rng.randrange(256) for _ in range(300))
+        chunks = [1, 3, 8, 5, 2, 7, 4]
+        await write_run(rig, is_pixel=1, base=base, payload=payload, chunks=chunks)
+        check_memory(rig.wr, base, payload)
+        check_guard(rig.wr, base, len(payload), before=3, after=8)
+        assert int(dut.wr_err.value) == 0
+
+        aws = [(event["addr"], event["length"])
+               for event in rig.wr.events if event["kind"] == "AW"]
+        # offset 3, 300 bytes: 2 beats at 0x4FF0, 16+16+4 beats after 0x5000.
+        assert aws == [(0x4FF0, 1), (0x5000, 15), (0x5080, 15), (0x5100, 3)], (
+            f"unaligned AW sequence {aws}"
+        )
+        for event in rig.wr.events:
+            if event["kind"] == "AW":
+                span = (event["length"] + 1) * 8
+                assert (event["addr"] & 0xFFF) + span <= 0x1000
+    finally:
+        rig.check()
+        rig.stop()
+
+
+@cocotb.test()
+async def write_randomised(dut) -> None:
+    """Random byte-aligned bases, lengths, chunking and streams."""
+    rig = Rig(dut, seed=10)
+    rng = random.Random(0xD0D0)
+    await rig.start()
+    try:
+        for run in range(5):
+            is_pixel = rng.randrange(2)
+            # One 8 KB slot per run so the guard regions cannot overlap.
+            base = 0x8000 + run * 0x2000 + rng.randrange(0, 0x800)
+            base = (base & ~0x7) + rng.randrange(0, 8)  # any byte alignment
+            length = rng.randrange(1, 401)
+            payload = bytes(rng.randrange(256) for _ in range(length))
+            chunks = [rng.randrange(1, 9) for _ in range(5)]
+            await write_run(rig, is_pixel, base, payload, chunks)
+            check_memory(rig.wr, base, payload)
+            check_guard(rig.wr, base, length)
+        assert int(dut.wr_err.value) == 0
+        assert len(rig.mon.frame_times) >= 1
+    finally:
+        rig.check()
+        rig.stop()
+
+
+@cocotb.test()
+async def write_acc_angle_barrier(dut) -> None:
+    """A queued second ACC angle may not issue AW before angle 1's final BRESP."""
+    rig = Rig(dut, seed=13)
+    rig.wr.max_b_delay = 14
+    rng = random.Random(0xA66E)
+    await rig.start()
+    try:
+        base1 = 0x6600
+        payload1 = bytes(rng.randrange(256) for _ in range(256))  # two bursts
+        await start_write(dut, is_pixel=0, base=base1, n_bytes=len(payload1))
+
+        split = len(payload1) - 8
+        await feed_stream(dut, payload1[:split], [8])
+
+        base2 = 0x6800
+        payload2 = bytes(rng.randrange(256) for _ in range(64))
+        dut.wr_is_pixel.value = 0
+        dut.wr_base.value = base2
+        dut.wr_n_bytes.value = len(payload2)
+        dut.wr_start.value = 1
+        await tick(dut)
+        dut.wr_start.value = 0
+
+        await feed_stream(dut, payload1[split:], [8])
+        await feed_stream(dut, payload2, [8])
+
+        # The first done pulse can fire while payload2 is still being fed, so
+        # count pulses rather than starting a wait after the feed returns.
+        for _ in range(30000):
+            await tick(dut)
+            if len(rig.mon.done_times) >= 2:
+                break
+        else:
+            raise AssertionError("timeout waiting for two ACC angle done pulses")
+
+        angle1_b = [event for event in rig.wr.events
+                    if event["kind"] == "B" and event["addr"] < base2]
+        angle2_aw = [event for event in rig.wr.events
+                     if event["kind"] == "AW" and event["addr"] == base2]
+        assert len(angle1_b) == 2, f"{len(angle1_b)} angle-1 B responses"
+        assert angle2_aw, "no angle-2 AW"
+        assert angle2_aw[0]["t"] > angle1_b[-1]["t"], (
+            f"angle-2 AW at {angle2_aw[0]['t']} ns before angle-1 final B at "
+            f"{angle1_b[-1]['t']} ns"
+        )
+        assert len(rig.mon.done_times) == 2
+        assert rig.mon.frame_times == []
+        assert int(dut.wr_err.value) == 0
+        check_memory(rig.wr, base1, payload1)
+        check_memory(rig.wr, base2, payload2)
+    finally:
+        rig.check()
+        rig.stop()
+
+
+@cocotb.test()
+async def write_barrier_and_frame_done(dut) -> None:
+    """Queued pixel command may not start before the final ACC BRESP.
+
+    The write SDRAM BFM is given a long BRESP latency so the final ACC burst is
+    deliberately still in flight when the pixel doorbell is queued. The same
+    test gates an F2S_1 read on ``acc_drained`` and checks, on the independent
+    read bus, that its first AR is after the final ACC B.
+    """
+    rig = Rig(dut, seed=11)
+    rig.wr.max_b_delay = 14
+    rng = random.Random(0xBA22)
+    await rig.start()
+    try:
+        acc_base = 0x6000
+        acc = bytes(rng.randrange(256) for _ in range(512))  # four 128 B bursts
+        await start_write(dut, is_pixel=0, base=acc_base, n_bytes=len(acc))
+
+        # Feed all but the last word, then queue the pixel run while the ACC
+        # run is still in flight (the command latch holds it).
+        split = len(acc) - 8
+        await feed_stream(dut, acc[:split], [8])
+        assert int(dut.wr_acc_drained.value) == 0, "acc_drained high mid-run"
+
+        pix_base = 0x6200
+        pix = bytes(rng.randrange(256) for _ in range(64))
+        dut.wr_is_pixel.value = 1
+        dut.wr_base.value = pix_base
+        dut.wr_n_bytes.value = len(pix)
+        dut.wr_start.value = 1
+        await tick(dut)
+        dut.wr_start.value = 0
+
+        # The final ACC word commits the fourth burst while the pixel command
+        # is already pending behind the drained-BVALID barrier.
+        await feed_stream(dut, acc[split:], [8])
+
+        # Start a read only when the DUT says the ACC path is drained.
+        async def gated_read():
+            while int(dut.wr_acc_drained.value) == 0:
+                await tick(dut)
+            dut.rd_base.value = 0x7000
+            dut.rd_n_rows.value = 1
+            dut.rd_row_min.value = 0
+            dut.rd_row_max.value = 0
+            dut.rd_start.value = 1
+            await tick(dut)
+            dut.rd_start.value = 0
+
+        read_collector = cocotb.start_soon(
+            collect_stream(dut, 32, max_cycles=20000))
+        gate = cocotb.start_soon(gated_read())
+
+        # Pixel data only becomes acceptable once the pixel run starts.
+        await feed_stream(dut, pix, [8])
+        await with_timeout(gate, 10, "ms")
+        await wait_signal(dut, dut.wr_frame_done, 30000, "pixel frame_done")
+        await wait_signal(dut, dut.rd_done, 20000, "gated read done")
+        await with_timeout(read_collector, 10, "ms")
+
+        acc_b = [event for event in rig.wr.events
+                 if event["kind"] == "B" and event["addr"] < 0x6200]
+        pixel_aw = [event for event in rig.wr.events
+                    if event["kind"] == "AW" and event["addr"] == pix_base]
+        assert len(acc_b) == 4, f"{len(acc_b)} ACC B responses, expected 4"
+        assert pixel_aw, "no pixel AW"
+        assert pixel_aw[0]["t"] > acc_b[-1]["t"], (
+            f"pixel AW at {pixel_aw[0]['t']} ns started before final ACC B at "
+            f"{acc_b[-1]['t']} ns"
+        )
+
+        rd_ar = [event for event in rig.rd.events if event["kind"] == "AR"]
+        assert rd_ar, "gated read never issued an AR"
+        assert rd_ar[0]["t"] > acc_b[-1]["t"], (
+            f"F2S_1 AR at {rd_ar[0]['t']} ns before final ACC B at "
+            f"{acc_b[-1]['t']} ns"
+        )
+
+        # frame_done is registered from the final pixel BRESP, not WLAST.
+        pix_b = [event for event in rig.wr.events
+                 if event["kind"] == "B" and event["addr"] >= 0x6200]
+        pix_bvalid = [event for event in rig.wr.events
+                      if event["kind"] == "BVALID" and event["addr"] >= 0x6200]
+        pix_wlast = [event for event in rig.wr.events if event["kind"] == "WLAST"][-1]
+        assert len(pix_b) == 1
+        assert pix_bvalid, "no pixel BVALID event"
+        assert len(rig.mon.frame_times) == 1
+        assert rig.mon.frame_times[0] >= pix_b[0]["t"], (
+            f"frame_done at {rig.mon.frame_times[0]} ns, pixel B at {pix_b[0]['t']} ns"
+        )
+        assert rig.mon.frame_times[0] > pix_bvalid[-1]["t"], (
+            f"frame_done at {rig.mon.frame_times[0]} ns was not after BVALID at "
+            f"{pix_bvalid[-1]['t']} ns"
+        )
+        assert pix_wlast and rig.mon.frame_times[0] > pix_wlast["t"], (
+            "frame_done must not be derived from WLAST"
+        )
+        assert rig.mon.done_times, "no done pulse"
+        assert len(rig.mon.done_times) == 2, f"{rig.mon.done_times} done pulses"
+        assert rig.mon.done_times[0] >= acc_b[-1]["t"], (
+            f"ACC done at {rig.mon.done_times[0]} ns before its final B at "
+            f"{acc_b[-1]['t']} ns"
+        )
+        assert rig.mon.done_times[1] >= pix_b[0]["t"]
+        assert int(dut.wr_err.value) == 0
+        check_memory(rig.wr, acc_base, acc)
+        check_memory(rig.wr, pix_base, pix)
+    finally:
+        rig.check()
+        rig.stop()
