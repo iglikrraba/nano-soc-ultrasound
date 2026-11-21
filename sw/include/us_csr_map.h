@@ -178,7 +178,8 @@
 #define US_CTRL_ENABLE          (1u << 0)   /* release datapath                */
 #define US_CTRL_SOFT_RESET      (1u << 1)   /* self-clearing                   */
 #define US_CTRL_IRQ_GLOBAL_EN   (1u << 2)   /* master IRQ enable               */
-#define US_CTRL_SINGLE_SHOT     (1u << 3)   /* one frame then halt             */
+#define US_CTRL_SINGLE_SHOT     (1u << 3)   /* one frame then halt; a CONTROL  */
+					    /* write re-arms exactly one frame  */
 
 /* STATUS bits */
 #define US_STATUS_BUSY          (1u << 0)

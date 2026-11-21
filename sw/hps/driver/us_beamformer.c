@@ -146,6 +146,44 @@ static void us_bf_program_pools(struct us_bf *bf, u32 bank)
 	us_bf_wr(bf, US_CSR_PIXEL_POOL, (u32)pix);
 }
 
+/*
+ * Publish the next frame's bank pair and log reference, then arm the frame.
+ *
+ * The order is the whole point. The fabric latches RF/ACC/PIX and LOG_REF_PEAK at
+ * frame start, so the arm must be the *last* write; `wmb()` keeps the posted MMIO
+ * stores in program order on the device side before the CONTROL write. And the
+ * stream runs SINGLE_SHOT, so after FRAME_DONE the fabric halts instead of
+ * free-running into frame N+1: it cannot start a frame until this CONTROL write
+ * arrives, so it can never latch a bank the driver has not finished setting up
+ * (ADR-0003 2.1).
+ *
+ * Before this was explicit, a free-running sequencer could sample the previous
+ * RF_POOL/PIXEL_POOL (and the previous LOG_REF_PEAK) while the handler was still
+ * writing them, which is a torn bank pair on the very first frame after the
+ * flip.
+ *
+ * Caller holds bf->lock (hard IRQ) or bf->ioctl_lock (START).
+ */
+static void us_bf_arm_frame(struct us_bf *bf)
+{
+	u32 ctrl = US_CTRL_ENABLE | US_CTRL_IRQ_GLOBAL_EN | US_CTRL_SINGLE_SHOT;
+
+	us_bf_program_pools(bf, bf->next_bank);
+
+	/* 1-frame lagged peak: the frame just written was compressed against the
+	 * previous value; latch its peak for the next one. PIXEL_POOL stays 192 KiB
+	 * uint8 and there is no second DDR3 pass (ADR-0003 amendment). */
+	if (auto_peak) {
+		u32 peak = us_bf_rd(bf, US_CSR_FRAME_PEAK_ENV);
+
+		if (peak != 0u)
+			us_bf_wr(bf, US_CSR_LOG_REF_PEAK, peak);
+	}
+
+	wmb();
+	us_bf_wr(bf, US_CSR_CONTROL, ctrl);
+}
+
 /* ------------------------------------------------------------------------- */
 /* Interrupt                                                                 */
 /* ------------------------------------------------------------------------- */
@@ -211,20 +249,12 @@ static irqreturn_t us_bf_irq(int irq, void *data)
 	bf->frame.drops = bf->drops;
 	bf->frame.timestamp_ns = now;
 	/* The frame that just completed lives in bank (FRAME_SEQ & 1). Flip the
-	 * pair so the next frame uses the other bank; the write is atomic with
-	 * respect to the frame boundary because the fabric latches at start. */
+	 * pair and re-arm: the pool/peak writes and the CONTROL write that starts
+	 * frame N+1 are one ordered sequence, so a free-running sequencer can
+	 * never sample a stale bank (ADR-0003 2.1). */
 	if (frame_done) {
 		bf->next_bank ^= 1u;
-		us_bf_program_pools(bf, bf->next_bank);
-	}
-	/* 1-frame lagged peak: the frame just written was compressed against the
-	 * previous value; latch its peak for the next one. PIXEL_POOL stays 192 KiB
-	 * uint8 and there is no second DDR3 pass (ADR-0003 amendment). */
-	if (auto_peak) {
-		u32 peak = us_bf_rd(bf, US_CSR_FRAME_PEAK_ENV);
-
-		if (peak != 0u)
-			us_bf_wr(bf, US_CSR_LOG_REF_PEAK, peak);
+		us_bf_arm_frame(bf);
 	}
 	bf->last_irq_ns = now;
 	bf->irq_count++;
@@ -526,27 +556,21 @@ static long us_bf_ioctl(struct file *filp, unsigned int cmd, unsigned long arg)
 		break;
 
 	case US_IOCTL_START:
-	case US_IOCTL_STOP: {
-		u32 ctrl;
-
+	case US_IOCTL_STOP:
 		mutex_lock(&bf->ioctl_lock);
-		ctrl = us_bf_rd(bf, US_CSR_CONTROL);
 		if (cmd == US_IOCTL_START) {
 			/* A START is a fresh sequence: frame 0 uses RF_A/PIX_A.
-			 * Program the pools before releasing the datapath, so
-			 * the first frame cannot latch a stale base. */
+			 * Arm through the same ordered path the IRQ uses, so the
+			 * first frame cannot latch a stale base either. */
 			bf->next_bank = 0u;
-			us_bf_program_pools(bf, bf->next_bank);
-			ctrl |= US_CTRL_ENABLE | US_CTRL_IRQ_GLOBAL_EN;
 			bf->started = true;
+			us_bf_arm_frame(bf);
 		} else {
-			ctrl &= ~(US_CTRL_ENABLE | US_CTRL_IRQ_GLOBAL_EN);
 			bf->started = false;
+			us_bf_wr(bf, US_CSR_CONTROL, 0u);
 		}
-		us_bf_wr(bf, US_CSR_CONTROL, ctrl);
 		mutex_unlock(&bf->ioctl_lock);
 		break;
-	}
 
 	default:
 		return -ENOTTY;
@@ -703,6 +727,7 @@ static int us_bf_probe(struct platform_device *pdev)
 {
 	struct us_bf *bf;
 	phys_addr_t pool_base;
+	u32 version;
 	int ret;
 
 	_Static_assert(US_POOL_ACC_OFFSET == US_POOL_RF_B_OFFSET +
@@ -733,6 +758,20 @@ static int us_bf_probe(struct platform_device *pdev)
 	bf->csr = devm_platform_ioremap_resource(pdev, 0);
 	if (IS_ERR(bf->csr))
 		return PTR_ERR(bf->csr);
+
+	/* Major-version gate. The CSR map is frozen within a major version
+	 * (ADR-0003 1); a different major means the offsets this driver compiled
+	 * against do not describe the fabric in front of it, so refuse the probe
+	 * instead of reading and writing whatever happens to sit at those
+	 * addresses. In particular a version-1 fabric takes Q1.15 ANGLE_TABLE and
+	 * would silently produce a wrong image with version-2 Q2.21 coefficients. */
+	version = us_bf_rd(bf, US_CSR_VERSION);
+	if ((version >> 16) != (US_CSR_VERSION_VALUE >> 16)) {
+		dev_err(bf->dev,
+			"unsupported CSR version 0x%06x (driver needs major %u)\n",
+			version, US_CSR_VERSION_VALUE >> 16);
+		return -ENODEV;
+	}
 
 	/* Sanity: the fabric must report the geometry this driver was compiled
 	 * for. A mismatch here is an address-map or record-slice error, not a
