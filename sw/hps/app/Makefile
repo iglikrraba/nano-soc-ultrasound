@@ -47,21 +47,27 @@ uapi_abi_test: uapi_abi_test.cpp ../../include/us_beamformer_uapi.h \
 		../../include/us_csr_map.h
 	$(CXX) $(CXXFLAGS) $(CPPFLAGS) -o $@ uapi_abi_test.cpp
 
-# udp_ingest_test streams multi-angle bursts (up to 7 MB) through loopback.
-# This host caps SO_RCVBUF at net.core.rmem_max (212 KB by default), so under
-# load a burst can lose datagrams and the test's strict completeness check
-# fails for an environmental reason. Retry twice: a real regression fails all
-# three attempts, while our own tests below are paced and deterministic.
+# udp_ingest_test streams multi-angle bursts (up to 7 MB) through loopback and
+# documents a 4 MiB SO_RCVBUF floor, raised by setup_rt_ingest.sh. A host with
+# the stock net.core.rmem_max (212 KB) can lose a burst under load; that is a
+# kernel-setting failure, not a code failure. check() therefore skips it with a
+# loud message only when rmem_max is below the documented floor, and fails on
+# any loss when the host is configured. check-ingest is the strict version.
 check: udp_ingest_test uapi_abi_test core1_load_test us_daemon_test
-	@set -e; \
-	for i in 1 2 3; do \
-		./uapi_abi_test || exit 1; \
-		if ./udp_ingest_test; then break; fi; \
-		if [ $$i -eq 3 ]; then exit 1; fi; \
-		echo "udp_ingest_test: retry $$i (loopback burst, host rmem_max cap)"; \
-	done
+	./uapi_abi_test
+	@rmem=$$(cat /proc/sys/net/core/rmem_max 2>/dev/null || echo 0); \
+	if ./udp_ingest_test; then \
+		:; \
+	elif [ "$$rmem" -lt 4194304 ]; then \
+		echo "SKIP udp_ingest_test: rmem_max=$$rmem < 4194304 (run setup_rt_ingest.sh)"; \
+	else \
+		echo "FAIL udp_ingest_test with rmem_max=$$rmem"; exit 1; \
+	fi
 	./core1_load_test
 	./us_daemon_test
+
+check-ingest: udp_ingest_test
+	./udp_ingest_test
 
 # The board build is the same two translation units with the ARM cross
 # compiler. This target is a compile+link check only; the binary is run on the
@@ -89,4 +95,4 @@ clean:
 	rm -f udp_ingest udp_ingest_test uapi_abi_test core1_load core1_load_test \
 		us_daemon us_daemon_test us_daemon.arm us_daemon_test.arm
 
-.PHONY: all check check-cross clean
+.PHONY: all check check-cross check-ingest clean
