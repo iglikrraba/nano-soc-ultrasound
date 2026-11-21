@@ -151,11 +151,32 @@ end entity cpcw_csr;
 
 architecture rtl of cpcw_csr is
 
+    -- AXI WSTRB is byte granularity: bits whose strobe is low keep the old
+    -- value. Every RW register goes through this merge so a zero strobe is a
+    -- no-op instead of a silent full-word write.
+    function merge_strb (old_v : std_logic_vector(31 downto 0);
+                         new_v : std_logic_vector(31 downto 0);
+                         strb  : std_logic_vector(3 downto 0))
+                         return std_logic_vector is
+        variable r : std_logic_vector(31 downto 0);
+    begin
+        for b in 0 to 3 loop
+            if strb(b) = '1' then
+                r(8*b+7 downto 8*b) := new_v(8*b+7 downto 8*b);
+            else
+                r(8*b+7 downto 8*b) := old_v(8*b+7 downto 8*b);
+            end if;
+        end loop;
+        return r;
+    end function merge_strb;
+
     signal we      : std_logic;
-    signal addr    : unsigned(11 downto 0);
-    signal wdata   : std_logic_vector(31 downto 0);
-    signal strb    : std_logic_vector(3 downto 0);
-    signal rdata   : std_logic_vector(31 downto 0);
+    -- Delta-0 initial values; the bus slave drives all five combinationally.
+    signal addr    : unsigned(11 downto 0) := (others => '0');
+    signal raddr   : unsigned(11 downto 0) := (others => '0');
+    signal wdata   : std_logic_vector(31 downto 0) := (others => '0');
+    signal strb    : std_logic_vector(3 downto 0) := (others => '0');
+    signal rdata   : std_logic_vector(31 downto 0) := (others => '0');
 
     signal ctrl_r   : std_logic_vector(7 downto 0) := (others => '0');
     signal gain_r   : std_logic_vector(5 downto 0) := (others => '0');
@@ -196,10 +217,12 @@ architecture rtl of cpcw_csr is
     signal scratch_r : std_logic_vector(31 downto 0) := (others => '0');
 
     signal addr_i : natural range 0 to 4095;
+    signal raddr_i : natural range 0 to 4095;
 
 begin
 
-    addr_i <= to_integer(addr);
+    addr_i  <= to_integer(addr);
+    raddr_i <= to_integer(raddr);
 
     u_bus : entity work.axi3_csr_slave
         generic map (
@@ -222,7 +245,8 @@ begin
             s_arvalid => s_arvalid, s_arready => s_arready,
             s_rid => s_rid, s_rdata => s_rdata, s_rresp => s_rresp,
             s_rlast => s_rlast, s_rvalid => s_rvalid, s_rready => s_rready,
-            reg_we => we, reg_addr => addr, reg_wdata => wdata,
+            reg_we => we, reg_addr => addr, reg_raddr => raddr,
+            reg_wdata => wdata,
             reg_strb => strb, reg_rdata => rdata
         );
 
@@ -270,43 +294,97 @@ begin
                 if we = '1' then
                     case addr_i is
                         when 16#004# =>
-                            -- CTRL is one byte; a wider store still writes it.
-                            if strb(0) = '1' then
-                                ctrl_r <= wdata(7 downto 0);
-                            end if;
+                            ctrl_r <= merge_strb(x"000000" & ctrl_r, wdata, strb)(7 downto 0);
                         when 16#008# =>
-                            status_r <= status_r and not wdata(5 downto 0);
-                        when 16#00C# => gain_r <= wdata(5 downto 0);
-                        when 16#010# => f2s0_base_r <= unsigned(wdata);
-                        when 16#014# => f2s0_b_r <= unsigned(wdata(4 downto 0));
-                        when 16#018# => go0 <= wdata(0);
-                        when 16#020# => f2s1_base_r <= unsigned(wdata);
-                        when 16#024# => f2s1_b_r <= unsigned(wdata(4 downto 0));
-                        when 16#028# => go1 <= wdata(0);
-                        when 16#030# => f2s2_base_r <= unsigned(wdata);
-                        when 16#034# => f2s2_b_r <= unsigned(wdata(4 downto 0));
-                        when 16#038# => go2 <= wdata(0);
-                        when 16#040# => xp_r <= wdata(15 downto 0);
-                        when 16#044# => z_r <= wdata(15 downto 0);
-                        when 16#048# => pitch_r <= wdata(15 downto 0);
-                        when 16#04C# => fnum_r <= wdata(13 downto 0);
-                        when 16#050# => invz_r <= wdata(17 downto 0);
-                        when 16#054# => tx_r <= wdata(17 downto 0);
-                        when 16#058# => cos_r <= wdata(23 downto 0);
-                        when 16#05C# => sin_r <= wdata(23 downto 0);
-                        when 16#0A0# => logref_r <= wdata(15 downto 0);
-                        when 16#0A8# => apod_wr_r <= wdata;
-                        when 16#0AC# => apod_d_r <= wdata(15 downto 0);
-                        when 16#0B0# => grow_r <= wdata(9 downto 0);
-                        when 16#0B4# => gsel_r <= wdata(1 downto 0);
-                        when 16#0B8# => gdata_r <= wdata;
-                        when 16#0C0# => row_r <= wdata(9 downto 0);
-                        when 16#0C4# => col_r <= wdata(7 downto 0);
-                        when 16#0CC# => scratch_r <= wdata;
+                            -- W1C lives entirely in byte 0; a store that does
+                            -- not cover byte 0 cannot acknowledge an event.
+                            if strb(0) = '1' then
+                                status_r <= status_r and not wdata(5 downto 0);
+                            end if;
+                        when 16#00C# =>
+                            gain_r <= merge_strb(x"000000" & "00" & gain_r,
+                                                 wdata, strb)(5 downto 0);
+                        when 16#010# =>
+                            f2s0_base_r <= unsigned(merge_strb(
+                                std_logic_vector(f2s0_base_r), wdata, strb));
+                        when 16#014# =>
+                            f2s0_b_r <= unsigned(merge_strb(
+                                std_logic_vector(resize(f2s0_b_r, 32)),
+                                wdata, strb)(4 downto 0));
+                        when 16#018# =>
+                            go0 <= wdata(0) and strb(0);
+                        when 16#020# =>
+                            f2s1_base_r <= unsigned(merge_strb(
+                                std_logic_vector(f2s1_base_r), wdata, strb));
+                        when 16#024# =>
+                            f2s1_b_r <= unsigned(merge_strb(
+                                std_logic_vector(resize(f2s1_b_r, 32)),
+                                wdata, strb)(4 downto 0));
+                        when 16#028# =>
+                            go1 <= wdata(0) and strb(0);
+                        when 16#030# =>
+                            f2s2_base_r <= unsigned(merge_strb(
+                                std_logic_vector(f2s2_base_r), wdata, strb));
+                        when 16#034# =>
+                            f2s2_b_r <= unsigned(merge_strb(
+                                std_logic_vector(resize(f2s2_b_r, 32)),
+                                wdata, strb)(4 downto 0));
+                        when 16#038# =>
+                            go2 <= wdata(0) and strb(0);
+                        when 16#040# =>
+                            xp_r <= merge_strb(std_logic_vector(resize(signed(xp_r), 32)),
+                                               wdata, strb)(15 downto 0);
+                        when 16#044# =>
+                            z_r <= merge_strb(std_logic_vector(resize(unsigned(z_r), 32)),
+                                              wdata, strb)(15 downto 0);
+                        when 16#048# =>
+                            pitch_r <= merge_strb(std_logic_vector(resize(signed(pitch_r), 32)),
+                                                  wdata, strb)(15 downto 0);
+                        when 16#04C# =>
+                            fnum_r <= merge_strb(std_logic_vector(resize(unsigned(fnum_r), 32)),
+                                                 wdata, strb)(13 downto 0);
+                        when 16#050# =>
+                            invz_r <= merge_strb(std_logic_vector(resize(unsigned(invz_r), 32)),
+                                                 wdata, strb)(17 downto 0);
+                        when 16#054# =>
+                            tx_r <= merge_strb(std_logic_vector(resize(signed(tx_r), 32)),
+                                               wdata, strb)(17 downto 0);
+                        when 16#058# =>
+                            cos_r <= merge_strb(std_logic_vector(resize(signed(cos_r), 32)),
+                                                wdata, strb)(23 downto 0);
+                        when 16#05C# =>
+                            sin_r <= merge_strb(std_logic_vector(resize(signed(sin_r), 32)),
+                                                wdata, strb)(23 downto 0);
+                        when 16#0A0# =>
+                            logref_r <= merge_strb(std_logic_vector(resize(unsigned(logref_r), 32)),
+                                                   wdata, strb)(15 downto 0);
+                        when 16#0A8# =>
+                            apod_wr_r <= merge_strb(apod_wr_r, wdata, strb);
+                        when 16#0AC# =>
+                            apod_d_r <= merge_strb(std_logic_vector(resize(unsigned(apod_d_r), 32)),
+                                                   wdata, strb)(15 downto 0);
+                        when 16#0B0# =>
+                            grow_r <= merge_strb(std_logic_vector(resize(unsigned(grow_r), 32)),
+                                                 wdata, strb)(9 downto 0);
+                        when 16#0B4# =>
+                            gsel_r <= merge_strb(x"000000" & "000000" & gsel_r,
+                                                  wdata, strb)(1 downto 0);
+                        when 16#0B8# =>
+                            gdata_r <= merge_strb(gdata_r, wdata, strb);
+                        when 16#0C0# =>
+                            row_r <= merge_strb(std_logic_vector(resize(unsigned(row_r), 32)),
+                                                wdata, strb)(9 downto 0);
+                        when 16#0C4# =>
+                            col_r <= merge_strb(std_logic_vector(resize(unsigned(col_r), 32)),
+                                                wdata, strb)(7 downto 0);
+                        when 16#0CC# =>
+                            scratch_r <= merge_strb(scratch_r, wdata, strb);
                         when others =>
                             if addr_i >= 16#060# and addr_i <= 16#09C# and
                                (addr_i mod 4) = 0 then
-                                xf((addr_i - 16#060#)/4) <= signed(wdata(15 downto 0));
+                                xf((addr_i - 16#060#)/4) <= signed(merge_strb(
+                                    std_logic_vector(resize(xf((addr_i - 16#060#)/4), 32)),
+                                    wdata, strb)(15 downto 0));
                             end if;
                     end case;
                 end if;
@@ -329,7 +407,7 @@ begin
         variable v : std_logic_vector(31 downto 0);
     begin
         v := (others => '0');
-        case addr_i is
+        case raddr_i is
             when 16#000# => v := C_VERSION;
             when 16#004# => v := std_logic_vector(resize(unsigned(ctrl_r), 32));
             when 16#008# => v := std_logic_vector(resize(unsigned(status_r), 32));
@@ -353,11 +431,17 @@ begin
             when 16#05C# => v := std_logic_vector(resize(signed(sin_r), 32));
             when 16#0A0# => v := std_logic_vector(resize(unsigned(logref_r), 32));
             when 16#0A4# => v := std_logic_vector(resize(frame_peak, 32));
+            when 16#0AC# => v := std_logic_vector(resize(unsigned(apod_d_r), 32));
+            when 16#0B0# => v := std_logic_vector(resize(unsigned(grow_r), 32));
+            when 16#0B4# => v := std_logic_vector(resize(unsigned(gsel_r), 32));
+            when 16#0B8# => v := gdata_r;
+            when 16#0C0# => v := std_logic_vector(resize(unsigned(row_r), 32));
+            when 16#0C4# => v := std_logic_vector(resize(unsigned(col_r), 32));
             when 16#0C8# => v := std_logic_vector(resize(frame_seq, 32));
             when 16#0CC# => v := scratch_r;
             when others =>
-                if addr_i >= 16#060# and addr_i <= 16#09C# and (addr_i mod 4) = 0 then
-                    v := std_logic_vector(resize(xf((addr_i - 16#060#)/4), 32));
+                if raddr_i >= 16#060# and raddr_i <= 16#09C# and (raddr_i mod 4) = 0 then
+                    v := std_logic_vector(resize(xf((raddr_i - 16#060#)/4), 32));
                 end if;
         end case;
         rdata <= v;
@@ -385,13 +469,21 @@ begin
     row_index <= unsigned(row_r);
     col_index <= unsigned(col_r);
 
-    -- Shadow write strobes are combinational on the bus cycle.
-    apod_we   <= '1' when we = '1' and addr_i = 16#0A8# and wdata(15) = '1' else '0';
-    apod_lane <= unsigned(apod_wr_r(3 downto 0));
-    apod_addr <= unsigned(apod_wr_r(10 downto 4));
+    -- Shadow write strobes are combinational on the bus cycle. The lane and
+    -- index travel in the same APOD_WR word as the trigger, so they must come
+    -- from the live WDATA, not from the register written at the same edge;
+    -- otherwise the LUT records the previous lane every time.
+    apod_we   <= '1' when we = '1' and addr_i = 16#0A8# and
+                          strb(0) = '1' and strb(1) = '1' and
+                          wdata(15) = '1' else '0';
+    apod_lane <= unsigned(wdata(3 downto 0)) when (we = '1' and addr_i = 16#0A8#)
+                 else unsigned(apod_wr_r(3 downto 0));
+    apod_addr <= unsigned(wdata(10 downto 4)) when (we = '1' and addr_i = 16#0A8#)
+                 else unsigned(apod_wr_r(10 downto 4));
     apod_data <= unsigned(apod_d_r);
 
-    geom_we   <= '1' when we = '1' and addr_i = 16#0BC# and wdata(0) = '1' else '0';
+    geom_we   <= '1' when we = '1' and addr_i = 16#0BC# and
+                          strb(0) = '1' and wdata(0) = '1' else '0';
     geom_row  <= unsigned(grow_r);
     geom_sel  <= unsigned(gsel_r);
     geom_data <= gdata_r;
