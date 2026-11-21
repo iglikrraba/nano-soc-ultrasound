@@ -16,7 +16,7 @@ in `sw/include/us_csr_map.h` and every row cites the TRM corpus under
 | `0xFF700000`–`0xFF701FFF` | 8 KiB | EMAC0 — unused on this board | TRM 01 p.2-18 |
 | `0xFF702000`–`0xFF703FFF` | 8 KiB | **EMAC1** — the DE0-Nano-SoC MAC (KSZ9031RN) | TRM 01 p.2-18 |
 | `0xFFD08000`–`0xFFD08FFF` | 4 KiB | System Manager; `cpu1startaddr` at `0xFFD080C4` | TRM 05 p.6-56 |
-| `0xFFFEC100`–`0xFFFEC0FF` | 256 B | GIC CPU interface | TRM 09 p.10-72, Table 10-16 |
+| `0xFFFEC100`–`0xFFFEC1FF` | 256 B | GIC CPU interface | TRM 09 p.10-72, Table 10-16 |
 | `0xFFFED000`–`0xFFFEDFFF` | 4 KiB | GIC distributor | TRM 09 p.10-72, Table 10-16 |
 | `0xFFFD0000`–`0xFFFDFFFF` | 64 KiB | Boot ROM | TRM 30 p.30-2 |
 | `0xFFFF0000`–`0xFFFFFFFF` | 64 KiB | **OCRAM** (on-chip RAM) | TRM 12 p.13-4, Table 13-1 |
