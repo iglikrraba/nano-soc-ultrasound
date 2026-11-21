@@ -1,0 +1,63 @@
+# SPDX-License-Identifier: GPL-2.0-only
+#
+# linux-us.fragment - CPWC beamformer kernel requirements (Plan 4.5)
+#
+# Applied on top of arch/arm/configs/socfpga_defconfig by boot/build_boot_stack.sh:
+#
+#   scripts/kconfig/merge_config.sh -m -O $O $O/.config boot/linux-us.fragment
+#   make ... olddefconfig
+#
+# Nothing here is a preference. Each line is either a correctness requirement of
+# the AMP split or a driver the board's boot path needs.
+
+# --- OCRAM belongs to Core 1 -------------------------------------------------
+# The fabric, Core 1's image and its 16 KiB L1 table share OCRAM. The EDAC
+# driver scrubs that memory behind everyone's back (and touches the ECC
+# registers at 0xFFD08144), so it must not exist in this kernel at all.
+# Disabling the DT node only keeps the driver from binding; the config symbol is
+# the authoritative switch. AGENTS.md #9, ADR-0003, us_beamformer.dts.
+#
+# The mechanism that keeps it out is RAS: drivers/edac/Kconfig makes the whole
+# EDAC menu depend on CONFIG_RAS, so with RAS off none of the EDAC_ALTERA*
+# symbols exist in .config and the OCRAM scrubber cannot be built. The EDAC_ALTERA
+# lines below are belt-and-braces for the day someone enables RAS.
+# CONFIG_RAS is not set
+CONFIG_EDAC_ALTERA=n
+# CONFIG_EDAC_ALTERA_OCRAM is not set
+
+# --- Device-tree overlays ----------------------------------------------------
+# The boot path applies us_beamformer.dtbo from U-Boot (`fdt apply`), but the
+# same overlay must also be applicable at runtime, and configfs is how user
+# space gets the reserved-memory carve-out into the live tree after a fabric
+# reload. Plan 4.5.
+CONFIG_OF_OVERLAY=y
+CONFIG_OF_CONFIGFS=y
+
+# --- Ethernet: the DE0-Nano-SoC Micrel KSZ9031 on EMAC1 ----------------------
+# The board's only wired MAC is EMAC1 at 0xFF702000 (board p.33-34, Table 3-14);
+# the PHY is a KSZ9031RN, RGMII. This is the host ingest path.
+CONFIG_STMMAC_ETH=y
+CONFIG_PHYLIB=y
+CONFIG_MICREL_PHY=y
+CONFIG_MICREL_KSZ90X1_PHY=y
+
+# --- FPGA manager and bridges ------------------------------------------------
+# Lets Linux re-program the fabric and re-enable the three F2S bridges without
+# a reboot; also what releases the bridges after a warm reset.
+CONFIG_FPGA=y
+CONFIG_FPGA_MGR_SOCFPGA=y
+CONFIG_FPGA_BRIDGE=y
+
+# --- Latency ----------------------------------------------------------------
+# The fabric raises f2h_irq0[1] once per compounded frame (78 ms at N_pw=5,
+# 15.7 ms at N_pw=1). HIGH_RES_TIMERS + PREEMPT keep the host ingest thread's
+# recvmmsg() wake-up off the 10 ms tick.
+CONFIG_HIGH_RES_TIMERS=y
+CONFIG_PREEMPT=y
+CONFIG_NO_HZ_IDLE=y
+
+# --- Modules ----------------------------------------------------------------
+# us_beamformer.ko is built against this exact tree; MODULES is in the
+# defconfig already, restated so a defconfig change cannot silently drop it.
+CONFIG_MODULES=y
+CONFIG_MODULE_UNLOAD=y
