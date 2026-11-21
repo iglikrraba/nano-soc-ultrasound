@@ -43,8 +43,8 @@ architecture rtl of rf_ring is
 
     constant C_LANE_AW : natural := C_CHANNELS_AW - C_CH_AW;   -- 4
 
-    signal lane_sel : unsigned(C_LANE_AW-1 downto 0);
-    signal ch_sel   : unsigned(C_CH_AW-1 downto 0);
+    signal lane_sel : unsigned(C_LANE_AW-1 downto 0) := (others => '0');
+    signal ch_sel   : unsigned(C_CH_AW-1 downto 0) := (others => '0');
 
     signal ev : t_rf_arr;
     signal od : t_rf_arr;
@@ -62,8 +62,20 @@ begin
         signal ev_row : unsigned(C_ROW_AW-1 downto 0);
         signal od_row : unsigned(C_ROW_AW-1 downto 0);
         signal n_row  : unsigned(C_ROW_AW-1 downto 0);
+        -- The bank output is registered, so the mux select must be registered
+        -- with it. Selecting with the *current* rd_tap picks the parity of the
+        -- next contribution and swaps a and b whenever the tap parity
+        -- alternates, which it does on almost every channel change.
+        signal par_q  : std_logic := '0';
     begin
         wr_hit <= wr_en when lane_sel = to_unsigned(l, C_LANE_AW) else '0';
+
+        process (clk)
+        begin
+            if rising_edge(clk) then
+                par_q <= rd_tap(l)(0);
+            end if;
+        end process;
 
         -- Delay read addresses. Even array: (n+1)>>1, odd array: n>>1, so an
         -- odd tap pair (n, n+1) is still one sample per parity array. The
@@ -88,8 +100,9 @@ begin
             );
 
         -- Parity select: tap n even -> (even, odd); tap n odd -> (odd, even).
-        rd_a(l) <= od(l) when rd_tap(l)(0) = '1' else ev(l);
-        rd_b(l) <= ev(l) when rd_tap(l)(0) = '1' else od(l);
+        -- par_q is the parity of the address that produced ev/od this cycle.
+        rd_a(l) <= od(l) when par_q = '1' else ev(l);
+        rd_b(l) <= ev(l) when par_q = '1' else od(l);
     end generate gen_banks;
 
 end architecture rtl;

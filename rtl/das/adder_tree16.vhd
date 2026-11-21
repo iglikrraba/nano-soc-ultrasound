@@ -13,6 +13,12 @@
 --   level 3: 2 x 35 -> 1 x 36
 --   accumulate: 8 x 36 -> 39-bit, saturate to int32 Q26.6
 --
+-- The output register includes the eighth contribution: on ch_last the
+-- running sum and l3 are added, then pix is cleared for the next pixel. An
+-- earlier form emitted l3 alone on that clock and dropped the first seven. The
+-- ch_last delay is four deep (last_p(3) is ch_last four cycles back), matching
+-- the four registered tree levels.
+--
 -- Saturation, not wrap: a wrapped accumulator turns a bright pixel dark and
 -- cannot be undone downstream.
 library ieee;
@@ -95,21 +101,22 @@ begin
                 s3 := resize(l2(0), 36) + resize(l2(1), 36);
                 l3 <= s3;
 
-                last_p <= last_p(1 to 3) & ch_last;
+                -- Four-stage shift, newest bit at index 0, so last_p(3) is the
+                -- ch_last that belongs to the d four cycles earlier -- the same
+                -- d whose tree sum is in l3 this cycle.
+                last_p <= ch_last & last_p(0 to 2);
 
                 -- 8-contribution pixel accumulator. The tree is 4 clocks deep,
-                -- so `last_p(3)` is the ch_last that belongs to l3.
+                -- so `last_p(3)` is the ch_last that belongs to l3. The final
+                -- contribution is still added to the running sum: y is the
+                -- whole pixel, not just its last channel group.
                 if last_p(3) = '1' then
                     pix <= (others => '0');
                 else
                     pix <= pix + resize(l3, 39);
                 end if;
 
-                if last_p(3) = '1' then
-                    y_r <= saturate(resize(l3, 39), 32);
-                else
-                    y_r <= saturate(pix + resize(l3, 39), 32);
-                end if;
+                y_r <= saturate(pix + resize(l3, 39), 32);
                 v_r <= last_p(3);
             end if;
         end if;

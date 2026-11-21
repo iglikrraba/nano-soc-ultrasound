@@ -13,12 +13,15 @@
 -- it true for `tx` (see C_TX_STEER_LAT there). Registers only:
 --
 --   n+1   dx_0 = xp - x_e                      17-bit Q10.6
---         ndx_0, inside_0                      comb from dx_0
---         tx_1, ch_1                           input registers
---         -> delay-line push for P: tx_1 and {ch_1, inside_0} at n+1, apod_1 at n+5
+--         u_0 = (|dx_0| * 2F#) >> 6            16x14 DSP, comb
 --   n+2   radix_2 = dx_0^2 + z^2               17x17 DSP + 33-bit add
---         u_1 = (|dx_0| * 2F#) >> 6            16x14 DSP
---         ndx_1                                apod_ndx output
+--         u_1                                   u_0 register
+--         ndx_0, inside_0                      comb from u_1, so one clock
+--                                             behind dx_0 and two behind the port
+--         tx_1, ch_1                           input registers
+--   n+3   ndx_1                                apod_ndx output
+--   n+4   row_apod_lut output
+--   n+5   apod_1                               pushed into the apod MLAB here
 --   n+20  sqrt_y = r                            sqrt LATENCY = 18 from n+2
 --   n+21  s_20 = r + tx_d
 --   n+22  tap_21, frac_21, ch_22                ring address; rd_tap/rd_ch out
@@ -27,14 +30,15 @@
 --   n+25  prod_i = (b-a) * frac                6-bit shift-add, no DSP
 --   n+26  rf_i_23 = a_gd << 3 + round(prod, 3) 19-bit Q15.3; apod_d lands here
 --   n+27  prod_a = rf_i * row_apod             19x17 DSP
---   n+28  acc_24 = round(prod_a) << 3, acc_valid = v(9)
+--   n+28  acc_24 = round(prod_a, 12), acc_valid = v(9)
 --
--- The cycle numbers are the ones the VCD shows for one contribution and the
--- total is what the model testbench measures (build/tb/tb_das_lane, 600
--- contributions, bit-exact); it is also C_PIPE_LAT in cpcw_pkg. Keep the two
--- in step. `acc_valid` deliberately starts the valid chain at sqrt_v and adds
--- two stages for dx_0/radix_2, so it rises in the same cycle as the first
--- valid acc_24 rather than two clocks early.
+-- The cycle numbers are the ones `sim/das_lane` measures for every stage of
+-- all 128 channels (the golden das_lane.npz, bit-exact); it is also C_PIPE_LAT
+-- in cpcw_pkg. Keep the two in step. `acc_valid` deliberately starts the valid
+-- chain at sqrt_v and adds two stages for dx_0/radix_2, so after a reset it
+-- rises in the same cycle as the first valid acc_24 rather than two clocks
+-- early. Because valid_in is tied high it is a warm-up marker, not a
+-- per-contribution strobe.
 --
 -- The three alignment delay lines are 32-word **MLAB** memories, one write and
 -- one read each, so each stream reaches the interpolator in the cycle that
@@ -47,13 +51,16 @@
 --
 -- The read offset is one less than the total delay because the MLAB read is
 -- synchronous. tx comes out a cycle before ch because `s_20` is registered
--- while `rd_ch` is sampled by the ring bank; the aperture bit rides the misc
--- word and is applied at the a_g register, where the ring data arrives. The
--- apodisation word rides four cycles later still because it is the deepest
--- stream: `dx_0 -> ndx_0 -> ndx_1 -> LUT read -> apod_1`.
--- Those three cycles used to be unaccounted for, which put the previous
--- pixel's weight on this pixel's sample; the interp and apod operands are now
--- provably from the same contribution (tb/tb_das_lane).
+-- while `rd_ch` is sampled by the ring bank. The misc word carries ch_1 and
+-- inside_0 from the same push event, but they are *not* from the same
+-- contribution: inside_0 is combinational from u_1, so it is one contribution
+-- behind ch_1. That is intentional -- the gate at the a_g register needs the
+-- aperture bit one clock after rd_ch, and the 20-clock delay plus the two
+-- post-push registers line the two up. The apodisation word rides four cycles
+-- later still because it is the deepest stream:
+-- `dx_0 -> u_1 -> ndx_0 -> ndx_1 -> LUT read -> apod_1`.
+-- All three streams are now provably from the same contribution; an off-by-one
+-- on any of them shows up immediately as a bad a_g/rf_i/acc in `sim/das_lane`.
 --
 -- A shift register of that length cannot be reset element by element -- the
 -- synchronous clear is what stopped Quartus inferring an MLAB at all
@@ -149,6 +156,12 @@ architecture rtl of das_lane is
     signal misc_d : unsigned(3 downto 0) := (others => '0');
     signal apod_d : t_apod := (others => '0');
 
+    -- The shadow memory is 128 entries deep, but the Hann window the host
+    -- writes is 64 entries wide (host/ref_fixed.py N_APOD_LUT) and the
+    -- aperture edge |dx|*2F# = z lands on index 64. Entries 64..127 are never
+    -- written, so they must never be selected by an active tap.
+    constant C_APOD_EDGE : natural := C_APOD_ENTRIES / 2;
+
     ---------------------------------------------------------------------------
     -- Pipe valid, one bit per stage. v(0) is the sqrt output cycle; v(1..7)
     -- ride the eight post-sqrt stages (s_20 .. acc_24), and v(8)/v(9) account
@@ -243,7 +256,7 @@ begin
         pr := u_1 * inv_z;                    -- 18 x 18 unsigned
         nf := pr(35 downto 16);
 
-        if nf < C_APOD_ENTRIES then           -- index = 64*|dx| / (z / 2F#)
+        if nf < C_APOD_EDGE then              -- index = 64*|dx| / (z / 2F#)
             ndx_0    <= nf(C_APOD_AW-1 downto 0);
             inside_0 <= '1';
         else
@@ -411,11 +424,13 @@ begin
                                 resize(round_shift(prod_i, 3), 21), 19);
 
             -- n+27: rf_i * row_apod in 19x17 DSP mode.
-            -- Q15.3 x Q1.15 = Q16.18, >>15 -> Q16.3, <<3 -> Q16.6.
-            -- `apod_d` is the MLAB read register, valid in exactly this cycle.
+            -- Q15.3 x Q1.15 = Q16.18; the accumulator is Q26.6, so the product
+            -- needs >>12, rounded at bit 12 (ties toward +infinity). Rounding
+            -- at bit 15 and shifting left by 3 would quantise the accumulator
+            -- to multiples of 8 (Q26.3), which the host model does not do.
             prod_a <= rf_i_23 * signed('0' & apod_d);
             -- n+28
-            acc_24 <= resize(shift_left(round_shift(prod_a, 15), 3), 32);
+            acc_24 <= resize(round_shift(prod_a, 12), 32);
         end if;
     end process;
 
