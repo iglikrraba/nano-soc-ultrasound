@@ -28,7 +28,7 @@ clean and no `.rbf`/`zImage`/`.dtb`/`.ko`/`.tar` ever enters git history.
 
 ```sh
 boot/build_boot_stack.sh              # all stages, -j8
-boot/build_boot_stack.sh uboot        # one stage: uboot|linux|driver|core1|rbf|dtbo|script
+boot/build_boot_stack.sh uboot        # one stage: uboot|linux|driver|daemon|core1|rbf|dtbo|script
 ```
 
 Requirements: `arm-linux-gnueabihf-*` (kernel, U-Boot, driver),
@@ -54,18 +54,19 @@ consumes.
 | `zImage` | 6,576,848 | linux-socfpga 6.12.43 | release `6.12.43-g611cc4c36039` |
 | `socfpga_cyclone5_de0_nano_soc.dtb` | 26,496 | same tree, built with `-@` | needs `__symbols__` for `fdt apply` |
 | `us_beamformer.dtbo` | 1,603 | `sw/hps/driver/us_beamformer.dts` | overlay, compiled `-@` |
-| `nano_soc_us.rbf` | 1,880,440 | `quartus_cpf -c … bitstream_compression=on` | compressed |
+| `nano_soc_us.rbf` | 1,905,624 | `quartus_cpf -c … bitstream_compression=on` | compressed |
 | `nano_soc_us_uncompressed.rbf` | 4,244,820 | `quartus_cpf -c` | for comparison/fallback |
-| `core1.bin` | 15,312 | `sw/core1` | loaded by Linux (`core1_loader`), not by U-Boot |
+| `core1.bin` | 20,816 | `sw/core1` (wall/lumen tracker) | loaded by Linux (`core1_loader`), not by U-Boot |
 | `core1_stub.bin` | 68 | `sw/core1` | linked at `0xFFFFFE00`, placed by U-Boot |
 | `us_beamformer.ko` | 242,668 | `sw/hps/driver` | vermagic `6.12.43-g611cc4c36039 SMP preempt mod_unload ARMv7 p2v8` |
+| `us_daemon` | 1,552,288 | `sw/hps/app` (`build_boot_stack.sh daemon`) | static armhf; display/control daemon |
 | `boot.scr` | 4,805 | `boot.cmd` via `mkimage` | 4,741 B data, data CRC `0x45682FF0` |
 
 `boot/mk_rootfs.sh` adds, in `${SOCK_BUILD}/rootfs/`:
 
 | File | Size (B) | Notes |
 | --- | --- | --- |
-| `debian-trixie-armhf.tar` | 199,687,680 | minimal Debian trixie armhf rootfs, 8,731 entries |
+| `debian-trixie-armhf.tar` | 201,244,160 | minimal Debian trixie armhf rootfs, 8,732 entries |
 | `debian-trixie-armhf.tar.manifest` | 1,027 | package list, IP, sha256 of the tarball |
 
 and these cross-built bring-up binaries inside it (all `-static`, so the tar
@@ -77,6 +78,7 @@ outlives a suite change):
 | `/usr/local/bin/cpwc_neon.arm` | 641,472 |
 | `/usr/local/bin/core1_loader` | 538,504 |
 | `/usr/local/bin/setup_rt_ingest.sh` | 1,724 |
+| `/usr/local/bin/us_daemon` | 1,552,288 |
 
 ## SD card layout
 
@@ -141,7 +143,7 @@ sudo umount /mnt
 U-Boot's distro boot finds `boot.scr` on the FAT partition and sources it. The
 kernel then mounts `mmcblk0p3` read-write and starts `systemd`; the rootfs
 already carries `/boot/us_beamformer.ko`, `/boot/us_beamformer.dtbo`,
-`/boot/core1.bin`, `/boot/core1_stub.bin` and the four bring-up binaries in
+`/boot/core1.bin`, `/boot/core1_stub.bin` and the five bring-up binaries in
 `/usr/local/bin/`.
 
 ## SW10 / MSEL on the DE0-Nano-SoC
@@ -321,7 +323,7 @@ The rootfs contains:
 | `usr/local/bin/udp_ingest` | MTU-1500 `recvmmsg()` ingest; `--selftest` covers 15 cases |
 | `usr/local/bin/cpwc_neon.arm` | NEON Q26.6 compounding kernel, for the A9 |
 | `usr/local/bin/setup_rt_ingest.sh` | CPU affinity / scheduling for the ingest thread |
-| `usr/local/bin/us_daemon` | *not built yet* — skipped with a warning |
+| `usr/local/bin/us_daemon` | display/control daemon: UDP RF ingest -> TCP+UDP frame stream |
 | `etc/network/interfaces` | static `eth0` `192.168.10.2/24`, gateway `192.168.10.1` |
 | `etc/sysctl.d/90-us-ingest.conf` | `net.core.rmem_max = 4194304` |
 | `etc/ssh/sshd_config.d/10-us-bringup.conf` | root password login on the bench link |

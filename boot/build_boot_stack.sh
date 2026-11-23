@@ -17,6 +17,7 @@
 #           -> zImage, socfpga_cyclone5_de0_nano_soc.dtb (built with -@),
 #              modules_prepare
 #   driver  us_beamformer.ko against that exact kernel (vermagic must match)
+#   daemon  us_daemon: display + ingest, static armhf, into $BOOT_OUT
 #   core1   FreeRTOS image and the 512-byte release stub
 #   rbf     nano_soc_us.sof -> nano_soc_us.rbf (compressed) + uncompressed
 #   script  boot/boot.cmd -> boot.scr (U-Boot script image)
@@ -39,6 +40,7 @@ STAGE=$SOCK_BUILD/uboot-src
 UBOOT_OUT=$SOCK_BUILD/uboot
 LINUX_OUT=$SOCK_BUILD/linux
 DRIVER_SRC=$SOCK_BUILD/driver-src
+DAEMON_SRC=$SOCK_BUILD/daemon-src
 BOOT_OUT=$SOCK_BUILD/boot
 CORE1_OUT=$SOCK_BUILD/core1
 BSP_OUT=$SOCK_BUILD/bsp
@@ -173,6 +175,28 @@ build_driver() {
 	need "$BOOT_OUT/us_beamformer.ko"
 }
 
+build_daemon() {
+	say "Daemon: us_daemon (static armhf) into $BOOT_OUT"
+	# Same source-mirroring rule as the driver: build out of tree so no object
+	# or binary lands next to the tracked sources.
+	rm -rf "$DAEMON_SRC"
+	mkdir -p "$DAEMON_SRC/sw/hps"
+	cp -a "$REPO/sw/hps/app" "$DAEMON_SRC/sw/hps/app"
+	cp -a "$REPO/sw/include" "$DAEMON_SRC/sw/include"
+	(cd "$DAEMON_SRC/sw/hps/app" && rm -f us_daemon us_daemon_test \
+		udp_ingest udp_ingest_test uapi_abi_test core1_load core1_load_test \
+		us_daemon.arm us_daemon_test.arm)
+	# -static for the same reason as udp_ingest/core1_loader: the host cross
+	# toolchain's glibc is newer than any suite's, so a dynamic link is a trap.
+	# The daemon's own Makefile already carries -pthread.
+	make -C "$DAEMON_SRC/sw/hps/app" CXX="${CROSS}g++" \
+		CXXFLAGS="-std=c++20 -O2 -g -Wall -Wextra -Wpedantic -Werror -static" \
+		us_daemon
+	mkdir -p "$BOOT_OUT"
+	cp "$DAEMON_SRC/sw/hps/app/us_daemon" "$BOOT_OUT/"
+	need "$BOOT_OUT/us_daemon"
+}
+
 build_core1() {
 	say "Core 1: FreeRTOS image + release stub"
 	mkdir -p "$CORE1_OUT"
@@ -232,6 +256,7 @@ case ${1:-all} in
 uboot)  stage_uboot ;;
 linux)  build_linux ;;
 driver) build_driver ;;
+daemon) build_daemon ;;
 core1)  build_core1 ;;
 rbf)    build_rbf ;;
 dtbo)   build_dtbo ;;
@@ -240,11 +265,12 @@ all)
 	stage_uboot
 	build_linux
 	build_driver
+	build_daemon
 	build_core1
 	build_rbf
 	build_dtbo
 	build_script
 	summary
 	;;
-*) echo "usage: $0 [uboot|linux|driver|core1|rbf|dtbo|script|all]" >&2; exit 2 ;;
+*) echo "usage: $0 [uboot|linux|driver|daemon|core1|rbf|dtbo|script|all]" >&2; exit 2 ;;
 esac

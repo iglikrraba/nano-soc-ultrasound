@@ -116,7 +116,7 @@ find_mmdebstrap() {
 if [ "${REUSE_STAGE:-0}" = 1 ]; then
 	say "Reusing $STAGE"
 	for f in fw/us_beamformer.ko fw/us_beamformer.dtbo fw/core1.bin \
-		 fw/core1_stub.bin bin/core1_loader bin/udp_ingest \
+		 fw/core1_stub.bin bin/core1_loader bin/udp_ingest bin/us_daemon \
 		 bin/cpwc_neon.arm bin/setup_rt_ingest.sh customize.sh; do
 		[ -f "$STAGE/$f" ] || die "$STAGE/$f missing (drop REUSE_STAGE or re-run with STAGE_ONLY=1)"
 	done
@@ -134,7 +134,7 @@ done
 if [ -f "$ARTIFACTS/us_daemon" ]; then
 	cp "$ARTIFACTS/us_daemon" "$STAGE/bin/us_daemon"
 else
-	echo "  NOTE: us_daemon is not built yet (not in the work tree); skipping it" >&2
+	die "missing $ARTIFACTS/us_daemon - boot/build_boot_stack.sh daemon builds it"
 fi
 cp "$REPO/sw/hps/app/setup_rt_ingest.sh" "$STAGE/bin/setup_rt_ingest.sh"
 
@@ -294,6 +294,7 @@ tar -tf "$TARBALL" | sed 's|^\./||' > "$TARBALL.list"
 missing=0
 for p in boot/us_beamformer.ko boot/us_beamformer.dtbo boot/core1.bin \
 	 boot/core1_stub.bin usr/local/bin/core1_loader usr/local/bin/udp_ingest \
+	 usr/local/bin/us_daemon \
 	 usr/local/bin/cpwc_neon.arm usr/local/bin/setup_rt_ingest.sh \
 	 etc/network/interfaces etc/sysctl.d/90-us-ingest.conf \
 	 usr/sbin/sshd usr/sbin/ethtool usr/sbin/insmod; do
