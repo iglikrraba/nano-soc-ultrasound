@@ -1,0 +1,993 @@
+// SPDX-License-Identifier: GPL-2.0-only
+/*
+ * us_daemon_test.cpp - loopback test for the Core 0 orchestrator.
+ *
+ * What is real here:
+ *   - UdpRfReceiver receives 319 real UDP datagrams over loopback and writes
+ *     them into the two RF bank buffers supplied by the mock device.
+ *   - FrameLink is the real TCP/UDP implementation: the test is an ordinary
+ *     viewer, connecting, sending a control packet, and reassembling a frame.
+ *   - SharedTelemetry is the real seqlock/mailbox reader, attached to a 4 KiB
+ *     buffer that stands in for the reserved DDR block.
+ *   - us_disp_* is the real wire format: every field is checked after an
+ *     hton/ntoh round trip, and the 192 KiB payload is CRC-checked.
+ *
+ * What is mocked:
+ *   - /dev/us_beamformer, because the kernel module cannot be loaded in a host
+ *     test. MockBeamformer implements the same Beamformer seam the daemon uses
+ *     and signals FRAME_DONE through a pipe descriptor, so the daemon's poll
+ *     path is exercised for real.
+ *
+ * Build and run with `make -C sw/hps/app check`.
+ */
+#include "us_daemon.hpp"
+
+#include <arpa/inet.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <netinet/in.h>
+#include <poll.h>
+#include <stdio.h>
+#include <string.h>
+#include <sys/socket.h>
+#include <unistd.h>
+
+#include <algorithm>
+#include <array>
+#include <atomic>
+#include <chrono>
+#include <cstring>
+#include <functional>
+#include <string>
+#include <thread>
+#include <vector>
+
+static int failures;
+static int checks;
+
+#define CHECK(cond)                                                          \
+	do {                                                                 \
+		checks++;                                                    \
+		if (!(cond)) {                                               \
+			printf("FAIL %s:%d: %s\n", __FILE__, __LINE__, #cond); \
+			failures++;                                          \
+		}                                                            \
+	} while (0)
+
+#define CHECK_EQ(a, b)                                                       \
+	do {                                                                 \
+		long long _a = (long long)(a);                               \
+		long long _b = (long long)(b);                               \
+		checks++;                                                    \
+		if (_a != _b) {                                              \
+			printf("FAIL %s:%d: %s == %s (%lld vs %lld)\n",       \
+			       __FILE__, __LINE__, #a, #b, _a, _b);          \
+			failures++;                                          \
+		}                                                            \
+	} while (0)
+
+namespace {
+
+bool wait_for(const std::function<bool()> &pred, int timeout_ms)
+{
+	auto deadline = std::chrono::steady_clock::now() +
+			std::chrono::milliseconds(timeout_ms);
+
+	while (std::chrono::steady_clock::now() < deadline) {
+		if (pred())
+			return true;
+		std::this_thread::sleep_for(std::chrono::milliseconds(2));
+	}
+	return pred();
+}
+
+/* --------------------------------------------------------------------- */
+/* Mock device                                                           */
+/* --------------------------------------------------------------------- */
+class MockBeamformer final : public us::Beamformer {
+public:
+	MockBeamformer()
+	{
+		int p[2];
+
+		if (pipe2(p, O_CLOEXEC | O_NONBLOCK) != 0) {
+			perror("pipe2");
+			abort();
+		}
+		pipe_r_ = p[0];
+		pipe_w_ = p[1];
+
+		rf_a_.resize(US_POOL_RF_BANK_BYTES);
+		rf_b_.resize(US_POOL_RF_BANK_BYTES);
+		pix_a_.resize(US_POOL_PIX_A_SIZE);
+		pix_b_.resize(US_POOL_PIX_B_SIZE);
+
+		memset(&info_, 0, sizeof(info_));
+		info_.version = US_CSR_VERSION_VALUE;
+		info_.lateral = US_LATERAL_POSITIONS;
+		info_.depth = US_DEPTH_SAMPLES;
+		info_.elements = US_ELEMENTS;
+		info_.samples = US_SAMPLES_PER_CHANNEL;
+		info_.n_pw = 1;
+		info_.mmap_window = US_MMAP_WINDOW_SIZE;
+		info_.rf_angle_stride = US_RF_BYTES_PER_ANGLE;
+		info_.rf_bank_stride = US_POOL_RF_BANK_BYTES;
+		info_.pixel_bank_stride = US_POOL_PIX_BANK_BYTES;
+		info_.n_banks = US_BANK_COUNT;
+	}
+
+	~MockBeamformer() override
+	{
+		if (pipe_r_ >= 0)
+			::close(pipe_r_);
+		if (pipe_w_ >= 0)
+			::close(pipe_w_);
+	}
+
+	bool open(std::string *) override { return true; }
+	void close() override {}
+
+	const us_info &info() const override { return info_; }
+	int event_fd() const override { return pipe_r_; }
+
+	bool get_frame(us_frame_info *fi, std::string *) override
+	{
+		uint8_t b;
+		ssize_t n;
+
+		do {
+			n = read(pipe_r_, &b, 1);
+		} while (n < 0 && errno == EINTR);
+
+		if (n != 1)
+			return false;
+		std::atomic_thread_fence(std::memory_order_acquire);
+		*fi = pending_;
+		return true;
+	}
+
+	uint8_t *rf_bank(int bank) override
+	{
+		return (bank & 1) != 0 ? rf_b_.data() : rf_a_.data();
+	}
+
+	const uint8_t *pixel_bank(uint32_t frame_seq) const override
+	{
+		return (frame_seq & 1u) != 0u ? pix_b_.data() : pix_a_.data();
+	}
+
+	bool pixels_ready(uint32_t frame_seq) const override
+	{
+		return pix_ready_[frame_seq & 1u];
+	}
+
+	bool set_drops(uint32_t drops, std::string *) override
+	{
+		drops_ = drops;
+		return true;
+	}
+	bool set_n_pw(uint32_t n_pw, std::string *) override
+	{
+		n_pw_ = n_pw;
+		return true;
+	}
+	bool set_gain(uint32_t gain, std::string *) override
+	{
+		gain_ = gain;
+		return true;
+	}
+	bool set_log_ref(uint32_t peak, std::string *) override
+	{
+		log_ref_ = peak;
+		return true;
+	}
+	bool set_log_mode(uint32_t mode, std::string *) override
+	{
+		log_mode_ = mode;
+		return true;
+	}
+	bool set_angles(const us_angle *angles, size_t n, std::string *) override
+	{
+		for (size_t i = 0; i < n && i < angles_.size(); ++i)
+			angles_[i] = angles[i].theta_q21;
+		n_angles_ = n;
+		return true;
+	}
+	bool start(std::string *) override
+	{
+		started_ = true;
+		return true;
+	}
+	bool stop() override
+	{
+		started_ = false;
+		return true;
+	}
+
+	void signal_frame(const us_frame_info &fi)
+	{
+		pending_ = fi;
+		std::atomic_thread_fence(std::memory_order_release);
+		uint8_t b = 1;
+		ssize_t n = write(pipe_w_, &b, 1);
+		(void)n;
+	}
+
+	void set_pixels_ready(uint32_t seq, bool ready)
+	{
+		pix_ready_[seq & 1u] = ready;
+	}
+
+	void fill_pixels(uint32_t seq, uint8_t seed)
+	{
+		uint8_t *p = (seq & 1u) != 0u ? pix_b_.data() : pix_a_.data();
+
+		for (size_t i = 0; i < US_DISP_PIX_BYTES; ++i)
+			p[i] = static_cast<uint8_t>(i * 37u + seed);
+		set_pixels_ready(seq, true);
+	}
+
+	us_info info_{};
+	std::vector<uint8_t> rf_a_;
+	std::vector<uint8_t> rf_b_;
+	std::vector<uint8_t> pix_a_;
+	std::vector<uint8_t> pix_b_;
+
+	uint32_t drops_ = 0;
+	uint32_t n_pw_ = 0;
+	uint32_t gain_ = 0;
+	uint32_t log_ref_ = 0;
+	uint32_t log_mode_ = 0;
+	size_t n_angles_ = 0;
+	std::array<int32_t, US_ANGLES_MAX> angles_{};
+	bool started_ = false;
+
+private:
+	int pipe_r_ = -1;
+	int pipe_w_ = -1;
+	us_frame_info pending_{};
+	std::array<bool, US_BANK_COUNT> pix_ready_{ false, false };
+};
+
+/* --------------------------------------------------------------------- */
+/* Shared block helpers                                                  */
+/* --------------------------------------------------------------------- */
+void publish_telemetry(std::vector<uint8_t> &block,
+		       const struct us_tracker_telemetry &tel)
+{
+	auto *t = reinterpret_cast<volatile struct us_tracker_telemetry *>(
+		block.data() + US_TRACKER_SHARED_OFFSET);
+
+	t->seq = 1u;	/* odd: write in flight */
+	__sync_synchronize();
+	t->magic = tel.magic;
+	t->version = tel.version;
+	t->frame_seq = tel.frame_seq;
+	t->frames_tracked = tel.frames_tracked;
+	t->frames_missed = tel.frames_missed;
+	t->flags = tel.flags;
+	t->diameter_q6 = tel.diameter_q6;
+	t->anterior_depth_q6 = tel.anterior_depth_q6;
+	t->posterior_depth_q6 = tel.posterior_depth_q6;
+	t->wall_velocity_q6 = tel.wall_velocity_q6;
+	t->lumen_velocity_q6 = tel.lumen_velocity_q6;
+	t->jitter_us_last = tel.jitter_us_last;
+	t->jitter_us_mean = tel.jitter_us_mean;
+	t->jitter_us_max = tel.jitter_us_max;
+	t->interval_us_last = tel.interval_us_last;
+	t->quality_q8 = tel.quality_q8;
+	t->peak_env = tel.peak_env;
+	t->scan_us = tel.scan_us;
+	t->ant_peak = tel.ant_peak;
+	t->post_peak = tel.post_peak;
+	t->noise_floor = tel.noise_floor;
+	t->timer_hz = tel.timer_hz;
+	t->control_seq = tel.control_seq;
+	t->ant_z = tel.ant_z;
+	t->post_z = tel.post_z;
+	__sync_synchronize();
+	t->seq = 2u;	/* even: snapshot is complete */
+}
+
+const volatile struct us_tracker_control *mailbox(const std::vector<uint8_t> &b)
+{
+	return reinterpret_cast<const volatile struct us_tracker_control *>(
+		b.data() + US_TRACKER_CTRL_OFFSET);
+}
+
+struct us_disp_ctrl make_control(uint16_t seq, uint8_t n_pw)
+{
+	struct us_disp_ctrl c;
+
+	memset(&c, 0, sizeof(c));
+	c.magic = US_DISP_CTRL_MAGIC;
+	c.version = US_DISP_CTRL_VERSION;
+	c.type = US_DISP_CTRL_SET;
+	c.len = US_DISP_CTRL_LEN;
+	c.seq = seq;
+	c.n_pw = n_pw;
+	c.gain_shift = 3;
+	c.debug_x2 = 0;
+	c.log_ref_peak = 12345;
+	c.roi_x0 = 112;
+	c.roi_x1 = 143;
+	c.roi_z0 = 96;
+	c.roi_z1 = 384;
+	c.roi_ant0 = 96;
+	c.roi_ant1 = 200;
+	c.roi_post0 = 280;
+	c.roi_post1 = 384;
+	c.roi_min_span = 24;
+	c.roi_max_span = 288;
+	c.roi_min_contrast_q8 = 320;
+	c.roi_xstep = 2;
+	c.roi_smooth = 7;
+	for (uint32_t i = 0; i < US_ANGLES_MAX; ++i)
+		c.theta_q21[i] = (i == 0) ? 1000 : 0;
+	return c;
+}
+
+/* --------------------------------------------------------------------- */
+/* Socket helpers                                                        */
+/* --------------------------------------------------------------------- */
+int connect_tcp(uint16_t port)
+{
+	int fd = socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
+	struct sockaddr_in sa;
+	struct timeval tv;
+
+	if (fd < 0)
+		return -1;
+	memset(&sa, 0, sizeof(sa));
+	sa.sin_family = AF_INET;
+	sa.sin_port = htons(port);
+	(void)inet_pton(AF_INET, "127.0.0.1", &sa.sin_addr);
+	if (connect(fd, reinterpret_cast<sockaddr *>(&sa), sizeof(sa)) != 0) {
+		close(fd);
+		return -1;
+	}
+	tv.tv_sec = 3;
+	tv.tv_usec = 0;
+	(void)setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+	return fd;
+}
+
+int udp_client(uint16_t *port)
+{
+	int fd = socket(AF_INET, SOCK_DGRAM | SOCK_CLOEXEC, 0);
+	struct sockaddr_in sa;
+	struct timeval tv;
+	int rcvbuf = 2 << 20;
+
+	if (fd < 0)
+		return -1;
+	memset(&sa, 0, sizeof(sa));
+	sa.sin_family = AF_INET;
+	sa.sin_port = 0;
+	(void)inet_pton(AF_INET, "127.0.0.1", &sa.sin_addr);
+	if (bind(fd, reinterpret_cast<sockaddr *>(&sa), sizeof(sa)) != 0) {
+		close(fd);
+		return -1;
+	}
+	socklen_t sl = sizeof(sa);
+	(void)getsockname(fd, reinterpret_cast<sockaddr *>(&sa), &sl);
+	*port = ntohs(sa.sin_port);
+	(void)setsockopt(fd, SOL_SOCKET, SO_RCVBUF, &rcvbuf, sizeof(rcvbuf));
+	tv.tv_sec = 3;
+	tv.tv_usec = 0;
+	(void)setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+	return fd;
+}
+
+bool send_to(int fd, uint16_t port, const void *data, size_t len)
+{
+	struct sockaddr_in sa;
+
+	memset(&sa, 0, sizeof(sa));
+	sa.sin_family = AF_INET;
+	sa.sin_port = htons(port);
+	(void)inet_pton(AF_INET, "127.0.0.1", &sa.sin_addr);
+	return sendto(fd, data, len, 0, reinterpret_cast<sockaddr *>(&sa),
+		      sizeof(sa)) == static_cast<ssize_t>(len);
+}
+
+bool read_exact(int fd, void *buf, size_t len)
+{
+	uint8_t *p = static_cast<uint8_t *>(buf);
+	size_t got = 0;
+
+	while (got < len) {
+		ssize_t n = recv(fd, p + got, len - got, 0);
+
+		if (n < 0) {
+			if (errno == EINTR)
+				continue;
+			return false;
+		}
+		if (n == 0)
+			return false;
+		got += static_cast<size_t>(n);
+	}
+	return true;
+}
+
+bool send_control_tcp(int fd, const struct us_disp_ctrl &c, bool split)
+{
+	struct us_disp_ctrl wire = c;
+
+	us_disp_ctrl_hton(&wire);
+	if (!split)
+		return send(fd, &wire, sizeof(wire), MSG_NOSIGNAL) ==
+		       static_cast<ssize_t>(sizeof(wire));
+
+	/* Two writes: the daemon has to reassemble the 80-byte packet from a
+	 * TCP stream, not assume one recv() equals one control message. */
+	if (send(fd, &wire, 17, MSG_NOSIGNAL) != 17)
+		return false;
+	return send(fd, reinterpret_cast<uint8_t *>(&wire) + 17,
+		    sizeof(wire) - 17, MSG_NOSIGNAL) ==
+	       static_cast<ssize_t>(sizeof(wire) - 17);
+}
+
+/* --------------------------------------------------------------------- */
+/* RF source                                                             */
+/* --------------------------------------------------------------------- */
+void send_rf_angle(int fd, uint16_t port, uint32_t frame_seq,
+		   uint8_t n_pw, uint8_t angle)
+{
+	std::vector<uint8_t> payload(us::kRfBytesPerAngle);
+	std::vector<uint8_t> pkt(us::kRfHdrLen + us::kRfDataMax);
+
+	us::make_test_pattern(frame_seq, angle, payload.data());
+
+	for (size_t i = 0; i < us::kPktPerAngle; ++i) {
+		size_t off = i * us::kRfDataMax;
+		size_t len = std::min(us::kRfDataMax,
+				      us::kRfBytesPerAngle - off);
+		struct us::RfPktHdr h;
+
+		memset(&h, 0, sizeof(h));
+		h.magic = us::kRfMagic;
+		h.version = us::kRfVersion;
+		h.flags = (i + 1 == us::kPktPerAngle)
+				  ? us::kFlagLastPkt
+				  : 0u;
+		if (angle + 1 == n_pw && i + 1 == us::kPktPerAngle)
+			h.flags |= us::kFlagFrameEnd;
+		h.frame_seq = frame_seq;
+		h.angle = angle;
+		h.n_pw = n_pw;
+		h.pkt_index = static_cast<uint16_t>(i);
+		h.pkt_count = static_cast<uint16_t>(us::kPktPerAngle);
+		h.payload_len = static_cast<uint16_t>(len);
+		h.byte_offset = static_cast<uint32_t>(off);
+		h.n_ax = us::kSamples;
+		h.n_el = us::kElements;
+		us::rf_hdr_hton(&h);
+
+		memcpy(pkt.data(), &h, sizeof(h));
+		memcpy(pkt.data() + sizeof(h), payload.data() + off, len);
+		if (!send_to(fd, port, pkt.data(), sizeof(h) + len)) {
+			printf("FAIL: sendto RF packet %zu\n", i);
+			failures++;
+			return;
+		}
+		/* The host caps SO_RCVBUF at ~212 KB (18% of one angle), and
+		 * qemu-arm is much slower than native. Pacing every 16 datagrams
+		 * keeps the test deterministic on both without weakening the
+		 * receiver's real 8 MiB request. */
+		if ((i & 15u) == 15u && i + 1 < us::kPktPerAngle)
+			std::this_thread::sleep_for(std::chrono::milliseconds(1));
+	}
+}
+
+/* The receiver publishes a frame when the *next* one starts, so one datagram
+ * of frame_seq+1 is what makes frame_seq visible to the callback. */
+void kick_next_frame(int fd, uint16_t port, uint32_t frame_seq)
+{
+	std::vector<uint8_t> pkt(us::kRfHdrLen + us::kRfDataMax);
+	struct us::RfPktHdr h;
+
+	memset(&h, 0, sizeof(h));
+	h.magic = us::kRfMagic;
+	h.version = us::kRfVersion;
+	h.frame_seq = frame_seq;
+	h.angle = 0;
+	h.n_pw = 1;
+	h.pkt_index = 0;
+	h.pkt_count = static_cast<uint16_t>(us::kPktPerAngle);
+	h.payload_len = 64;
+	h.byte_offset = 0;
+	h.n_ax = us::kSamples;
+	h.n_el = us::kElements;
+	us::rf_hdr_hton(&h);
+	memcpy(pkt.data(), &h, sizeof(h));
+	memset(pkt.data() + sizeof(h), 0x5A, 64);
+	(void)send_to(fd, port, pkt.data(), sizeof(h) + 64);
+}
+
+/* --------------------------------------------------------------------- */
+/* Tests                                                                 */
+/* --------------------------------------------------------------------- */
+us::Daemon::Config one_frame_cfg()
+{
+	us::Daemon::Config cfg;
+
+	cfg.frames = 1;
+	cfg.poll_timeout_ms = 50;
+	cfg.verbose = false;
+	cfg.start_beamformer = true;
+	return cfg;
+}
+
+void test_header_contract(void)
+{
+	struct us_disp_frame_hdr h;
+	struct us_disp_ctrl c;
+	struct us_disp_chunk_hdr k;
+
+	printf("== wire header contract\n");
+
+	CHECK_EQ(sizeof(struct us_disp_frame_hdr), 96u);
+	CHECK_EQ(sizeof(struct us_disp_ctrl), 80u);
+	CHECK_EQ(sizeof(struct us_disp_chunk_hdr), 32u);
+	CHECK_EQ(US_DISP_PIX_BYTES, 196608u);
+	CHECK_EQ(US_DISP_RECORD_BYTES, 196704u);
+	CHECK_EQ(US_DISP_UDP_CHUNKS, 137u);
+	CHECK_EQ(sizeof(struct us_tracker_telemetry), 96u);
+	CHECK_EQ(sizeof(struct us_tracker_control), 64u);
+	CHECK_EQ(US_TRACKER_SHARED_OFFSET + 96u <= US_CORE1_SHARED_SIZE, 1);
+	CHECK_EQ(US_TRACKER_CTRL_OFFSET + 64u <= US_CORE1_SHARED_SIZE, 1);
+
+	memset(&h, 0, sizeof(h));
+	h.magic = US_DISP_MAGIC;
+	h.version = US_DISP_VERSION;
+	h.hdr_len = US_DISP_HDR_LEN;
+	h.frame_seq = 0x01020304u;
+	h.width = US_DISP_WIDTH;
+	h.height = US_DISP_HEIGHT;
+	h.lumen_diameter_q6 = -400;
+	h.payload_bytes = US_DISP_PIX_BYTES;
+	us_disp_frame_hdr_hton(&h);
+	CHECK_EQ(us_disp_ntoh32(h.magic), US_DISP_MAGIC);
+	CHECK_EQ(us_disp_ntohs16(h.width), US_DISP_WIDTH);
+	CHECK_EQ(us_disp_ntoh32(h.frame_seq), 0x01020304u);
+	CHECK_EQ((int32_t)us_disp_ntoh32(static_cast<uint32_t>(h.lumen_diameter_q6)),
+		 -400);
+	us_disp_frame_hdr_ntoh(&h);
+	CHECK_EQ(h.lumen_diameter_q6, -400);
+	CHECK_EQ(h.payload_bytes, US_DISP_PIX_BYTES);
+
+	memset(&c, 0, sizeof(c));
+	c.magic = US_DISP_CTRL_MAGIC;
+	c.roi_x0 = 0x1234;
+	c.theta_q21[4] = -1234567;
+	us_disp_ctrl_hton(&c);
+	CHECK_EQ(us_disp_ntohs16(c.roi_x0), 0x1234u);
+	CHECK_EQ((int32_t)us_disp_ntoh32(static_cast<uint32_t>(c.theta_q21[4])),
+		 -1234567);
+	us_disp_ctrl_ntoh(&c);
+
+	memset(&k, 0, sizeof(k));
+	k.magic = US_DISP_CHUNK_MAGIC;
+	k.byte_offset = 1440;
+	us_disp_chunk_hdr_hton(&k);
+	CHECK_EQ(us_disp_ntoh32(k.byte_offset), 1440u);
+
+	CHECK_EQ(us_disp_crc32("123456789", 9), 0xCBF43926u);
+}
+
+void test_seqlock_and_mailbox(void)
+{
+	std::vector<uint8_t> block(US_CORE1_SHARED_SIZE, 0);
+	us::SharedTelemetry shm;
+	struct us_tracker_telemetry tel;
+	struct us_tracker_telemetry got;
+	struct us_disp_ctrl ctrl;
+	uint32_t seq = 0;
+
+	printf("== telemetry seqlock and ROI mailbox\n");
+
+	shm.attach(block.data(), block.size());
+	CHECK(shm.attached());
+
+	memset(&tel, 0, sizeof(tel));
+	tel.magic = US_TRACKER_SHARED_MAGIC;
+	tel.version = US_TRACKER_SHARED_VERSION;
+	tel.frame_seq = 77;
+	tel.diameter_q6 = 400;
+	tel.flags = US_TRACK_FLAG_ANT_FOUND | US_TRACK_FLAG_POST_FOUND;
+	publish_telemetry(block, tel);
+
+	CHECK(shm.read(&got));
+	CHECK_EQ(got.frame_seq, 77u);
+	CHECK_EQ(got.diameter_q6, 400);
+	CHECK_EQ(got.flags, 3u);
+
+	/* Odd seq: a writer is mid-update and the reader must refuse. */
+	reinterpret_cast<volatile struct us_tracker_telemetry *>(
+		block.data() + US_TRACKER_SHARED_OFFSET)->seq = 3u;
+	CHECK(!shm.read(&got));
+
+	ctrl = make_control(1, 1);
+	CHECK(shm.write_control(ctrl, &seq, nullptr));
+	CHECK_EQ(seq, 1u);
+	CHECK_EQ(mailbox(block)->magic, US_TRACKER_CTRL_MAGIC);
+	CHECK_EQ(mailbox(block)->seq, 1u);
+	CHECK_EQ(mailbox(block)->roi_z0, 96u);
+	CHECK_EQ(mailbox(block)->roi_x1, 143u);
+	CHECK_EQ(mailbox(block)->applied_seq, 0u);
+
+	CHECK(shm.write_control(ctrl, &seq, nullptr));
+	CHECK_EQ(seq, 2u);
+	CHECK_EQ(mailbox(block)->seq, 2u);
+
+	/* Core 1 acknowledges asynchronously; the daemon must be able to read
+	 * applied_seq/status without touching the command fields. */
+	reinterpret_cast<volatile struct us_tracker_control *>(
+		block.data() + US_TRACKER_CTRL_OFFSET)->applied_seq = 2u;
+	reinterpret_cast<volatile struct us_tracker_control *>(
+		block.data() + US_TRACKER_CTRL_OFFSET)->status =
+		US_TRACK_CFG_OK;
+	CHECK_EQ(shm.applied_seq(), 2u);
+	CHECK_EQ(shm.status(), US_TRACK_CFG_OK);
+}
+
+void test_control_without_shared(void)
+{
+	MockBeamformer bf;
+	us::UdpRfReceiver rx;
+	us::SharedTelemetry shm;
+	us::FrameLink link;
+	us::Daemon daemon(one_frame_cfg(), bf, rx, shm, link);
+	struct us_disp_ctrl ctrl;
+	struct us_disp_ctrl ack;
+
+	printf("== control without /dev/mem\n");
+
+	ctrl = make_control(4, 1);
+	CHECK(daemon.apply_control(ctrl, &ack));
+	CHECK((ack.flags & US_DISP_ACK_OK) != 0u);
+	CHECK((ack.flags & US_DISP_ACK_NO_SHARED) != 0u);
+	CHECK_EQ(ack.n_pw, 1u);
+	CHECK_EQ(bf.n_pw_, 1u);
+	CHECK_EQ(bf.gain_, 3u);
+
+	ctrl.n_pw = 2;	/* not in {1,3,5} */
+	CHECK(daemon.apply_control(ctrl, &ack));
+	CHECK((ack.flags & US_DISP_ACK_BAD_FIELD) != 0u);
+
+	ctrl = make_control(5, 1);
+	ctrl.roi_x1 = 999;	/* outside the 256-pixel lateral grid */
+	CHECK(daemon.apply_control(ctrl, &ack));
+	CHECK((ack.flags & US_DISP_ACK_ROI_INVALID) != 0u);
+
+	ctrl = make_control(6, 1);
+	ctrl.roi_ant1 = ctrl.roi_post0;	/* overlapping wall windows */
+	CHECK(daemon.apply_control(ctrl, &ack));
+	CHECK((ack.flags & US_DISP_ACK_ROI_INVALID) != 0u);
+}
+
+void test_tcp_loopback(void)
+{
+	MockBeamformer bf;
+	std::string e;
+	std::vector<uint8_t> shared(US_CORE1_SHARED_SIZE, 0);
+	us::SharedTelemetry shm;
+	us::UdpRfReceiver rx;
+	us::FrameLink link;
+	us::FrameLink::Config lcfg;
+	std::atomic<int> rc(-99);
+	struct us_disp_ctrl ctrl;
+	struct us_disp_ctrl ack;
+	struct us_tracker_telemetry tel;
+
+	printf("== TCP loopback: RF UDP -> mock pools -> display frame\n");
+
+	CHECK(bf.open(&e));
+	shm.attach(shared.data(), shared.size());
+
+	memset(&tel, 0, sizeof(tel));
+	tel.magic = US_TRACKER_SHARED_MAGIC;
+	tel.version = US_TRACKER_SHARED_VERSION;
+	tel.frame_seq = 1;
+	tel.frames_tracked = 9;
+	tel.frames_missed = 2;
+	tel.flags = US_TRACK_FLAG_ANT_FOUND | US_TRACK_FLAG_POST_FOUND |
+		    US_TRACK_FLAG_MOTION_VALID;
+	tel.diameter_q6 = 400;
+	tel.anterior_depth_q6 = 695;
+	tel.posterior_depth_q6 = 1095;
+	tel.wall_velocity_q6 = -25;
+	tel.lumen_velocity_q6 = 50;
+	tel.jitter_us_last = 7;
+	tel.jitter_us_mean = 5;
+	tel.jitter_us_max = 11;
+	tel.interval_us_last = 40000;
+	tel.quality_q8 = 200;
+	tel.peak_env = 123456;
+	tel.scan_us = 123;
+	tel.ant_peak = 50000;
+	tel.post_peak = 45000;
+	tel.noise_floor = 10000;
+	tel.timer_hz = 400000000u;
+	tel.ant_z = 150;
+	tel.post_z = 310;
+	publish_telemetry(shared, tel);
+
+	lcfg.transport = us::FrameLink::Transport::Tcp;
+	lcfg.bind_addr = "127.0.0.1";
+	lcfg.port = 0;
+	CHECK(link.open(lcfg, &e));
+
+	us::UdpRfReceiver::Config rcfg;
+
+	rcfg.bind_addr = "127.0.0.1";
+	rcfg.port = 0;
+	rcfg.rcvbuf = us::kRcvbufFloor;
+	rcfg.realtime_priority = 0;
+	CHECK(rx.open(rcfg, &e));
+	rx.attach_arena(bf.rf_bank(0), bf.rf_bank(1));
+
+	us::Daemon daemon(one_frame_cfg(), bf, rx, shm, link);
+	std::thread runner([&] { rc = daemon.run(); });
+
+	int cli = connect_tcp(link.port());
+	CHECK(cli >= 0);
+
+	/* Control first, in two TCP writes, and read the ACK before the frame
+	 * so the stream cannot be ambiguous. */
+	ctrl = make_control(7, 1);
+	CHECK(send_control_tcp(cli, ctrl, true));
+	CHECK(read_exact(cli, &ack, sizeof(ack)));
+	us_disp_ctrl_ntoh(&ack);
+	CHECK_EQ(ack.magic, US_DISP_CTRL_MAGIC);
+	CHECK_EQ(ack.type, US_DISP_CTRL_ACK);
+	CHECK((ack.flags & US_DISP_ACK_OK) != 0u);
+	CHECK_EQ(ack.seq, 7u);
+	CHECK_EQ(ack.n_pw, 1u);
+	CHECK_EQ(ack.gain_shift, 3u);
+	CHECK_EQ(ack.log_ref_peak, 12345u);
+	CHECK_EQ(ack.roi_x0, 112u);
+	CHECK_EQ(ack.roi_x1, 143u);
+	CHECK_EQ(ack.roi_z0, 96u);
+	CHECK_EQ(ack.roi_z1, 384u);
+	CHECK_EQ(ack.theta_q21[0], 1000);
+	CHECK_EQ(mailbox(shared)->seq, 1u);
+	CHECK_EQ(mailbox(shared)->roi_post1, 384u);
+	CHECK_EQ(bf.n_pw_, 1u);
+	CHECK_EQ(bf.gain_, 3u);
+	CHECK_EQ(bf.log_ref_, 12345u);
+	CHECK_EQ(bf.log_mode_, 0u);
+	CHECK_EQ(bf.n_angles_, 1u);
+	CHECK_EQ(bf.angles_[0], 1000);
+
+	bf.fill_pixels(1, 0x11);
+
+	uint16_t local_port = 0;
+	int rf_sock = udp_client(&local_port);
+	CHECK(rf_sock >= 0);
+
+	send_rf_angle(rf_sock, rx.port(), 1, 1, 0);
+	kick_next_frame(rf_sock, rx.port(), 2);
+	CHECK(wait_for([&] { return rx.stats().frames_complete >= 1; }, 10000));
+	CHECK_EQ(bf.drops_, 0u);
+
+	us_frame_info fi;
+
+	memset(&fi, 0, sizeof(fi));
+	fi.frame_seq = 1;
+	fi.n_pw = 1;
+	fi.angle_mask = 1;
+	fi.drops = 0;
+	bf.signal_frame(fi);
+
+	struct us_disp_frame_hdr h;
+
+	CHECK(read_exact(cli, &h, sizeof(h)));
+	us_disp_frame_hdr_ntoh(&h);
+	CHECK_EQ(h.magic, US_DISP_MAGIC);
+	CHECK_EQ(h.version, US_DISP_VERSION);
+	CHECK_EQ(h.hdr_len, US_DISP_HDR_LEN);
+	CHECK_EQ(h.frame_seq, 1u);
+	CHECK_EQ(h.width, US_DISP_WIDTH);
+	CHECK_EQ(h.height, US_DISP_HEIGHT);
+	CHECK_EQ(h.angle_mask, 1u);
+	CHECK_EQ(h.n_pw, 1u);
+	CHECK_EQ(h.drops, 0u);
+	CHECK_EQ(h.lumen_diameter_q6, 400);
+	CHECK_EQ(h.ant_depth_q6, 695);
+	CHECK_EQ(h.post_depth_q6, 1095);
+	CHECK_EQ(h.wall_vel_q6, -25);
+	CHECK_EQ(h.lumen_vel_q6, 50);
+	CHECK_EQ(h.jitter_us_last, 7u);
+	CHECK_EQ(h.jitter_us_mean, 5u);
+	CHECK_EQ(h.jitter_us_max, 11u);
+	CHECK_EQ(h.frames_missed, 2u);
+	CHECK_EQ(h.quality_q8, 200u);
+	CHECK_EQ(h.peak_env, 123456u);
+	CHECK_EQ(h.scan_us, 123u);
+	CHECK_EQ(h.telemetry_frame_seq, 1u);
+	CHECK_EQ(h.payload_bytes, US_DISP_PIX_BYTES);
+	CHECK((h.flags & US_DISP_FLAG_TELEMETRY_VALID) != 0u);
+	CHECK((h.flags & US_DISP_FLAG_TRACKER_LOST) == 0u);
+	CHECK_EQ(h.tracker_flags & 0xFFu, 0x23u);
+
+	std::vector<uint8_t> pix(US_DISP_PIX_BYTES);
+
+	CHECK(read_exact(cli, pix.data(), pix.size()));
+	CHECK_EQ(us_disp_crc32(pix.data(), pix.size()), h.payload_crc32);
+	for (size_t i = 0; i < pix.size(); i += 4093)
+		CHECK_EQ(pix[i], static_cast<uint8_t>(i * 37u + 0x11));
+
+	close(cli);
+	runner.join();
+	CHECK_EQ(rc.load(), 0);
+	CHECK_EQ(daemon.stats().frames_exported, 1u);
+	CHECK_EQ(daemon.stats().telemetry_valid, 1u);
+	close(rf_sock);
+}
+
+void test_udp_loopback(void)
+{
+	MockBeamformer bf;
+	std::string e;
+	std::vector<uint8_t> shared(US_CORE1_SHARED_SIZE, 0);
+	us::SharedTelemetry shm;
+	us::UdpRfReceiver rx;
+	us::FrameLink link;
+	us::FrameLink::Config lcfg;
+	std::atomic<int> rc(-99);
+	struct us_disp_ctrl ctrl;
+	struct us_disp_ctrl ack;
+	struct us_tracker_telemetry tel;
+
+	printf("== UDP loopback: chunked frame reassembly\n");
+
+	CHECK(bf.open(&e));
+	shm.attach(shared.data(), shared.size());
+	memset(&tel, 0, sizeof(tel));
+	tel.magic = US_TRACKER_SHARED_MAGIC;
+	tel.version = US_TRACKER_SHARED_VERSION;
+	tel.frame_seq = 2;
+	tel.flags = US_TRACK_FLAG_ANT_FOUND | US_TRACK_FLAG_POST_FOUND;
+	tel.diameter_q6 = 370;
+	tel.jitter_us_last = 3;
+	tel.quality_q8 = 180;
+	tel.peak_env = 1000;
+	publish_telemetry(shared, tel);
+
+	lcfg.transport = us::FrameLink::Transport::Udp;
+	lcfg.bind_addr = "127.0.0.1";
+	lcfg.port = 0;
+	CHECK(link.open(lcfg, &e));
+
+	us::UdpRfReceiver::Config rcfg;
+
+	rcfg.bind_addr = "127.0.0.1";
+	rcfg.port = 0;
+	rcfg.rcvbuf = us::kRcvbufFloor;
+	rcfg.realtime_priority = 0;
+	CHECK(rx.open(rcfg, &e));
+	rx.attach_arena(bf.rf_bank(0), bf.rf_bank(1));
+
+	us::Daemon daemon(one_frame_cfg(), bf, rx, shm, link);
+	std::thread runner([&] { rc = daemon.run(); });
+
+	uint16_t client_port = 0;
+	int cli = udp_client(&client_port);
+	CHECK(cli >= 0);
+
+	/* The first control datagram is also the UDP peer discovery message. */
+	ctrl = make_control(8, 1);
+	struct us_disp_ctrl wire = ctrl;
+
+	us_disp_ctrl_hton(&wire);
+	CHECK(send_to(cli, link.port(), &wire, sizeof(wire)));
+	CHECK(read_exact(cli, &ack, sizeof(ack)));
+	us_disp_ctrl_ntoh(&ack);
+	CHECK_EQ(ack.type, US_DISP_CTRL_ACK);
+	CHECK_EQ(ack.seq, 8u);
+	CHECK((ack.flags & US_DISP_ACK_OK) != 0u);
+
+	bf.fill_pixels(2, 0x44);
+
+	uint16_t local_port = 0;
+	int rf_sock = udp_client(&local_port);
+	CHECK(rf_sock >= 0);
+	send_rf_angle(rf_sock, rx.port(), 2, 1, 0);
+	kick_next_frame(rf_sock, rx.port(), 3);
+	CHECK(wait_for([&] { return rx.stats().frames_complete >= 1; }, 10000));
+
+	us_frame_info fi;
+
+	memset(&fi, 0, sizeof(fi));
+	fi.frame_seq = 2;
+	fi.n_pw = 1;
+	fi.angle_mask = 1;
+	bf.signal_frame(fi);
+
+	std::vector<uint8_t> record(US_DISP_RECORD_BYTES, 0);
+	std::array<bool, US_DISP_UDP_CHUNKS> seen{};
+	bool last_seen = false;
+
+	for (size_t i = 0; i < US_DISP_UDP_CHUNKS; ++i) {
+		uint8_t buf[US_DISP_UDP_PAYLOAD_MAX];
+		ssize_t n = recv(cli, buf, sizeof(buf), 0);
+
+		CHECK(n >= static_cast<ssize_t>(US_DISP_CHUNK_LEN));
+		if (n < static_cast<ssize_t>(US_DISP_CHUNK_LEN))
+			break;
+
+		struct us_disp_chunk_hdr ch;
+
+		memcpy(&ch, buf, sizeof(ch));
+		us_disp_chunk_hdr_ntoh(&ch);
+		CHECK_EQ(ch.magic, US_DISP_CHUNK_MAGIC);
+		CHECK_EQ(ch.version, US_DISP_CHUNK_VERSION);
+		CHECK_EQ(ch.frame_seq, 2u);
+		CHECK_EQ(ch.record_bytes, US_DISP_RECORD_BYTES);
+		CHECK_EQ(ch.chunk_count, US_DISP_UDP_CHUNKS);
+		CHECK_EQ(ch.chunk_index, i);
+		CHECK_EQ(ch.chunk_bytes, n);
+		CHECK_EQ(ch.byte_offset, i * US_DISP_UDP_DATA_MAX);
+		CHECK(ch.byte_offset + static_cast<size_t>(n) -
+			      US_DISP_CHUNK_LEN <=
+		      US_DISP_RECORD_BYTES);
+		if (i < seen.size())
+			seen[i] = true;
+		if ((ch.flags & US_DISP_CHUNK_FLAG_LAST) != 0u)
+			last_seen = true;
+		memcpy(record.data() + ch.byte_offset,
+		       buf + US_DISP_CHUNK_LEN,
+		       static_cast<size_t>(n) - US_DISP_CHUNK_LEN);
+	}
+
+	CHECK(last_seen);
+	CHECK(seen[0] && seen[US_DISP_UDP_CHUNKS - 1]);
+
+	struct us_disp_frame_hdr h;
+
+	memcpy(&h, record.data(), sizeof(h));
+	us_disp_frame_hdr_ntoh(&h);
+	CHECK_EQ(h.magic, US_DISP_MAGIC);
+	CHECK_EQ(h.frame_seq, 2u);
+	CHECK_EQ(h.lumen_diameter_q6, 370);
+	CHECK_EQ(h.peak_env, 1000u);
+	CHECK_EQ(h.jitter_us_last, 3u);
+	CHECK_EQ(h.payload_bytes, US_DISP_PIX_BYTES);
+	CHECK_EQ(us_disp_crc32(record.data() + US_DISP_HDR_LEN,
+			       US_DISP_PIX_BYTES),
+		 h.payload_crc32);
+	for (size_t i = 0; i < US_DISP_PIX_BYTES; i += 4093)
+		CHECK_EQ(record[US_DISP_HDR_LEN + i],
+			 static_cast<uint8_t>(i * 37u + 0x44));
+
+	runner.join();
+	CHECK_EQ(rc.load(), 0);
+	CHECK_EQ(daemon.stats().frames_exported, 1u);
+	close(cli);
+	close(rf_sock);
+}
+
+}  // namespace
+
+int main(void)
+{
+	printf("us_daemon loopback test\n");
+
+	test_header_contract();
+	test_seqlock_and_mailbox();
+	test_control_without_shared();
+	test_tcp_loopback();
+	test_udp_loopback();
+
+	if (failures != 0) {
+		printf("FAILED us_daemon: %d failure(s) in %d checks\n", failures,
+		       checks);
+		return 1;
+	}
+	printf("PASS us_daemon: %d checks, TCP + UDP loopback, telemetry seqlock\n",
+	       checks);
+	return 0;
+}

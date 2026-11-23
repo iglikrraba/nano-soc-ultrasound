@@ -11,6 +11,8 @@
 CROSS   ?= arm-none-eabi-
 CC      := $(CROSS)gcc
 OBJCOPY := $(CROSS)objcopy
+OBJDUMP := $(CROSS)objdump
+NM      := $(CROSS)nm
 SIZE    := $(CROSS)size
 
 FREERTOS_KERNEL ?= /media/igli/externaldrive/soc-sources/FreeRTOS-Kernel
@@ -53,7 +55,8 @@ KERNEL_ASM_SRCS := \
 
 KERNEL_SRCS := $(KERNEL_C_SRCS) $(KERNEL_ASM_SRCS)
 
-APP_SRCS := core1_main.c core1_gic.c core1_tick.c mmu_core1.c core1_libc.c
+APP_SRCS := core1_main.c core1_gic.c core1_tick.c mmu_core1.c core1_libc.c \
+	    wall_tracker.c
 ASM_SRCS := boot_trampoline.S
 
 OBJS := $(addprefix $(BUILD)/,$(notdir $(APP_SRCS:.c=.o))) \
@@ -76,6 +79,12 @@ $(BUILD)/%.o: %.c | $(BUILD)
 # GCC replaces the loops with calls to memset/memcpy and recurses.
 $(BUILD)/core1_libc.o: CFLAGS += -fno-builtin
 
+# The tracker is strictly integer and must not use the NEON/VFP register file
+# even for a struct copy: -mfpu=neon is on the command line because the CA9
+# port needs it, and GCC otherwise turns a 32-byte ROI initialisation into
+# vldr/vst1.64. check-fpu below proves the object stays clean.
+$(BUILD)/wall_tracker.o: CFLAGS += -fno-tree-vectorize -fno-tree-slp-vectorize
+
 $(BUILD)/kernel-%.o: %.c | $(BUILD)
 	$(CC) $(CFLAGS) -c -o $@ $<
 
@@ -85,9 +94,41 @@ $(BUILD)/kernel-portASM.o: $(FREERTOS_KERNEL)/portable/GCC/ARM_CA9/portASM.S | $
 $(BUILD)/%.o: %.S | $(BUILD)
 	$(CC) $(ASFLAGS) -c -o $@ $<
 
-$(BUILD)/core1.elf: $(OBJS) core1_ocram.ld
+# The tracker must stay integer-only. The ARM_CA9 FreeRTOS port itself saves
+# VFP registers in portASM.S, so this gate covers the application objects, not
+# the whole image: a VFP/NEON instruction or a soft-float libcall in either
+# object is a build failure, not a review note.
+FPU_OBJS := $(BUILD)/wall_tracker.o $(BUILD)/core1_main.o
+
+check-fpu: $(FPU_OBJS)
+	@for o in $(FPU_OBJS); do \
+		if $(OBJDUMP) -d "$$o" | grep -Eq '(^|[[:space:]])v[a-z0-9.]+[[:space:]]|(^|[[:space:]])(fmrs|fmsr|fmrx|fmxr|fld|fst)[a-z0-9.]*[[:space:]]'; then \
+			echo "FAIL: VFP/NEON instruction in $$o (tracker must be integer-only)" >&2; \
+			exit 1; \
+		fi; \
+		if $(NM) -u "$$o" | grep -Eq '__aeabi_[fd]'; then \
+			echo "FAIL: soft-float libcall in $$o" >&2; \
+			exit 1; \
+		fi; \
+	done; \
+	echo "check-fpu: integer-only $(notdir $(FPU_OBJS))"
+
+$(BUILD)/core1.elf: $(OBJS) core1_ocram.ld check-fpu
 	$(CC) $(LDFLAGS) -o $@ $(OBJS) $(LDLIBS)
 	$(SIZE) $@
+	@# __image_end includes .bss, so this is the real OCRAM footprint. The
+	@# linker already asserts at least 4 KiB below __stack_top; print the
+	@# number and fail here too, so a size regression names itself.
+	@end=$$($(NM) $@ | awk '$$3 == "__image_end" { print "0x" $$1 }'); \
+	if [ -z "$$end" ]; then \
+		echo "FAIL: __image_end missing from $@" >&2; exit 1; \
+	fi; \
+	guard=$$((0xFFFFEC00)); \
+	if [ $$((end)) -gt $$guard ]; then \
+		echo "FAIL: Core 1 image ends at $$end, past the $$guard stack guard" >&2; \
+		exit 1; \
+	fi; \
+	echo "core1 image end $$end, $$((guard - end)) B headroom before the 4 KiB stack guard"
 
 $(BUILD)/core1.bin: $(BUILD)/core1.elf
 	$(OBJCOPY) -O binary $< $@
@@ -110,4 +151,4 @@ $(BUILD)/core1_stub.bin: $(BUILD)/core1_stub.elf
 clean:
 	rm -rf $(BUILD)
 
-.PHONY: all clean
+.PHONY: all clean check-fpu

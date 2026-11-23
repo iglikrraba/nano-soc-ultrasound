@@ -1,0 +1,1472 @@
+// SPDX-License-Identifier: GPL-2.0-only
+/*
+ * us_daemon.cpp - Core 0 orchestrator: RF UDP -> beamformer -> display.
+ *
+ *    ./us_daemon --rf-port 5000 --listen 0.0.0.0:7000 [--udp] [--frames N]
+ *
+ * The data path is deliberately zero-copy:
+ *
+ *   UdpRfReceiver --(datagram payload)--> RF_A/RF_B mmap (fabric source)
+ *   fabric PIX_A/PIX_B mmap ------------> send()/sendto() to the host
+ *
+ * There is no staging buffer for a pixel frame. The daemon reads the bank
+ * named by FRAME_SEQ, which the fabric is not writing (double buffering,
+ * ADR-0003 #2), and hands the mapping straight to writev()/sendto().
+ *
+ * The only optional piece is the Core 1 shared block: it lives in the same
+ * reserved-memory carve-out as the pools but is not exposed through an mmap
+ * selector (the driver maps RF/PIX/ACC only). A /dev/mem mapping is the
+ * smallest change that does not touch the frozen driver ABI. If it is not
+ * available, frames still stream and the header says telemetry is invalid.
+ */
+#include "us_daemon.hpp"
+
+#include <arpa/inet.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <netinet/in.h>
+#include <netinet/tcp.h>
+#include <signal.h>
+#include <stdarg.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/ioctl.h>
+#include <sys/mman.h>
+#include <sys/poll.h>
+#include <sys/socket.h>
+#include <sys/time.h>
+#include <unistd.h>
+
+#include <cerrno>
+#include <cstring>
+#include <utility>
+
+#if defined(__BYTE_ORDER__) && __BYTE_ORDER__ != __ORDER_LITTLE_ENDIAN__
+#error "us_daemon assumes the little-endian HPS; the wire helpers are explicit"
+#endif
+
+namespace us {
+namespace {
+
+const char *errno_text(int e)
+{
+	return strerror(e);
+}
+
+bool set_sock_timeouts(int fd, int send_s, int recv_ms)
+{
+	struct timeval tv;
+
+	tv.tv_sec = send_s;
+	tv.tv_usec = 0;
+	if (setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv)) != 0)
+		return false;
+
+	tv.tv_sec = recv_ms / 1000;
+	tv.tv_usec = (recv_ms % 1000) * 1000;
+	if (setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv)) != 0)
+		return false;
+	return true;
+}
+
+bool valid_roi_shape(const struct us_disp_ctrl &c)
+{
+	if (c.roi_x0 > c.roi_x1 || c.roi_x1 >= US_DISP_WIDTH)
+		return false;
+	if (c.roi_z0 > c.roi_z1 || c.roi_z1 >= US_DISP_HEIGHT)
+		return false;
+	if (c.roi_xstep == 0 || c.roi_xstep > 16)
+		return false;
+	if (c.roi_smooth == 0 || c.roi_smooth > 15 ||
+	    (c.roi_smooth & 1u) == 0u)
+		return false;
+	if (c.roi_ant0 > c.roi_ant1 || c.roi_post0 > c.roi_post1)
+		return false;
+	if (c.roi_ant1 >= c.roi_post0)
+		return false;
+	if (c.roi_min_span == 0 || c.roi_min_span > c.roi_max_span)
+		return false;
+	return true;
+}
+
+}  // namespace
+
+/* --------------------------------------------------------------------- */
+/* Signal handling                                                       */
+/* --------------------------------------------------------------------- */
+namespace {
+volatile sig_atomic_t g_stop = 0;
+
+[[maybe_unused]] void on_signal(int)
+{
+	g_stop = 1;
+}
+}  // namespace
+
+void daemon_request_stop()
+{
+	g_stop = 1;
+}
+
+void daemon_clear_stop()
+{
+	g_stop = 0;
+}
+
+bool Daemon::stop_requested() const
+{
+	return g_stop != 0;
+}
+
+/* --------------------------------------------------------------------- */
+/* DevBeamformer                                                         */
+/* --------------------------------------------------------------------- */
+DevBeamformer::DevBeamformer(std::string path) : path_(std::move(path))
+{
+}
+
+DevBeamformer::~DevBeamformer()
+{
+	close();
+}
+
+void DevBeamformer::close()
+{
+	if (rf_a_ != nullptr)
+		munmap(rf_a_, rf_len_);
+	if (rf_b_ != nullptr)
+		munmap(rf_b_, rf_len_);
+	if (pix_ != nullptr)
+		munmap(pix_, pix_len_);
+	rf_a_ = nullptr;
+	rf_b_ = nullptr;
+	pix_ = nullptr;
+	if (fd_ >= 0) {
+		::close(fd_);
+		fd_ = -1;
+	}
+}
+
+bool DevBeamformer::open(std::string *err)
+{
+	close();
+
+	fd_ = ::open(path_.c_str(), O_RDWR | O_CLOEXEC);
+	if (fd_ < 0) {
+		if (err)
+			*err = path_ + ": " + errno_text(errno);
+		return false;
+	}
+
+	memset(&info_, 0, sizeof(info_));
+	if (ioctl(fd_, US_IOCTL_GET_INFO, &info_) != 0) {
+		if (err)
+			*err = "GET_INFO: " + std::string(errno_text(errno));
+		close();
+		return false;
+	}
+
+	if (info_.lateral != US_DISP_WIDTH || info_.depth != US_DISP_HEIGHT ||
+	    info_.mmap_window != US_MMAP_WINDOW_SIZE ||
+	    info_.n_banks != US_BANK_COUNT) {
+		if (err)
+			*err = "geometry/bank mismatch: " +
+			       std::to_string(info_.lateral) + "x" +
+			       std::to_string(info_.depth) + ", window " +
+			       std::to_string(info_.mmap_window);
+		close();
+		return false;
+	}
+
+	rf_len_ = US_POOL_RF_BANK_BYTES;
+	pix_len_ = US_POOL_PIX_A_SIZE + US_POOL_PIX_B_SIZE;
+
+	rf_a_ = static_cast<uint8_t *>(mmap(nullptr, rf_len_,
+					    PROT_READ | PROT_WRITE, MAP_SHARED,
+					    fd_, US_MMAP_RF_A));
+	if (rf_a_ == MAP_FAILED) {
+		rf_a_ = nullptr;
+		if (err)
+			*err = "mmap RF_A: " + std::string(errno_text(errno));
+		close();
+		return false;
+	}
+
+	rf_b_ = static_cast<uint8_t *>(mmap(nullptr, rf_len_,
+					    PROT_READ | PROT_WRITE, MAP_SHARED,
+					    fd_, US_MMAP_RF_B));
+	if (rf_b_ == MAP_FAILED) {
+		rf_b_ = nullptr;
+		if (err)
+			*err = "mmap RF_B: " + std::string(errno_text(errno));
+		close();
+		return false;
+	}
+
+	pix_ = static_cast<uint8_t *>(mmap(nullptr, pix_len_,
+					   PROT_READ | PROT_WRITE, MAP_SHARED,
+					   fd_, US_MMAP_PIXEL));
+	if (pix_ == MAP_FAILED) {
+		pix_ = nullptr;
+		if (err)
+			*err = "mmap PIX: " + std::string(errno_text(errno));
+		close();
+		return false;
+	}
+
+	return true;
+}
+
+bool DevBeamformer::get_frame(us_frame_info *fi, std::string *err)
+{
+	if (fd_ < 0 || fi == nullptr) {
+		if (err)
+			*err = "device is not open";
+		return false;
+	}
+	if (ioctl(fd_, US_IOCTL_GET_FRAME, fi) != 0) {
+		if (err)
+			*err = "GET_FRAME: " + std::string(errno_text(errno));
+		return false;
+	}
+	return fi->frame_seq != 0u;
+}
+
+uint8_t *DevBeamformer::rf_bank(int bank)
+{
+	return (bank & 1) != 0 ? rf_b_ : rf_a_;
+}
+
+const uint8_t *DevBeamformer::pixel_bank(uint32_t frame_seq) const
+{
+	if (pix_ == nullptr)
+		return nullptr;
+	return pix_ + (frame_seq & 1u) * US_POOL_PIX_BANK_BYTES;
+}
+
+bool DevBeamformer::pixels_ready(uint32_t frame_seq) const
+{
+	(void)frame_seq;
+	return pix_ != nullptr;
+}
+
+bool DevBeamformer::set_drops(uint32_t drops, std::string *err)
+{
+	uint32_t v = drops;
+
+	if (fd_ < 0 || ioctl(fd_, US_IOCTL_SET_DROPS, &v) != 0) {
+		if (err)
+			*err = "SET_DROPS: " + std::string(errno_text(errno));
+		return false;
+	}
+	return true;
+}
+
+bool DevBeamformer::set_n_pw(uint32_t n_pw, std::string *err)
+{
+	uint32_t v = n_pw;
+
+	if (fd_ < 0 || ioctl(fd_, US_IOCTL_SET_NPW, &v) != 0) {
+		if (err)
+			*err = "SET_NPW: " + std::string(errno_text(errno));
+		return false;
+	}
+	return true;
+}
+
+bool DevBeamformer::set_gain(uint32_t gain_shift, std::string *err)
+{
+	uint32_t v = gain_shift;
+
+	if (fd_ < 0 || ioctl(fd_, US_IOCTL_SET_GAIN, &v) != 0) {
+		if (err)
+			*err = "SET_GAIN: " + std::string(errno_text(errno));
+		return false;
+	}
+	return true;
+}
+
+bool DevBeamformer::set_log_ref(uint32_t peak, std::string *err)
+{
+	uint32_t v = peak;
+
+	if (fd_ < 0 || ioctl(fd_, US_IOCTL_SET_LOG_REF, &v) != 0) {
+		if (err)
+			*err = "SET_LOG_REF: " + std::string(errno_text(errno));
+		return false;
+	}
+	return true;
+}
+
+bool DevBeamformer::set_log_mode(uint32_t mode, std::string *err)
+{
+	uint32_t v = mode;
+
+	if (fd_ < 0 || ioctl(fd_, US_IOCTL_SET_LOG_MODE, &v) != 0) {
+		if (err)
+			*err = "SET_LOG_MODE: " + std::string(errno_text(errno));
+		return false;
+	}
+	return true;
+}
+
+bool DevBeamformer::set_angles(const us_angle *angles, size_t n,
+			       std::string *err)
+{
+	us_angle tab[US_ANGLES_MAX];
+
+	if (fd_ < 0 || angles == nullptr || n == 0 || n > US_ANGLES_MAX) {
+		if (err)
+			*err = "SET_ANGLES: bad argument";
+		return false;
+	}
+	memset(tab, 0, sizeof(tab));
+	memcpy(tab, angles, n * sizeof(tab[0]));
+	if (ioctl(fd_, US_IOCTL_SET_ANGLES, tab) != 0) {
+		if (err)
+			*err = "SET_ANGLES: " + std::string(errno_text(errno));
+		return false;
+	}
+	return true;
+}
+
+bool DevBeamformer::start(std::string *err)
+{
+	if (fd_ < 0 || ioctl(fd_, US_IOCTL_START, 0) != 0) {
+		if (err)
+			*err = "START: " + std::string(errno_text(errno));
+		return false;
+	}
+	return true;
+}
+
+bool DevBeamformer::stop()
+{
+	return fd_ >= 0 && ioctl(fd_, US_IOCTL_STOP, 0) == 0;
+}
+
+/* --------------------------------------------------------------------- */
+/* SharedTelemetry                                                       */
+/* --------------------------------------------------------------------- */
+SharedTelemetry::~SharedTelemetry()
+{
+	close();
+}
+
+void SharedTelemetry::close()
+{
+	if (map_ != nullptr)
+		munmap(map_, map_len_);
+	map_ = nullptr;
+	map_len_ = 0;
+	block_ = nullptr;
+	bytes_ = 0;
+}
+
+bool SharedTelemetry::open_devmem(const std::string &path, std::string *err)
+{
+	long page = sysconf(_SC_PAGESIZE);
+	uint32_t base = US_CORE1_SHARED_PHYS;
+
+	close();
+
+	if (page <= 0) {
+		if (err)
+			*err = "unknown page size";
+		return false;
+	}
+
+	int fd = ::open(path.c_str(), O_RDWR | O_SYNC | O_CLOEXEC);
+	if (fd < 0) {
+		if (err)
+			*err = path + ": " + errno_text(errno);
+		return false;
+	}
+
+	uint32_t aligned = base & ~(static_cast<uint32_t>(page) - 1u);
+	size_t delta = base - aligned;
+	map_len_ = delta + US_CORE1_SHARED_SIZE;
+	map_ = static_cast<uint8_t *>(mmap(nullptr, map_len_,
+					   PROT_READ | PROT_WRITE, MAP_SHARED,
+					   fd, static_cast<off_t>(aligned)));
+	int saved = errno;
+	::close(fd);
+	if (map_ == MAP_FAILED) {
+		map_ = nullptr;
+		map_len_ = 0;
+		if (err)
+			*err = "mmap " + path + ": " + errno_text(saved);
+		return false;
+	}
+
+	block_ = map_ + delta;
+	bytes_ = US_CORE1_SHARED_SIZE;
+	return true;
+}
+
+void SharedTelemetry::attach(volatile uint8_t *block, size_t bytes)
+{
+	close();
+	block_ = block;
+	bytes_ = bytes;
+}
+
+bool SharedTelemetry::read(us_tracker_telemetry *out) const
+{
+	const volatile struct us_tracker_telemetry *t;
+
+	if (block_ == nullptr || out == nullptr || bytes_ <
+	    US_TRACKER_SHARED_OFFSET + sizeof(struct us_tracker_telemetry))
+		return false;
+
+	t = reinterpret_cast<const volatile struct us_tracker_telemetry *>(
+		block_ + US_TRACKER_SHARED_OFFSET);
+
+	for (int attempt = 0; attempt < 4; ++attempt) {
+		uint16_t s1;
+		us_tracker_telemetry snap;
+
+		s1 = t->seq;
+		__sync_synchronize();
+		if ((s1 & 1u) != 0u)
+			continue;
+
+		snap.magic = t->magic;
+		snap.version = t->version;
+		snap.seq = t->seq;
+		snap.frame_seq = t->frame_seq;
+		snap.frames_tracked = t->frames_tracked;
+		snap.frames_missed = t->frames_missed;
+		snap.flags = t->flags;
+		snap.diameter_q6 = t->diameter_q6;
+		snap.anterior_depth_q6 = t->anterior_depth_q6;
+		snap.posterior_depth_q6 = t->posterior_depth_q6;
+		snap.wall_velocity_q6 = t->wall_velocity_q6;
+		snap.lumen_velocity_q6 = t->lumen_velocity_q6;
+		snap.jitter_us_last = t->jitter_us_last;
+		snap.jitter_us_mean = t->jitter_us_mean;
+		snap.jitter_us_max = t->jitter_us_max;
+		snap.interval_us_last = t->interval_us_last;
+		snap.quality_q8 = t->quality_q8;
+		snap.peak_env = t->peak_env;
+		snap.scan_us = t->scan_us;
+		snap.ant_peak = t->ant_peak;
+		snap.post_peak = t->post_peak;
+		snap.noise_floor = t->noise_floor;
+		snap.timer_hz = t->timer_hz;
+		snap.control_seq = t->control_seq;
+		snap.ant_z = t->ant_z;
+		snap.post_z = t->post_z;
+		__sync_synchronize();
+
+		if (t->seq != s1 || (s1 & 1u) != 0u)
+			continue;
+		if (snap.magic != US_TRACKER_SHARED_MAGIC ||
+		    snap.version != US_TRACKER_SHARED_VERSION)
+			continue;
+
+		*out = snap;
+		return true;
+	}
+	return false;
+}
+
+uint32_t SharedTelemetry::applied_seq() const
+{
+	const volatile struct us_tracker_control *c;
+
+	if (block_ == nullptr)
+		return 0u;
+	c = reinterpret_cast<const volatile struct us_tracker_control *>(
+		block_ + US_TRACKER_CTRL_OFFSET);
+	return c->applied_seq;
+}
+
+uint32_t SharedTelemetry::status() const
+{
+	const volatile struct us_tracker_control *c;
+
+	if (block_ == nullptr)
+		return US_TRACK_CFG_BAD_MAGIC;
+	c = reinterpret_cast<const volatile struct us_tracker_control *>(
+		block_ + US_TRACKER_CTRL_OFFSET);
+	return c->status;
+}
+
+bool SharedTelemetry::write_control(const struct us_disp_ctrl &ctrl,
+				    uint32_t *seq, std::string *err)
+{
+	volatile struct us_tracker_control *c;
+	uint32_t cur;
+
+	if (block_ == nullptr) {
+		if (err)
+			*err = "shared block is not mapped";
+		return false;
+	}
+	if (bytes_ < US_TRACKER_CTRL_OFFSET + sizeof(struct us_tracker_control)) {
+		if (err)
+			*err = "shared mapping is too small for the mailbox";
+		return false;
+	}
+
+	c = reinterpret_cast<volatile struct us_tracker_control *>(
+		block_ + US_TRACKER_CTRL_OFFSET);
+
+	/* A command sequence must move forward even if the daemon restarted
+	 * while Core 1 kept its applied_seq. */
+	cur = c->seq;
+	if (next_seq_ <= cur)
+		next_seq_ = cur + 1u;
+
+	c->magic = US_TRACKER_CTRL_MAGIC;
+	c->version = US_TRACKER_CTRL_VERSION;
+	c->flags = 0u;
+	c->roi_x0 = ctrl.roi_x0;
+	c->roi_x1 = ctrl.roi_x1;
+	c->roi_z0 = ctrl.roi_z0;
+	c->roi_z1 = ctrl.roi_z1;
+	c->roi_ant0 = ctrl.roi_ant0;
+	c->roi_ant1 = ctrl.roi_ant1;
+	c->roi_post0 = ctrl.roi_post0;
+	c->roi_post1 = ctrl.roi_post1;
+	c->roi_min_span = ctrl.roi_min_span;
+	c->roi_max_span = ctrl.roi_max_span;
+	c->roi_xstep = ctrl.roi_xstep;
+	c->roi_smooth = ctrl.roi_smooth;
+	c->roi_min_contrast_q8 = ctrl.roi_min_contrast_q8;
+	__sync_synchronize();
+	c->seq = next_seq_;
+	__sync_synchronize();
+
+	if (seq != nullptr)
+		*seq = next_seq_;
+	next_seq_++;
+	return true;
+}
+
+/* --------------------------------------------------------------------- */
+/* FrameLink                                                             */
+/* --------------------------------------------------------------------- */
+FrameLink::~FrameLink()
+{
+	close();
+}
+
+void FrameLink::close_client()
+{
+	if (client_fd_ >= 0) {
+		::close(client_fd_);
+		client_fd_ = -1;
+	}
+	ctrl_len_ = 0;
+}
+
+void FrameLink::close()
+{
+	close_client();
+	if (listen_fd_ >= 0) {
+		::close(listen_fd_);
+		listen_fd_ = -1;
+	}
+	if (udp_fd_ >= 0) {
+		::close(udp_fd_);
+		udp_fd_ = -1;
+	}
+}
+
+bool FrameLink::open(const Config &cfg, std::string *err)
+{
+	struct sockaddr_in sa;
+	int one = 1;
+
+	close();
+	transport_ = cfg.transport;
+	peer_closed_ = false;
+	have_peer_ = cfg.peer_port != 0 && !cfg.peer_addr.empty();
+
+	memset(&sa, 0, sizeof(sa));
+	sa.sin_family = AF_INET;
+	sa.sin_port = htons(cfg.port);
+	if (inet_pton(AF_INET, cfg.bind_addr.c_str(), &sa.sin_addr) != 1) {
+		if (err)
+			*err = "bad bind address: " + cfg.bind_addr;
+		return false;
+	}
+
+	if (transport_ == Transport::Tcp) {
+		listen_fd_ = ::socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
+		if (listen_fd_ < 0) {
+			if (err)
+				*err = "socket: " + std::string(errno_text(errno));
+			return false;
+		}
+		(void)setsockopt(listen_fd_, SOL_SOCKET, SO_REUSEADDR, &one,
+				 sizeof(one));
+		if (::bind(listen_fd_, reinterpret_cast<sockaddr *>(&sa),
+			   sizeof(sa)) != 0) {
+			if (err)
+				*err = "bind " + cfg.bind_addr + ":" +
+				       std::to_string(cfg.port) + ": " +
+				       errno_text(errno);
+			close();
+			return false;
+		}
+		if (::listen(listen_fd_, cfg.backlog) != 0) {
+			if (err)
+				*err = "listen: " + std::string(errno_text(errno));
+			close();
+			return false;
+		}
+	} else {
+		udp_fd_ = ::socket(AF_INET, SOCK_DGRAM | SOCK_CLOEXEC, 0);
+		if (udp_fd_ < 0) {
+			if (err)
+				*err = "socket: " + std::string(errno_text(errno));
+			return false;
+		}
+		(void)setsockopt(udp_fd_, SOL_SOCKET, SO_REUSEADDR, &one,
+				 sizeof(one));
+		if (::bind(udp_fd_, reinterpret_cast<sockaddr *>(&sa),
+			   sizeof(sa)) != 0) {
+			if (err)
+				*err = "bind " + cfg.bind_addr + ":" +
+				       std::to_string(cfg.port) + ": " +
+				       errno_text(errno);
+			close();
+			return false;
+		}
+		if (have_peer_) {
+			struct sockaddr_in peer;
+
+			memset(&peer, 0, sizeof(peer));
+			peer.sin_family = AF_INET;
+			peer.sin_port = htons(cfg.peer_port);
+			if (inet_pton(AF_INET, cfg.peer_addr.c_str(),
+				      &peer.sin_addr) != 1) {
+				if (err)
+					*err = "bad peer address: " +
+					       cfg.peer_addr;
+				close();
+				return false;
+			}
+			memcpy(&peer_, &peer, sizeof(peer));
+			peer_len_ = sizeof(peer);
+		}
+	}
+
+	socklen_t slen = sizeof(sa);
+	int fd = transport_ == Transport::Tcp ? listen_fd_ : udp_fd_;
+	if (::getsockname(fd, reinterpret_cast<sockaddr *>(&sa), &slen) == 0)
+		port_ = ntohs(sa.sin_port);
+
+	return true;
+}
+
+bool FrameLink::can_send() const
+{
+	if (transport_ == Transport::Tcp)
+		return client_fd_ >= 0;
+	return udp_fd_ >= 0 && have_peer_;
+}
+
+int FrameLink::accept(std::string *err)
+{
+	struct sockaddr_in peer;
+	socklen_t len = sizeof(peer);
+	int fd;
+	int one = 1;
+
+	if (transport_ != Transport::Tcp || listen_fd_ < 0)
+		return 0;
+
+	fd = ::accept4(listen_fd_, reinterpret_cast<sockaddr *>(&peer), &len,
+		       SOCK_CLOEXEC);
+	if (fd < 0) {
+		if (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR)
+			return 0;
+		if (err)
+			*err = "accept: " + std::string(errno_text(errno));
+		return -1;
+	}
+
+	(void)setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
+	(void)set_sock_timeouts(fd, 2, 100);
+	close_client();
+	client_fd_ = fd;
+	ctrl_len_ = 0;
+	peer_closed_ = false;
+	return 1;
+}
+
+bool FrameLink::write_all(const void *data, size_t len, std::string *err)
+{
+	const uint8_t *p = static_cast<const uint8_t *>(data);
+
+	while (len != 0u) {
+		ssize_t n = ::send(client_fd_, p, len, MSG_NOSIGNAL);
+
+		if (n < 0) {
+			if (errno == EINTR)
+				continue;
+			if (err)
+				*err = "send: " + std::string(errno_text(errno));
+			return false;
+		}
+		if (n == 0) {
+			if (err)
+				*err = "send: peer closed";
+			return false;
+		}
+		p += static_cast<size_t>(n);
+		len -= static_cast<size_t>(n);
+	}
+	return true;
+}
+
+int FrameLink::recv_ctrl(struct us_disp_ctrl *out, std::string *err)
+{
+	if (out == nullptr)
+		return -1;
+
+	if (transport_ == Transport::Udp) {
+		uint8_t buf[US_DISP_CTRL_LEN];
+		struct sockaddr_storage from;
+		socklen_t from_len = sizeof(from);
+		ssize_t n;
+
+		if (udp_fd_ < 0)
+			return -1;
+		n = ::recvfrom(udp_fd_, buf, sizeof(buf), MSG_DONTWAIT,
+			       reinterpret_cast<sockaddr *>(&from), &from_len);
+		if (n < 0) {
+			if (errno == EAGAIN || errno == EWOULDBLOCK ||
+			    errno == EINTR)
+				return 0;
+			if (err)
+				*err = "recvfrom: " +
+				       std::string(errno_text(errno));
+			return -1;
+		}
+		if (n != static_cast<ssize_t>(US_DISP_CTRL_LEN))
+			return 0;
+
+		memcpy(out, buf, sizeof(*out));
+		us_disp_ctrl_ntoh(out);
+
+		/* Learn the viewer from its first control datagram. */
+		if (!have_peer_ && from.ss_family == AF_INET) {
+			memcpy(&peer_, &from, sizeof(struct sockaddr_in));
+			peer_len_ = sizeof(struct sockaddr_in);
+			have_peer_ = true;
+		}
+		return 1;
+	}
+
+	if (client_fd_ < 0)
+		return 0;
+
+	for (;;) {
+		ssize_t n = ::recv(client_fd_, ctrl_buf_ + ctrl_len_,
+				   US_DISP_CTRL_LEN - ctrl_len_, MSG_DONTWAIT);
+
+		if (n < 0) {
+			if (errno == EAGAIN || errno == EWOULDBLOCK ||
+			    errno == EINTR)
+				return 0;
+			if (err)
+				*err = "recv: " + std::string(errno_text(errno));
+			return -1;
+		}
+		if (n == 0) {
+			close_client();
+			peer_closed_ = true;
+			return 0;
+		}
+
+		ctrl_len_ += static_cast<size_t>(n);
+		if (ctrl_len_ < US_DISP_CTRL_LEN)
+			continue;
+
+		memcpy(out, ctrl_buf_, sizeof(*out));
+		us_disp_ctrl_ntoh(out);
+		ctrl_len_ = 0;
+		return 1;
+	}
+}
+
+bool FrameLink::send_ctrl(const struct us_disp_ctrl &ctrl, std::string *err)
+{
+	struct us_disp_ctrl wire = ctrl;
+
+	us_disp_ctrl_hton(&wire);
+
+	if (transport_ == Transport::Tcp) {
+		if (client_fd_ < 0) {
+			if (err)
+				*err = "no TCP client";
+			return false;
+		}
+		return write_all(&wire, sizeof(wire), err);
+	}
+
+	if (!ensure_peer(err))
+		return false;
+	if (::sendto(udp_fd_, &wire, sizeof(wire), 0,
+		     reinterpret_cast<sockaddr *>(&peer_), peer_len_) !=
+	    static_cast<ssize_t>(sizeof(wire))) {
+		if (err)
+			*err = "sendto control: " + std::string(errno_text(errno));
+		return false;
+	}
+	return true;
+}
+
+bool FrameLink::ensure_peer(std::string *err)
+{
+	if (transport_ == Transport::Tcp)
+		return client_fd_ >= 0;
+	if (!have_peer_) {
+		if (err)
+			*err = "no UDP peer yet (send a control datagram first)";
+		return false;
+	}
+	return true;
+}
+
+bool FrameLink::send_frame(const struct us_disp_frame_hdr &hdr,
+			   const uint8_t *payload, size_t len, std::string *err)
+{
+	struct us_disp_frame_hdr wire = hdr;
+
+	if (payload == nullptr || len != US_DISP_PIX_BYTES) {
+		if (err)
+			*err = "frame payload must be exactly 192 KiB";
+		return false;
+	}
+
+	us_disp_frame_hdr_hton(&wire);
+
+	if (transport_ == Transport::Tcp) {
+		if (client_fd_ < 0) {
+			if (err)
+				*err = "no TCP client";
+			return false;
+		}
+		if (!write_all(&wire, sizeof(wire), err))
+			return false;
+		return write_all(payload, len, err);
+	}
+
+	if (!ensure_peer(err))
+		return false;
+
+	/* Split the record into MTU-sized datagrams. The chunk header is part
+	 * of the record addressing: byte_offset is relative to the complete
+	 * 96-byte header + 192 KiB payload, so a chunk may straddle the
+	 * header/payload boundary. */
+	uint8_t buf[US_DISP_UDP_PAYLOAD_MAX];
+	const size_t total = US_DISP_HDR_LEN + len;
+	size_t off = 0;
+	uint16_t idx = 0;
+
+	while (off < total) {
+		size_t chunk = total - off;
+
+		if (chunk > US_DISP_UDP_DATA_MAX)
+			chunk = US_DISP_UDP_DATA_MAX;
+
+		struct us_disp_chunk_hdr ch;
+		memset(&ch, 0, sizeof(ch));
+		ch.magic = US_DISP_CHUNK_MAGIC;
+		ch.version = US_DISP_CHUNK_VERSION;
+		ch.flags = (off + chunk >= total) ? US_DISP_CHUNK_FLAG_LAST : 0u;
+		ch.frame_seq = hdr.frame_seq;
+		ch.record_bytes = static_cast<uint32_t>(US_DISP_RECORD_BYTES);
+		ch.byte_offset = static_cast<uint32_t>(off);
+		ch.chunk_index = idx;
+		ch.chunk_count = static_cast<uint16_t>(US_DISP_UDP_CHUNKS);
+		ch.chunk_bytes = static_cast<uint16_t>(US_DISP_CHUNK_LEN + chunk);
+		ch.hdr_len = US_DISP_CHUNK_LEN;
+
+		memcpy(buf, &ch, sizeof(ch));
+		us_disp_chunk_hdr_hton(
+			reinterpret_cast<struct us_disp_chunk_hdr *>(buf));
+
+		/* Copy from the record view: header bytes for the first chunk,
+		 * payload bytes for the rest, without materialising the record. */
+		for (size_t i = 0; i < chunk; ++i) {
+			size_t rec = off + i;
+
+			buf[US_DISP_CHUNK_LEN + i] =
+				(rec < US_DISP_HDR_LEN)
+					? reinterpret_cast<const uint8_t *>(&wire)[rec]
+					: payload[rec - US_DISP_HDR_LEN];
+		}
+
+		ssize_t n = ::sendto(udp_fd_, buf, US_DISP_CHUNK_LEN + chunk,
+				     0, reinterpret_cast<sockaddr *>(&peer_),
+				     peer_len_);
+		if (n != static_cast<ssize_t>(US_DISP_CHUNK_LEN + chunk)) {
+			if (err)
+				*err = "sendto chunk: " +
+				       std::string(errno_text(errno));
+			return false;
+		}
+		off += chunk;
+		idx++;
+	}
+	return true;
+}
+
+/* --------------------------------------------------------------------- */
+/* Daemon                                                                */
+/* --------------------------------------------------------------------- */
+Daemon::Daemon(Config cfg, Beamformer &bf, UdpRfReceiver &rf,
+	       SharedTelemetry &shm, FrameLink &link)
+	: cfg_(cfg), bf_(bf), rf_(rf), shm_(shm), link_(link)
+{
+}
+
+void Daemon::log(const char *fmt, ...) const
+{
+	va_list ap;
+
+	if (!cfg_.verbose)
+		return;
+	va_start(ap, fmt);
+	vfprintf(stderr, fmt, ap);
+	va_end(ap);
+}
+
+void Daemon::install_rf_callback()
+{
+	rf_.set_frame_callback([this](const RfFrame &f) {
+		uint32_t drops = 0;
+		std::string e;
+
+		for (uint32_t a = 0; a < f.n_pw && a < static_cast<uint32_t>(kMaxAngles); ++a)
+			drops += f.slot[a].missing;
+
+		last_drops_ = drops;
+		stats_.ingest_drops += drops;
+		if (!bf_.set_drops(drops, &e))
+			log("SET_DROPS failed: %s\n", e.c_str());
+	});
+}
+
+bool Daemon::apply_control(const struct us_disp_ctrl &in,
+			   struct us_disp_ctrl *ack)
+{
+	struct us_disp_ctrl out;
+	std::string e;
+	uint32_t flags = US_DISP_ACK_OK;
+
+	memset(&out, 0, sizeof(out));
+	out.magic = US_DISP_CTRL_MAGIC;
+	out.version = US_DISP_CTRL_VERSION;
+	out.type = US_DISP_CTRL_ACK;
+	out.len = US_DISP_CTRL_LEN;
+	out.seq = in.seq;
+
+	if (in.magic != US_DISP_CTRL_MAGIC ||
+	    in.version != US_DISP_CTRL_VERSION || in.len != US_DISP_CTRL_LEN)
+		return false;
+
+	/* Validate before touching the hardware: a rejected field must not
+	 * leave a half-applied display configuration. */
+	if ((in.n_pw != 1 && in.n_pw != 3 && in.n_pw != 5) ||
+	    in.gain_shift > 31 || in.debug_x2 > 1 ||
+	    in.log_ref_peak > 0x3FFFFu)
+		flags |= US_DISP_ACK_BAD_FIELD;
+
+	if (flags == US_DISP_ACK_OK) {
+		if (!bf_.set_n_pw(in.n_pw, &e) ||
+		    !bf_.set_gain(in.gain_shift, &e) ||
+		    !bf_.set_log_mode(in.debug_x2, &e) ||
+		    !bf_.set_log_ref(in.log_ref_peak, &e)) {
+			flags |= US_DISP_ACK_BAD_FIELD;
+			log("control ioctl failed: %s\n", e.c_str());
+		}
+
+		for (uint32_t i = 0; i < in.n_pw; ++i)
+			angles_[i].theta_q21 = in.theta_q21[i];
+		n_angles_ = in.n_pw;
+		if (n_angles_ != 0 &&
+		    !bf_.set_angles(angles_, n_angles_, &e)) {
+			flags |= US_DISP_ACK_BAD_FIELD;
+			log("SET_ANGLES failed: %s\n", e.c_str());
+		}
+
+		n_pw_ = in.n_pw;
+		gain_shift_ = in.gain_shift;
+		debug_x2_ = in.debug_x2;
+		log_ref_peak_ = in.log_ref_peak;
+		ctrl_seq_ = in.seq;
+	}
+
+	/* The ROI goes through the shared mailbox, never through the driver:
+	 * Core 1 owns the tracker and the 4 KiB block is already reserved. */
+	if (valid_roi_shape(in)) {
+		if (shm_.attached()) {
+			uint32_t seq = 0;
+
+			if (shm_.write_control(in, &seq, &e)) {
+				/* Core 1 applies on its next frame. A status from
+				 * an already-applied sequence is authoritative;
+				 * a newer one is still in flight. */
+				if (shm_.applied_seq() >= seq &&
+				    shm_.status() != US_TRACK_CFG_OK)
+					flags |= US_DISP_ACK_ROI_INVALID;
+			} else {
+				flags |= US_DISP_ACK_NO_SHARED;
+				log("ROI mailbox write failed: %s\n", e.c_str());
+			}
+		} else {
+			flags |= US_DISP_ACK_NO_SHARED;
+		}
+	} else {
+		flags |= US_DISP_ACK_ROI_INVALID;
+	}
+
+	out.flags = static_cast<uint16_t>(flags);
+	out.n_pw = static_cast<uint8_t>(n_pw_);
+	out.gain_shift = static_cast<uint8_t>(gain_shift_);
+	out.debug_x2 = static_cast<uint8_t>(debug_x2_);
+	out.log_ref_peak = log_ref_peak_;
+	out.roi_x0 = in.roi_x0;
+	out.roi_x1 = in.roi_x1;
+	out.roi_z0 = in.roi_z0;
+	out.roi_z1 = in.roi_z1;
+	out.roi_ant0 = in.roi_ant0;
+	out.roi_ant1 = in.roi_ant1;
+	out.roi_post0 = in.roi_post0;
+	out.roi_post1 = in.roi_post1;
+	out.roi_min_span = in.roi_min_span;
+	out.roi_max_span = in.roi_max_span;
+	out.roi_min_contrast_q8 = in.roi_min_contrast_q8;
+	out.roi_xstep = in.roi_xstep;
+	out.roi_smooth = in.roi_smooth;
+	for (uint32_t i = 0; i < US_ANGLES_MAX; ++i)
+		out.theta_q21[i] = angles_[i].theta_q21;
+
+	if (ack != nullptr)
+		*ack = out;
+	return true;
+}
+
+bool Daemon::handle_control(const struct us_disp_ctrl &in)
+{
+	struct us_disp_ctrl ack;
+	std::string e;
+
+	if (!apply_control(in, &ack))
+		return false;
+	if (!link_.send_ctrl(ack, &e)) {
+		stats_.link_errors++;
+		log("control ACK failed: %s\n", e.c_str());
+		return false;
+	}
+	stats_.control_tx++;
+	return true;
+}
+
+bool Daemon::export_frame(const us_frame_info &fi)
+{
+	const uint8_t *pix;
+	struct us_tracker_telemetry tel;
+	bool tel_valid;
+	struct us_disp_frame_hdr h;
+	std::string e;
+
+	if (!link_.can_send())
+		return false;
+
+	if (!bf_.pixels_ready(fi.frame_seq))
+		return false;
+
+	pix = bf_.pixel_bank(fi.frame_seq);
+	if (pix == nullptr)
+		return false;
+
+	memset(&tel, 0, sizeof(tel));
+	tel_valid = shm_.read(&tel);
+	if (tel_valid)
+		stats_.telemetry_valid++;
+	else
+		stats_.telemetry_invalid++;
+
+	memset(&h, 0, sizeof(h));
+	h.magic = US_DISP_MAGIC;
+	h.version = US_DISP_VERSION;
+	h.hdr_len = US_DISP_HDR_LEN;
+	h.frame_seq = fi.frame_seq;
+	h.width = US_DISP_WIDTH;
+	h.height = US_DISP_HEIGHT;
+	h.angle_mask = fi.angle_mask;
+	h.n_pw = static_cast<uint8_t>(fi.n_pw != 0 ? fi.n_pw : n_pw_);
+	h.log_mode = static_cast<uint8_t>(debug_x2_);
+	h.debug_x2 = static_cast<uint8_t>(debug_x2_);
+	h.tracker_flags = tel_valid ? static_cast<uint8_t>(tel.flags & 0xFFu) : 0u;
+	h.peak_env = tel_valid ? tel.peak_env : 0u;
+	h.drops = fi.drops;
+	h.lumen_diameter_q6 = tel_valid ? tel.diameter_q6 : 0;
+	h.ant_depth_q6 = tel_valid ? tel.anterior_depth_q6 : 0;
+	h.post_depth_q6 = tel_valid ? tel.posterior_depth_q6 : 0;
+	h.wall_vel_q6 = tel_valid ? tel.wall_velocity_q6 : 0;
+	h.lumen_vel_q6 = tel_valid ? tel.lumen_velocity_q6 : 0;
+	h.jitter_us_last = tel_valid ? tel.jitter_us_last : 0u;
+	h.jitter_us_mean = tel_valid ? tel.jitter_us_mean : 0u;
+	h.jitter_us_max = tel_valid ? tel.jitter_us_max : 0u;
+	h.frames_missed = tel_valid ? tel.frames_missed : 0u;
+	h.quality_q8 = tel_valid ? tel.quality_q8 : 0u;
+	h.payload_bytes = US_DISP_PIX_BYTES;
+	h.telemetry_frame_seq = tel_valid ? tel.frame_seq : 0u;
+	h.scan_us = tel_valid ? tel.scan_us : 0u;
+	h.flags = us_disp_frame_status(&h, tel_valid ? 1 : 0);
+	h.payload_crc32 = us_disp_crc32(pix, US_DISP_PIX_BYTES);
+
+	if (!link_.send_frame(h, pix, US_DISP_PIX_BYTES, &e)) {
+		stats_.link_errors++;
+		log("frame send failed: %s\n", e.c_str());
+		link_.close_client();
+		return false;
+	}
+
+	stats_.frames_exported++;
+	stats_.bytes_exported += US_DISP_RECORD_BYTES;
+	log("frame %u exported (%u B, telemetry %s)\n", fi.frame_seq,
+	    static_cast<unsigned>(US_DISP_RECORD_BYTES),
+	    tel_valid ? "valid" : "missing");
+	return true;
+}
+
+int Daemon::run_once(int timeout_ms)
+{
+	struct pollfd pfd[3];
+	int n = 0;
+	int link_slot = -1;
+	int rf_slot = -1;
+	int bf_slot = -1;
+	bool rf_ready = false;
+	bool link_ready = false;
+	bool exported = false;
+	std::string e;
+
+	link_ready = false;
+
+	if (link_.fd() >= 0) {
+		link_slot = n;
+		pfd[n].fd = link_.fd();
+		pfd[n].events = POLLIN;
+		pfd[n].revents = 0;
+		n++;
+	}
+	if (rf_.socket_fd() >= 0) {
+		rf_slot = n;
+		pfd[n].fd = rf_.socket_fd();
+		pfd[n].events = POLLIN;
+		pfd[n].revents = 0;
+		n++;
+	}
+	if (bf_.event_fd() >= 0) {
+		bf_slot = n;
+		pfd[n].fd = bf_.event_fd();
+		pfd[n].events = POLLIN;
+		pfd[n].revents = 0;
+		n++;
+	}
+
+	if (n == 0)
+		return 0;
+
+	int pr = ::poll(pfd, static_cast<nfds_t>(n), timeout_ms);
+	if (pr < 0) {
+		if (errno == EINTR)
+			return 0;
+		return -1;
+	}
+	if (pr == 0)
+		return 0;
+
+	if (link_slot >= 0 &&
+	    (pfd[link_slot].revents & (POLLIN | POLLHUP | POLLERR)) != 0) {
+		link_ready = true;
+		if (link_.listening()) {
+			(void)link_.accept(&e);
+		} else {
+			for (;;) {
+				struct us_disp_ctrl c;
+
+				int r = link_.recv_ctrl(&c, &e);
+
+				if (r <= 0) {
+					if (r < 0)
+						stats_.link_errors++;
+					break;
+				}
+				stats_.control_rx++;
+				(void)handle_control(c);
+			}
+			if (link_.peer_closed())
+				log("TCP viewer disconnected\n");
+		}
+	}
+
+	if (rf_slot >= 0 &&
+	    (pfd[rf_slot].revents & (POLLIN | POLLERR)) != 0) {
+		rf_ready = true;
+		int r = rf_.poll_once();
+
+		if (r < 0) {
+			log("recvmmsg: %s\n", errno_text(errno));
+			stats_.link_errors++;
+		} else {
+			stats_.rf_packets = rf_.stats().packets;
+		}
+	}
+
+	if (bf_slot >= 0 &&
+	    (pfd[bf_slot].revents & (POLLIN | POLLERR)) != 0) {
+		us_frame_info fi;
+
+		memset(&fi, 0, sizeof(fi));
+		if (bf_.get_frame(&fi, &e) && fi.frame_seq != 0u &&
+		    (!have_last_seq_ || fi.frame_seq != last_seq_)) {
+			have_last_seq_ = true;
+			last_seq_ = fi.frame_seq;
+			if (export_frame(fi)) {
+				exported = true;
+			} else {
+				stats_.frames_skipped++;
+			}
+		} else if (!rf_ready && !link_ready &&
+			   (pfd[bf_slot].revents & POLLIN) != 0) {
+			/* The driver's poll is level-style ("frame_seq != 0"),
+			 * so without a fresh frame it stays readable forever.
+			 * Yield briefly instead of spinning at 100%. */
+			(void)::poll(nullptr, 0, 2);
+		}
+	}
+
+	return exported ? 1 : 0;
+}
+
+int Daemon::run()
+{
+	if (cfg_.start_beamformer) {
+		std::string e;
+
+		if (!bf_.start(&e)) {
+			fprintf(stderr, "us_daemon: START failed: %s\n", e.c_str());
+			return 1;
+		}
+	}
+
+	install_rf_callback();
+
+	while (!stop_requested()) {
+		int r = run_once(cfg_.poll_timeout_ms);
+
+		if (r < 0)
+			return 1;
+		if (cfg_.frames > 0 &&
+		    stats_.frames_exported >= static_cast<uint64_t>(cfg_.frames))
+			break;
+	}
+
+	return stats_.frames_exported > 0 || cfg_.frames == 0 ? 0 : 1;
+}
+
+}  // namespace us
+
+/* --------------------------------------------------------------------- */
+/* Standalone main                                                       */
+/* --------------------------------------------------------------------- */
+#ifndef US_DAEMON_NO_MAIN
+static void usage(const char *argv0)
+{
+	printf("usage: %s [options]\n"
+	       "  --dev PATH          beamformer device (default /dev/us_beamformer)\n"
+	       "  --rf-bind ADDR      RF UDP bind address (default 0.0.0.0)\n"
+	       "  --rf-port PORT      RF UDP port (default 5000)\n"
+	       "  --listen ADDR:PORT  display bind address (default 0.0.0.0:7000)\n"
+	       "  --udp               use UDP chunks instead of a TCP stream\n"
+	       "  --peer ADDR:PORT    UDP viewer, if it does not send control first\n"
+	       "  --shared PATH       Core 1 shared block device (default /dev/mem)\n"
+	       "  --no-shared         run without Core 1 telemetry/ROI mailbox\n"
+	       "  --no-start          do not issue US_IOCTL_START\n"
+	       "  --frames N          exit after N exported frames (0 = forever)\n"
+	       "  --rt-priority N     try SCHED_FIFO for the ingest loop\n"
+	       "  --verbose           per-frame log line\n"
+	       "  --quiet             no startup banner\n",
+	       argv0);
+}
+
+static bool parse_endpoint(const std::string &s, std::string *addr,
+			   uint16_t *port)
+{
+	size_t colon = s.rfind(':');
+
+	if (colon == std::string::npos || colon == 0)
+		return false;
+	*addr = s.substr(0, colon);
+	const std::string p = s.substr(colon + 1);
+	if (p.empty())
+		return false;
+	char *end = nullptr;
+	unsigned long v = strtoul(p.c_str(), &end, 10);
+	if (end == nullptr || *end != '\0' || v == 0 || v > 65535)
+		return false;
+	*port = static_cast<uint16_t>(v);
+	return true;
+}
+
+int main(int argc, char **argv)
+{
+	us::Daemon::Config cfg;
+	us::FrameLink::Config link_cfg;
+	std::string dev = "/dev/us_beamformer";
+	std::string rf_bind = "0.0.0.0";
+	uint16_t rf_port = 5000;
+	std::string shared = "/dev/mem";
+	bool use_shared = true;
+	bool quiet = false;
+	int rt_priority = 0;
+
+	for (int i = 1; i < argc; ++i) {
+		std::string a = argv[i];
+		auto next = [&](const char *what) -> const char * {
+			if (i + 1 >= argc) {
+				fprintf(stderr, "%s needs %s\n", argv[0], what);
+				exit(2);
+			}
+			return argv[++i];
+		};
+
+		if (a == "--dev") {
+			dev = next("a path");
+		} else if (a == "--rf-bind") {
+			rf_bind = next("an address");
+		} else if (a == "--rf-port") {
+			rf_port = static_cast<uint16_t>(strtoul(next("a port"), nullptr, 10));
+		} else if (a == "--listen") {
+			if (!parse_endpoint(next("ADDR:PORT"), &link_cfg.bind_addr,
+					    &link_cfg.port)) {
+				fprintf(stderr, "bad --listen endpoint\n");
+				return 2;
+			}
+		} else if (a == "--udp") {
+			link_cfg.transport = us::FrameLink::Transport::Udp;
+		} else if (a == "--peer") {
+			std::string pa;
+			uint16_t pp = 0;
+
+			if (!parse_endpoint(next("ADDR:PORT"), &pa, &pp)) {
+				fprintf(stderr, "bad --peer endpoint\n");
+				return 2;
+			}
+			link_cfg.peer_addr = pa;
+			link_cfg.peer_port = pp;
+		} else if (a == "--shared") {
+			shared = next("a path");
+		} else if (a == "--no-shared") {
+			use_shared = false;
+		} else if (a == "--no-start") {
+			cfg.start_beamformer = false;
+		} else if (a == "--frames") {
+			cfg.frames = static_cast<int>(strtol(next("a count"), nullptr, 10));
+		} else if (a == "--rt-priority") {
+			rt_priority = static_cast<int>(strtol(next("a priority"), nullptr, 10));
+		} else if (a == "--verbose") {
+			cfg.verbose = true;
+		} else if (a == "--quiet") {
+			quiet = true;
+		} else if (a == "--help" || a == "-h") {
+			usage(argv[0]);
+			return 0;
+		} else {
+			fprintf(stderr, "unknown option: %s\n", a.c_str());
+			usage(argv[0]);
+			return 2;
+		}
+	}
+
+	us::daemon_clear_stop();
+	(void)signal(SIGINT, us::on_signal);
+	(void)signal(SIGTERM, us::on_signal);
+	(void)signal(SIGPIPE, SIG_IGN);
+
+	us::DevBeamformer bf(dev);
+	us::UdpRfReceiver rx;
+	us::SharedTelemetry shm;
+	us::FrameLink link;
+	std::string e;
+
+	if (!bf.open(&e)) {
+		fprintf(stderr, "us_daemon: %s\n", e.c_str());
+		return 1;
+	}
+
+	us::UdpRfReceiver::Config rx_cfg;
+
+	rx_cfg.bind_addr = rf_bind;
+	rx_cfg.port = rf_port;
+	rx_cfg.rcvbuf = us::kRcvbufFloor;
+	if (!rx.open(rx_cfg, &e)) {
+		fprintf(stderr, "us_daemon: RF ingest: %s\n", e.c_str());
+		return 1;
+	}
+	rx.attach_arena(bf.rf_bank(0), bf.rf_bank(1));
+
+	if (use_shared && shm.open_devmem(shared, &e))
+		;	/* attached */
+	else if (use_shared && !quiet)
+		fprintf(stderr,
+			"us_daemon: Core 1 telemetry unavailable (%s); "
+			"frames still stream, ROI mailbox disabled\n",
+			e.c_str());
+
+	if (!link.open(link_cfg, &e)) {
+		fprintf(stderr, "us_daemon: display link: %s\n", e.c_str());
+		return 1;
+	}
+
+	if (rt_priority > 0) {
+		std::string rt_err;
+		int got = us::set_realtime_priority(rt_priority, &rt_err);
+
+		if (got == 0 && !quiet && !rt_err.empty())
+			fprintf(stderr, "us_daemon: %s\n", rt_err.c_str());
+	}
+
+	if (!quiet) {
+		printf("us_daemon: dev %s, RF %s:%u, display %s:%u (%s), "
+		       "telemetry %s\n",
+		       dev.c_str(), rf_bind.c_str(), rx.port(),
+		       link_cfg.bind_addr.c_str(), link.port(),
+		       link_cfg.transport == us::FrameLink::Transport::Udp
+			       ? "udp"
+			       : "tcp",
+		       shm.attached() ? "on" : "off");
+	}
+
+	us::Daemon daemon(cfg, bf, rx, shm, link);
+	int rc = daemon.run();
+	const us::Daemon::Stats &s = daemon.stats();
+
+	if (!quiet || rc != 0)
+		printf("us_daemon: %llu frames, %llu B, %llu control rx/tx, "
+		       "%llu telemetry valid, %llu ingest drops, %llu errors\n",
+		       (unsigned long long)s.frames_exported,
+		       (unsigned long long)s.bytes_exported,
+		       (unsigned long long)(s.control_rx + s.control_tx),
+		       (unsigned long long)s.telemetry_valid,
+		       (unsigned long long)s.ingest_drops,
+		       (unsigned long long)s.link_errors);
+
+	bf.stop();
+	return rc;
+}
+#endif	// US_DAEMON_NO_MAIN
