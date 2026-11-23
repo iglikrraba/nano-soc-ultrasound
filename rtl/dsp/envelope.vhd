@@ -2,13 +2,24 @@
 --
 -- envelope - |I + jQ| with a clamped 18-bit input and the shared sqrt core.
 --
---   env_pre = clamp(round(i << GAIN_SHIFT))  to [-131072, +131071]
---   env_pow = env_pre_i^2 + env_pre_q^2     36-bit unsigned
+--   env_pre = clamp(arithmetic_shift_right(i, GAIN_SHIFT)) to [-131072, 131071]
+--   env_pow = env_pre_i^2 + env_pre_q^2     37-bit unsigned
 --   env_mag = sqrt(env_pow)                 18-bit unsigned
+--
+-- GAIN_SHIFT is a *right* shift: host/ref_fixed.py derives it as
+-- `peak.bit_length() - 17`, i.e. the smallest shift that brings the compounded
+-- Q28.4 peak inside the 18-bit env_pre field, and then does `i_q4 >> shift`.
+-- A left shift would amplify every clinical sample into the rails.
 --
 -- The clamp is symmetric and is the safety property, not a nicety: a
 -- two's-complement wrap turns a bright sample dark and is unrecoverable, while
 -- a clamp turns a mis-programmed GAIN_SHIFT into a clipped image (Plan 2.5).
+--
+-- Latency: i_in presented at cycle t -> mag at cycle t+20 (the sim
+-- harness's measured convention: power register + 18-bit sqrt). The power
+-- register is stage 2, and the sqrt samples it *before* the edge that advances
+-- the valid shift, so the sqrt's valid must be v(1) (valid_in delayed 2), not
+-- v(2): v(2) would pair each magnitude with the next sample's valid.
 --
 -- Environment: two 18x18 multipliers (one DSP block in 18x18 mode) and the
 -- same sqrt_pipe entity the lane uses, at 37 -> 18 for the wider radicand.
@@ -49,6 +60,10 @@ begin
     ---------------------------------------------------------------------------
     -- Clamped pre-scale, then I^2 + Q^2. 2 * (2^17)^2 = 2^35 < 2^36, so 37 bits
     -- hold the sum with the extra bit the arithmetic actually needs.
+    --
+    -- pow is registered from the i_p/q_p *before* this edge, so its valid is
+    -- valid_in delayed 2 (v(1)): the shift register's v(2) would be one sample
+    -- ahead of the power it is marking.
     ---------------------------------------------------------------------------
     process (clk)
         variable pi : signed(35 downto 0);
@@ -61,8 +76,8 @@ begin
                 pow   <= (others => '0');
                 v     <= (others => '0');
             else
-                i_p <= saturate(shift_left(i_in, to_integer(gain_shift)), C_ENV_IN_BITS);
-                q_p <= saturate(shift_left(q_in, to_integer(gain_shift)), C_ENV_IN_BITS);
+                i_p <= saturate(shift_right(i_in, to_integer(gain_shift)), C_ENV_IN_BITS);
+                q_p <= saturate(shift_right(q_in, to_integer(gain_shift)), C_ENV_IN_BITS);
 
                 pi := resize(i_p * i_p, 36);
                 pq := resize(q_p * q_p, 36);
@@ -81,7 +96,7 @@ begin
         port map (
             clk       => clk,
             rst_n     => rst_n,
-            valid_in  => v(2),
+            valid_in  => v(1),
             x         => std_logic_vector(pow),
             valid_out => sqrt_v,
             y_floor   => open,

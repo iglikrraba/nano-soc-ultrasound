@@ -20,14 +20,17 @@
 -- is a legal int32 (|d| < 2^31, so |d-a| < 2^32), and the 51-bit accumulator
 -- holds 4 x 20445 x 2^32 without truncation.
 --
--- Latency: 2 clocks in the multiplier (the pair difference lands in the DSP
--- input register, then the product register), + 3 adder-tree levels + 1
--- rounding register = 6 clocks. `q_valid` marks the stream and the I leg is
--- delayed by the same 6.
+-- Latency: 2 clocks in the multiplier (the pair difference is captured by the
+-- DSP input register, then the product register), + 3 adder-tree levels + 1
+-- rounding register = C_LAT = 6 registers. The first of those registers
+-- captures `din`, so the port-to-port LAG is C_LAT-1 = 5 clocks: q_out,
+-- i_out and q_valid present sample n five clocks after din presented it.
 --
 -- The in-phase leg is the centre sample: tap 7 is zero by construction, so a
 -- Type-III response is purely imaginary and I is a pure delay of the
--- compounded image.
+-- compounded image. The delay line is C_LAT-1 entries and i_r is its last
+-- stage, so I lands on the same clock as Q and q_valid; an extra register
+-- would pair I[n] with Q[n-1] and cost ~6 dB at axial edges.
 library ieee;
 use ieee.std_logic_1164.all;
 use ieee.numeric_std.all;
@@ -40,7 +43,8 @@ entity hilbert_fir is
         clk      : in  std_logic;
         rst_n    : in  std_logic;
 
-        -- 16 row samples of one column, oldest first (bank order), Q28.4.
+        -- 16 row samples of one column, newest first: din(j) = x[n+7-j], so
+        -- din(0) is x[n+7] (the write-cycle bypass) and din(7) is x[n], Q28.4.
         din      : in  t_hilb_arr;
         valid    : in  std_logic;
 
@@ -54,7 +58,7 @@ end entity hilbert_fir;
 architecture rtl of hilbert_fir is
 
     constant C_NZ     : natural := 4;             -- antisymmetric tap pairs
-    constant C_LAT    : natural := 6;             -- din -> q_out, clocks
+    constant C_LAT    : natural := 6;             -- register stages; LAG = C_LAT-1
     subtype t_diff is signed(32 downto 0);        -- int32 - int32
     subtype t_prod is signed(48 downto 0);        -- 33 x 16 = 48 bits + sign
     subtype t_sum  is signed(50 downto 0);        -- 4 products, no truncation
@@ -62,7 +66,10 @@ architecture rtl of hilbert_fir is
     type t_diff_arr is array (0 to C_NZ-1) of t_diff;
     type t_prod_arr is array (0 to C_NZ-1) of t_prod;
     type t_sum4 is array (0 to 1) of t_sum;
-    type t_hilb_pipe is array (0 to C_LAT-1) of t_hilb;
+    -- C_LAT-1 entries: q_out is at register C_LAT-1 and I must land on the same
+    -- clock, so the centre sample goes through one register fewer than the Q
+    -- path's C_LAT stages.
+    type t_hilb_arr_delay is array (0 to C_LAT-2) of t_hilb;
 
     -- Each pair is (positive-side tap index, negative-side tap index, |coef|);
     -- C_HILB_COEF(a) = -C_HILB_COEF(b) = +coef.
@@ -85,7 +92,7 @@ architecture rtl of hilbert_fir is
     signal s2     : t_sum := (others => '0');
     signal acc    : t_sum := (others => '0');
 
-    signal i_pipe : t_hilb_pipe := (others => (others => '0'));
+    signal i_pipe : t_hilb_arr_delay := (others => (others => '0'));
     signal v_pipe : std_logic_vector(0 to C_LAT-1) := (others => '0');
 
     signal q_r : t_hilb := (others => '0');
@@ -140,9 +147,11 @@ begin
                 -- Q28.4 x Q1.15 = Q28.19, >>15 restores Q28.4.
                 q_r <= saturate(round_shift(acc, 15), 32);
 
-                -- In-phase leg: the centre sample, delayed by C_LAT clocks.
-                i_pipe <= din(7) & i_pipe(0 to C_LAT-2);
-                i_r    <= i_pipe(C_LAT-1);
+                -- In-phase leg: the centre sample, aligned with q_out. The
+                -- line has C_LAT-1 stages and i_r is the last, so both outputs
+                -- (and q_valid) describe the same input window.
+                i_pipe <= din(7) & i_pipe(0 to C_LAT-3);
+                i_r    <= i_pipe(C_LAT-2);
 
                 v_pipe <= valid & v_pipe(0 to C_LAT-2);
             end if;
