@@ -1,47 +1,60 @@
 -- SPDX-License-Identifier: CERN-OHL-S-2.0
 --
--- cpcw_csr - LWH2F register file for the beamformer skeleton.
+-- cpcw_csr - LWH2F register file for the CPWC beamformer.
 --
--- This is the *fabric-side* register block behind the HPS lightweight bridge
--- (0xFF200000 window, 20-bit address). It is not the frozen UAPI: the driver
--- contract in sw/hps owns the offsets that software sees, and this block is the
--- thing that contract is eventually mapped onto. The offsets below are one
--- 32-bit word each, so the fit gate exercises a realistic decoder.
+-- The layout below is the ratified UAPI in sw/include/us_csr_map.h, which is
+-- owned by ADR-0003. The header is the authority: the driver's probe refuses a
+-- fabric whose major version differs, and reads VERSION, LATERAL, DEPTH and
+-- SAMPLES to prove the address map it compiled against is the one in front of
+-- it. Nothing in this block may be renumbered without a superseding ADR.
 --
---   0x000 VERSION          RO   0x0003_0000
---   0x004 CTRL             RW   [0] enable, [1] start, [2] soft reset,
---                               [4:3] N_pw (1/3/5)
---   0x008 STATUS           W1C  [0] frame_done_core0, [1] frame_done_core1,
---                               [2] f2s0 done, [3] f2s1 done, [4] f2s2 done,
---                               [5] any error
---   0x00C GAIN             RW   [4:0] GAIN_SHIFT, [5] 0.47 dB/LSB debug
---   0x010 F2S0_BASE        RW   0x014 F2S0_BEATS  RW
---   0x018 F2S0_GO          WO   0x01C F2S0_COUNT  RO
---   0x020 F2S1_BASE        RW   0x024 F2S1_BEATS  RW
---   0x028 F2S1_GO          WO   0x02C F2S1_COUNT  RO
---   0x030 F2S2_BASE        RW   0x034 F2S2_BEATS  RW
---   0x038 F2S2_GO          WO   0x03C F2S2_COUNT  RO
---   0x040 XP_Q6            RW   Q9.6 pixel lateral
---   0x044 Z_Q6             RW   UQ10.6 depth
---   0x048 PITCH_Q6         RW   Q9.6 element pitch
---   0x04C TWO_FNUM         RW   2*F# in 1/64 sample units
---   0x050 INV_Z            RW   2^22 / z_q6
---   0x054 TX_Q6            RW   Q11.6 transmit leg (manual override)
---   0x058 ANGLE_COS_Q21    RW   Q2.21
---   0x05C ANGLE_SIN_Q21    RW   Q2.21
---   0x060..0x09C X_FIRST   RW   Q9.6, one per lane (16 words)
---   0x0A0 LOG_REF_PEAK     RW   previous frame peak, Q3.12 log2
---   0x0A4 FRAME_PEAK_ENV   RO
---   0x0A8 APOD_WR          WO   [3:0] lane, [10:4] index, [15] we
---   0x0AC APOD_DATA        RW   Q1.15
---   0x0B0 GEOM_ROW         RW   [9:0]
---   0x0B4 GEOM_SEL         RW   [1:0]
---   0x0B8 GEOM_DATA        RW
---   0x0BC GEOM_WE          WO   [0]
---   0x0C0 ROW_INDEX        RW   [9:0]
---   0x0C4 COL_INDEX        RW   [7:0]
---   0x0C8 FRAME_SEQ        RO
---   0x0CC SCRATCH          RW
+--   0x000 VERSION          RO   0x0002_0000 (major 2: Q2.21 steering, lagged peak)
+--   0x004 CONTROL          RW   [0] ENABLE, [1] SOFT_RESET (self-clearing),
+--                               [2] IRQ_GLOBAL_EN, [3] SINGLE_SHOT (one arm)
+--   0x008 STATUS           RO   [0] BUSY, [1] IDLE, [2] TABLE_LOADED,
+--                               [3] ACC_IN_DDR, [4] ERR_BVALID
+--   0x00C IRQ_STATUS       W1C  [0] frame done Core 1, [1] frame done Core 0,
+--                               [2] error
+--   0x010 IRQ_ENABLE       RW   same three bits; reset masked (0)
+--   0x014 N_PW             RW   {1,3,5}
+--   0x018 FRAME_SEQ        RO   frame in PIXEL_POOL
+--   0x01C ANGLE_SEQ        RO   angle index in flight
+--   0x020 ANGLE_TABLE      RW   5 x u32 Q1.15 rad (0x020..0x033)
+--   0x038 GAIN_SHIFT       RW   [4:0]
+--   0x03C LOG_MODE         RW   [0] 0 = 0.235 dB/LSB, 1 = 0.47 dB/LSB
+--   0x040 LATERAL          RO   256
+--   0x044 DEPTH            RO   768
+--   0x048 ELEMENTS         RO   128
+--   0x04C SAMPLES          RO   1,792  (n_ax, not the 512-deep ring)
+--   0x050 RF_POOL          RW   RF bank base for the next frame
+--   0x054 ACC_POOL         RW   int32 accumulator pool base
+--   0x058 PIXEL_POOL       RW   PIX bank base for the next frame
+--   0x05C FRAME_COUNT      RO   completed-frame count
+--   0x060 DROP_COUNT       RW   host-ingest drops, last frame
+--   0x064 SCRATCH          RW   liveness / read-write probe
+--   0x068..0x06F RESERVED  RO   read 0
+--   0x070 ANGLE_COS_SIN    RW   10 x i32 Q2.21, interleaved (cos,sin) per angle
+--   0x098 LOG_REF_PEAK     RW   Q3.12 log2 reference, one frame lagged
+--   0x09C FRAME_PEAK_ENV   RO   envelope peak of the last frame
+--
+-- STATUS is read-only; its sticky bits (TABLE_LOADED, ACC_IN_DDR, ERR_BVALID)
+-- are cleared by CONTROL.SOFT_RESET, never by a write to STATUS. IRQ_STATUS is
+-- the only W1C register and the two GIC lines are LEVEL-sensitive: software
+-- drops a line by writing 1 to the bit (AGENTS.md #8).
+--
+-- 0x100..0x1AF is a *provisional* Phase-0 debug block, not part of the UAPI:
+-- the static pixel/geometry/f2s programming the pre-sequencer skeleton needs to
+-- exercise the datapath at all. The Phase-1 pixel sequencer replaces it in
+-- Milestone B, and the block then disappears. The driver never touches it.
+--
+--   0x100 XP_Q6           0x108 PITCH_Q6      0x110 INV_Z        0x118 ROW_INDEX
+--   0x104 Z_Q6            0x10C TWO_FNUM      0x114 TX_Q6        0x11C COL_INDEX
+--   0x120..0x15C X_FIRST[0..15]
+--   0x160 APOD_WR         0x164 APOD_DATA
+--   0x168 GEOM_ROW        0x16C GEOM_SEL      0x170 GEOM_DATA    0x174 GEOM_WE
+--   0x180..0x18C F2S0 {BASE,BEATS,GO,COUNT}
+--   0x190..0x19C F2S1 {BASE,BEATS,GO,COUNT}
+--   0x1A0..0x1AC F2S2 {BASE,BEATS,GO,COUNT}
 library ieee;
 use ieee.std_logic_1164.all;
 use ieee.numeric_std.all;
@@ -137,6 +150,9 @@ entity cpcw_csr is
         f2s1_done   : in  std_logic;
         f2s2_done   : in  std_logic;
         any_err     : in  std_logic;
+        f2s0_busy   : in  std_logic;
+        f2s1_busy   : in  std_logic;
+        f2s2_busy   : in  std_logic;
         f2s0_count  : in  unsigned(15 downto 0);
         f2s1_count  : in  unsigned(15 downto 0);
         f2s2_count  : in  unsigned(15 downto 0);
@@ -144,12 +160,47 @@ entity cpcw_csr is
         frame_done  : in  std_logic;
         frame_seq   : in  unsigned(15 downto 0);
 
-        -- Level-sensitive interrupt source (W1C is the clear path)
-        irq0        : out std_logic     -- GIC 40, CPU1
+        -- Level-sensitive interrupt sources (W1C is the clear path).
+        -- irq0 is f2h_irq0[0] -> GIC 72 -> CPU1, irq1 is f2h_irq0[1] ->
+        -- GIC 73 -> CPU0 (AGENTS.md #8, ADR-0003 #1).
+        irq0        : out std_logic;
+        irq1        : out std_logic
     );
 end entity cpcw_csr;
 
 architecture rtl of cpcw_csr is
+
+    constant C_VERSION : std_logic_vector(31 downto 0) := x"0002_0000";
+
+    -- Geometry reported to the driver. These are the values in
+    -- sw/include/us_csr_map.h, derived from cpcw_pkg so they cannot drift.
+    constant C_LATERAL  : natural := C_COL_WIDTH;        -- 256
+    constant C_DEPTH    : natural := C_ROW_DEPTH;        -- 768
+    constant C_ELEMENTS : natural := C_CHANNELS;         -- 128
+    constant C_SAMPLES  : natural := C_RECORD_SAMPLES;   -- 1792
+
+    -- Byte-lane helper: WSTRB must be honoured (AGENTS.md RTL invariant 7).
+    function byte_mask(strb : std_logic_vector(3 downto 0))
+        return std_logic_vector is
+        variable m : std_logic_vector(31 downto 0) := (others => '0');
+    begin
+        for b in 0 to 3 loop
+            if strb(b) = '1' then
+                m(8*b+7 downto 8*b) := (others => '1');
+            end if;
+        end loop;
+        return m;
+    end function;
+
+    function merge_strb(old_v : std_logic_vector(31 downto 0);
+                        new_v : std_logic_vector(31 downto 0);
+                        strb  : std_logic_vector(3 downto 0))
+        return std_logic_vector is
+        variable m : std_logic_vector(31 downto 0);
+    begin
+        m := byte_mask(strb);
+        return (old_v and not m) or (new_v and m);
+    end function;
 
     signal we      : std_logic;
     signal addr    : unsigned(11 downto 0);
@@ -157,32 +208,41 @@ architecture rtl of cpcw_csr is
     signal strb    : std_logic_vector(3 downto 0);
     signal rdata   : std_logic_vector(31 downto 0);
 
-    signal ctrl_r   : std_logic_vector(7 downto 0) := (others => '0');
-    signal gain_r   : std_logic_vector(5 downto 0) := (others => '0');
-    signal status_r : std_logic_vector(5 downto 0) := (others => '0');
-    constant C_VERSION : std_logic_vector(31 downto 0) := x"0003_0000";
+    -- Ratified map state
+    signal ctrl_r        : std_logic_vector(3 downto 0) := (others => '0');
+    signal status_sticky : std_logic_vector(2 downto 0) := (others => '0');
+    signal irq_status_r  : std_logic_vector(2 downto 0) := (others => '0');
+    signal irq_enable_r  : std_logic_vector(2 downto 0) := (others => '0');
+    signal npw_r         : std_logic_vector(2 downto 0) := (others => '0');
+    signal gain_r        : std_logic_vector(4 downto 0) := (others => '0');
+    signal log_mode_r    : std_logic := '0';
+    signal start_r       : std_logic := '0';
 
-    signal f2s0_base_r : unsigned(31 downto 0) := (others => '0');
-    signal f2s0_b_r    : unsigned(4 downto 0) := (others => '0');
-    signal f2s1_base_r : unsigned(31 downto 0) := (others => '0');
-    signal f2s1_b_r    : unsigned(4 downto 0) := (others => '0');
-    signal f2s2_base_r : unsigned(31 downto 0) := (others => '0');
-    signal f2s2_b_r    : unsigned(4 downto 0) := (others => '0');
+    type t_u32_arr5  is array (0 to 4) of std_logic_vector(31 downto 0);
+    type t_u32_arr10 is array (0 to 9) of std_logic_vector(31 downto 0);
 
-    signal go0, go1, go2 : std_logic := '0';
+    signal angle_tbl : t_u32_arr5 := (others => (others => '0'));
+    signal cos_sin   : t_u32_arr10 := (others => (others => '0'));
 
+    signal rf_pool_r   : std_logic_vector(31 downto 0) := (others => '0');
+    signal acc_pool_r  : std_logic_vector(31 downto 0) := (others => '0');
+    signal pix_pool_r  : std_logic_vector(31 downto 0) := (others => '0');
+    signal frame_cnt   : std_logic_vector(31 downto 0) := (others => '0');
+    signal drop_r      : std_logic_vector(31 downto 0) := (others => '0');
+    signal scratch_r   : std_logic_vector(31 downto 0) := (others => '0');
+    signal logref_r    : std_logic_vector(15 downto 0) := (others => '0');
+
+    -- Provisional Phase-0 debug block (0x100..0x1AF)
     signal xp_r    : std_logic_vector(15 downto 0) := (others => '0');
     signal z_r     : std_logic_vector(15 downto 0) := (others => '0');
     signal pitch_r : std_logic_vector(15 downto 0) := (others => '0');
     signal fnum_r  : std_logic_vector(13 downto 0) := (others => '0');
     signal invz_r  : std_logic_vector(17 downto 0) := (others => '0');
     signal tx_r    : std_logic_vector(17 downto 0) := (others => '0');
-    signal cos_r   : std_logic_vector(23 downto 0) := (others => '0');
-    signal sin_r   : std_logic_vector(23 downto 0) := (others => '0');
+    signal row_r   : std_logic_vector(9 downto 0) := (others => '0');
+    signal col_r   : std_logic_vector(7 downto 0) := (others => '0');
 
     signal xf : t_x_arr := (others => (others => '0'));
-
-    signal logref_r : std_logic_vector(15 downto 0) := (others => '0');
 
     signal apod_wr_r : std_logic_vector(31 downto 0) := (others => '0');
     signal apod_d_r  : std_logic_vector(15 downto 0) := (others => '0');
@@ -191,9 +251,13 @@ architecture rtl of cpcw_csr is
     signal gsel_r  : std_logic_vector(1 downto 0) := (others => '0');
     signal gdata_r : std_logic_vector(31 downto 0) := (others => '0');
 
-    signal row_r     : std_logic_vector(9 downto 0) := (others => '0');
-    signal col_r     : std_logic_vector(7 downto 0) := (others => '0');
-    signal scratch_r : std_logic_vector(31 downto 0) := (others => '0');
+    signal go0, go1, go2 : std_logic := '0';
+    signal f2s0_base_r : unsigned(31 downto 0) := (others => '0');
+    signal f2s0_b_r    : unsigned(4 downto 0) := (others => '0');
+    signal f2s1_base_r : unsigned(31 downto 0) := (others => '0');
+    signal f2s1_b_r    : unsigned(4 downto 0) := (others => '0');
+    signal f2s2_base_r : unsigned(31 downto 0) := (others => '0');
+    signal f2s2_b_r    : unsigned(4 downto 0) := (others => '0');
 
     signal addr_i : natural range 0 to 4095;
 
@@ -227,97 +291,190 @@ begin
         );
 
     ---------------------------------------------------------------------------
-    -- Write decode: one 32-bit word per register, byte strobes honoured.
-    -- Event sets happen after the W1C clear so a coincident event wins.
+    -- Write decode. One 32-bit word per register, WSTRB honoured.
+    --
+    -- Order inside one clock:
+    --   1. decode the write (W1C clears here),
+    --   2. apply SOFT_RESET (self-clearing, never stored),
+    --   3. apply sticky events, so a coincident event wins over a W1C clear.
     ---------------------------------------------------------------------------
     process (clk)
+        variable soft : boolean;
+        variable m    : std_logic_vector(31 downto 0);
+        variable idx  : natural;
     begin
         if rising_edge(clk) then
             if rst_n = '0' then
-                ctrl_r    <= (others => '0');
-                gain_r    <= (others => '0');
-                status_r  <= (others => '0');
+                ctrl_r        <= (others => '0');
+                status_sticky <= (others => '0');
+                irq_status_r  <= (others => '0');
+                irq_enable_r  <= (others => '0');
+                npw_r         <= (others => '0');
+                gain_r        <= (others => '0');
+                log_mode_r    <= '0';
+                start_r       <= '0';
+                angle_tbl     <= (others => (others => '0'));
+                cos_sin       <= (others => (others => '0'));
+                rf_pool_r     <= (others => '0');
+                acc_pool_r    <= (others => '0');
+                pix_pool_r    <= (others => '0');
+                frame_cnt     <= (others => '0');
+                drop_r        <= (others => '0');
+                scratch_r     <= (others => '0');
+                logref_r      <= (others => '0');
+                xp_r          <= (others => '0');
+                z_r           <= (others => '0');
+                pitch_r       <= (others => '0');
+                fnum_r        <= (others => '0');
+                invz_r        <= (others => '0');
+                tx_r          <= (others => '0');
+                row_r         <= (others => '0');
+                col_r         <= (others => '0');
+                xf            <= (others => (others => '0'));
+                apod_wr_r     <= (others => '0');
+                apod_d_r      <= (others => '0');
+                grow_r        <= (others => '0');
+                gsel_r        <= (others => '0');
+                gdata_r       <= (others => '0');
                 go0 <= '0'; go1 <= '0'; go2 <= '0';
-                f2s0_base_r <= (others => '0');
-                f2s1_base_r <= (others => '0');
-                f2s2_base_r <= (others => '0');
-                f2s0_b_r <= (others => '0');
-                f2s1_b_r <= (others => '0');
-                f2s2_b_r <= (others => '0');
-                xp_r <= (others => '0');
-                z_r <= (others => '0');
-                pitch_r <= (others => '0');
-                fnum_r <= (others => '0');
-                invz_r <= (others => '0');
-                tx_r <= (others => '0');
-                cos_r <= (others => '0');
-                sin_r <= (others => '0');
-                xf <= (others => (others => '0'));
-                logref_r <= (others => '0');
-                apod_wr_r <= (others => '0');
-                apod_d_r <= (others => '0');
-                grow_r <= (others => '0');
-                gsel_r <= (others => '0');
-                gdata_r <= (others => '0');
-                row_r <= (others => '0');
-                col_r <= (others => '0');
-                scratch_r <= (others => '0');
+                f2s0_base_r   <= (others => '0');
+                f2s1_base_r   <= (others => '0');
+                f2s2_base_r   <= (others => '0');
+                f2s0_b_r      <= (others => '0');
+                f2s1_b_r      <= (others => '0');
+                f2s2_b_r      <= (others => '0');
             else
-                go0 <= '0';
-                go1 <= '0';
-                go2 <= '0';
+                soft := false;
+                m    := byte_mask(strb);
+                go0  <= '0';
+                go1  <= '0';
+                go2  <= '0';
+                start_r <= '0';
 
                 if we = '1' then
                     case addr_i is
+                        ---------------------------------------------------------
+                        -- Ratified UAPI (sw/include/us_csr_map.h)
+                        ---------------------------------------------------------
+                        when 16#000# =>
+                            null;                       -- VERSION is read-only
                         when 16#004# =>
-                            -- CTRL is one byte; a wider store still writes it.
-                            if strb(0) = '1' then
-                                ctrl_r <= wdata(7 downto 0);
+                            -- CONTROL. Bit 1 is a command, not state: it is
+                            -- never stored, so it self-clears.
+                            if wdata(1) = '1' then
+                                soft := true;
+                            else
+                                ctrl_r(0) <= wdata(0);
+                                ctrl_r(2) <= wdata(2);
+                                if wdata(3) = '1' then
+                                    start_r <= '1';
+                                end if;
                             end if;
                         when 16#008# =>
-                            status_r <= status_r and not wdata(5 downto 0);
-                        when 16#00C# => gain_r <= wdata(5 downto 0);
-                        when 16#010# => f2s0_base_r <= unsigned(wdata);
-                        when 16#014# => f2s0_b_r <= unsigned(wdata(4 downto 0));
-                        when 16#018# => go0 <= wdata(0);
-                        when 16#020# => f2s1_base_r <= unsigned(wdata);
-                        when 16#024# => f2s1_b_r <= unsigned(wdata(4 downto 0));
-                        when 16#028# => go1 <= wdata(0);
-                        when 16#030# => f2s2_base_r <= unsigned(wdata);
-                        when 16#034# => f2s2_b_r <= unsigned(wdata(4 downto 0));
-                        when 16#038# => go2 <= wdata(0);
-                        when 16#040# => xp_r <= wdata(15 downto 0);
-                        when 16#044# => z_r <= wdata(15 downto 0);
-                        when 16#048# => pitch_r <= wdata(15 downto 0);
-                        when 16#04C# => fnum_r <= wdata(13 downto 0);
-                        when 16#050# => invz_r <= wdata(17 downto 0);
-                        when 16#054# => tx_r <= wdata(17 downto 0);
-                        when 16#058# => cos_r <= wdata(23 downto 0);
-                        when 16#05C# => sin_r <= wdata(23 downto 0);
-                        when 16#0A0# => logref_r <= wdata(15 downto 0);
-                        when 16#0A8# => apod_wr_r <= wdata;
-                        when 16#0AC# => apod_d_r <= wdata(15 downto 0);
-                        when 16#0B0# => grow_r <= wdata(9 downto 0);
-                        when 16#0B4# => gsel_r <= wdata(1 downto 0);
-                        when 16#0B8# => gdata_r <= wdata;
-                        when 16#0C0# => row_r <= wdata(9 downto 0);
-                        when 16#0C4# => col_r <= wdata(7 downto 0);
-                        when 16#0CC# => scratch_r <= wdata;
+                            null;                       -- STATUS is read-only
+                        when 16#00C# =>
+                            irq_status_r <= irq_status_r and
+                                            not (wdata(2 downto 0) and m(2 downto 0));
+                        when 16#010# =>
+                            irq_enable_r <= (irq_enable_r and not m(2 downto 0)) or
+                                            (wdata(2 downto 0) and m(2 downto 0));
+                        when 16#014# =>
+                            npw_r <= (npw_r and not m(2 downto 0)) or
+                                     (wdata(2 downto 0) and m(2 downto 0));
+                        when 16#018# | 16#01C# =>
+                            null;                       -- FRAME_SEQ / ANGLE_SEQ RO
+                        when 16#038# =>
+                            gain_r <= (gain_r and not m(4 downto 0)) or
+                                      (wdata(4 downto 0) and m(4 downto 0));
+                        when 16#03C# =>
+                            log_mode_r <= (log_mode_r and not m(0)) or
+                                          (wdata(0) and m(0));
+                        when 16#050# =>
+                            rf_pool_r <= merge_strb(rf_pool_r, wdata, strb);
+                        when 16#054# =>
+                            acc_pool_r <= merge_strb(acc_pool_r, wdata, strb);
+                        when 16#058# =>
+                            pix_pool_r <= merge_strb(pix_pool_r, wdata, strb);
+                        when 16#060# =>
+                            drop_r <= merge_strb(drop_r, wdata, strb);
+                        when 16#064# =>
+                            scratch_r <= merge_strb(scratch_r, wdata, strb);
+                        when 16#098# =>
+                            logref_r <= (logref_r and not m(15 downto 0)) or
+                                        (wdata(15 downto 0) and m(15 downto 0));
+                        ---------------------------------------------------------
+                        -- Provisional Phase-0 debug block
+                        ---------------------------------------------------------
+                        when 16#100# => xp_r    <= wdata(15 downto 0);
+                        when 16#104# => z_r     <= wdata(15 downto 0);
+                        when 16#108# => pitch_r <= wdata(15 downto 0);
+                        when 16#10C# => fnum_r  <= wdata(13 downto 0);
+                        when 16#110# => invz_r  <= wdata(17 downto 0);
+                        when 16#114# => tx_r    <= wdata(17 downto 0);
+                        when 16#118# => row_r   <= wdata(9 downto 0);
+                        when 16#11C# => col_r   <= wdata(7 downto 0);
+                        when 16#160# => apod_wr_r <= wdata;
+                        when 16#164# => apod_d_r  <= wdata(15 downto 0);
+                        when 16#168# => grow_r  <= wdata(9 downto 0);
+                        when 16#16C# => gsel_r  <= wdata(1 downto 0);
+                        when 16#170# => gdata_r <= wdata;
+                        when 16#180# => f2s0_base_r <= unsigned(wdata);
+                        when 16#184# => f2s0_b_r <= unsigned(wdata(4 downto 0));
+                        when 16#188# => go0 <= wdata(0);
+                        when 16#190# => f2s1_base_r <= unsigned(wdata);
+                        when 16#194# => f2s1_b_r <= unsigned(wdata(4 downto 0));
+                        when 16#198# => go1 <= wdata(0);
+                        when 16#1A0# => f2s2_base_r <= unsigned(wdata);
+                        when 16#1A4# => f2s2_b_r <= unsigned(wdata(4 downto 0));
+                        when 16#1A8# => go2 <= wdata(0);
                         when others =>
-                            if addr_i >= 16#060# and addr_i <= 16#09C# and
+                            if addr_i >= 16#020# and addr_i <= 16#033# and
                                (addr_i mod 4) = 0 then
-                                xf((addr_i - 16#060#)/4) <= signed(wdata(15 downto 0));
+                                idx := (addr_i - 16#020#) / 4;
+                                angle_tbl(idx) <= merge_strb(angle_tbl(idx),
+                                                             wdata, strb);
+                                -- Any write to the Q1.15 table means the
+                                -- angle set has been programmed (the driver
+                                -- writes both tables in one pass).
+                                status_sticky(0) <= '1';
+                            elsif addr_i >= 16#070# and addr_i <= 16#097# and
+                                  (addr_i mod 4) = 0 then
+                                idx := (addr_i - 16#070#) / 4;
+                                cos_sin(idx) <= merge_strb(cos_sin(idx),
+                                                           wdata, strb);
+                            elsif addr_i >= 16#120# and addr_i <= 16#15C# and
+                                  (addr_i mod 4) = 0 then
+                                idx := (addr_i - 16#120#) / 4;
+                                xf(idx) <= signed(wdata(15 downto 0));
                             end if;
                     end case;
                 end if;
 
-                -- Sticky status. The GIC line is level-sensitive, so these bits
-                -- must be cleared by the W1C write, never by an edge.
-                if f2s0_done = '1' then status_r(2) <= '1'; end if;
-                if f2s1_done = '1' then status_r(3) <= '1'; end if;
-                if f2s2_done = '1' then status_r(4) <= '1'; end if;
-                if any_err   = '1' then status_r(5) <= '1'; end if;
-                if frame_done = '1' then status_r(0) <= '1'; end if;
+                -- 2. Soft reset: self-clearing datapath reset. Everything the
+                -- driver re-programs at START is cleared; the provisional
+                -- debug block is not (it is not part of the frame path).
+                if soft then
+                    ctrl_r        <= (others => '0');
+                    status_sticky <= (others => '0');
+                    irq_status_r  <= (others => '0');
+                    irq_enable_r  <= (others => '0');
+                    frame_cnt     <= (others => '0');
+                    start_r       <= '0';
+                end if;
+
+                -- 3. Sticky events / interrupt sources, after the W1C clear.
+                if frame_done = '1' then
+                    irq_status_r(0) <= '1';   -- Core 1, GIC 72
+                    irq_status_r(1) <= '1';   -- Core 0, GIC 73
+                    frame_cnt <= std_logic_vector(unsigned(frame_cnt) + 1);
+                end if;
+                if f2s2_done = '1' then
+                    status_sticky(1) <= '1';  -- ACC_IN_DDR (final BVALID seen)
+                end if;
+                if any_err = '1' then
+                    irq_status_r(2)  <= '1';
+                    status_sticky(2) <= '1';  -- ERR_BVALID
+                end if;
             end if;
         end if;
     end process;
@@ -326,38 +483,81 @@ begin
     -- Read mux (combinational: the bus slave registers the value).
     ---------------------------------------------------------------------------
     process (all)
-        variable v : std_logic_vector(31 downto 0);
+        variable v   : std_logic_vector(31 downto 0);
+        variable idx : natural;
     begin
         v := (others => '0');
         case addr_i is
+            ---------------------------------------------------------------
+            -- Ratified UAPI
+            ---------------------------------------------------------------
             when 16#000# => v := C_VERSION;
             when 16#004# => v := std_logic_vector(resize(unsigned(ctrl_r), 32));
-            when 16#008# => v := std_logic_vector(resize(unsigned(status_r), 32));
-            when 16#00C# => v := std_logic_vector(resize(unsigned(gain_r), 32));
-            when 16#010# => v := std_logic_vector(f2s0_base_r);
-            when 16#014# => v := std_logic_vector(resize(f2s0_b_r, 32));
-            when 16#01C# => v := std_logic_vector(resize(f2s0_count, 32));
-            when 16#020# => v := std_logic_vector(f2s1_base_r);
-            when 16#024# => v := std_logic_vector(resize(f2s1_b_r, 32));
-            when 16#02C# => v := std_logic_vector(resize(f2s1_count, 32));
-            when 16#030# => v := std_logic_vector(f2s2_base_r);
-            when 16#034# => v := std_logic_vector(resize(f2s2_b_r, 32));
-            when 16#03C# => v := std_logic_vector(resize(f2s2_count, 32));
-            when 16#040# => v := std_logic_vector(resize(signed(xp_r), 32));
-            when 16#044# => v := std_logic_vector(resize(unsigned(z_r), 32));
-            when 16#048# => v := std_logic_vector(resize(signed(pitch_r), 32));
-            when 16#04C# => v := std_logic_vector(resize(unsigned(fnum_r), 32));
-            when 16#050# => v := std_logic_vector(resize(unsigned(invz_r), 32));
-            when 16#054# => v := std_logic_vector(resize(signed(tx_r), 32));
-            when 16#058# => v := std_logic_vector(resize(signed(cos_r), 32));
-            when 16#05C# => v := std_logic_vector(resize(signed(sin_r), 32));
-            when 16#0A0# => v := std_logic_vector(resize(unsigned(logref_r), 32));
-            when 16#0A4# => v := std_logic_vector(resize(frame_peak, 32));
-            when 16#0C8# => v := std_logic_vector(resize(frame_seq, 32));
-            when 16#0CC# => v := scratch_r;
+            when 16#008# =>
+                v(0) := f2s0_busy or f2s1_busy or f2s2_busy;         -- BUSY
+                v(1) := not (f2s0_busy or f2s1_busy or f2s2_busy);   -- IDLE
+                v(4 downto 2) := status_sticky;
+            when 16#00C# => v := std_logic_vector(resize(unsigned(irq_status_r), 32));
+            when 16#010# => v := std_logic_vector(resize(unsigned(irq_enable_r), 32));
+            when 16#014# => v := std_logic_vector(resize(unsigned(npw_r), 32));
+            when 16#018# => v := std_logic_vector(resize(frame_seq, 32));
+            when 16#01C# => v := (others => '0');    -- ANGLE_SEQ: sequencer-owned
+            when 16#038# => v := std_logic_vector(resize(unsigned(gain_r), 32));
+            when 16#03C# => v := (0 => log_mode_r, others => '0');
+            when 16#040# => v := std_logic_vector(to_unsigned(C_LATERAL, 32));
+            when 16#044# => v := std_logic_vector(to_unsigned(C_DEPTH, 32));
+            when 16#048# => v := std_logic_vector(to_unsigned(C_ELEMENTS, 32));
+            when 16#04C# => v := std_logic_vector(to_unsigned(C_SAMPLES, 32));
+            when 16#050# => v := rf_pool_r;
+            when 16#054# => v := acc_pool_r;
+            when 16#058# => v := pix_pool_r;
+            when 16#05C# => v := frame_cnt;
+            when 16#060# => v := drop_r;
+            when 16#064# => v := scratch_r;
+            when 16#098# => v := std_logic_vector(resize(unsigned(logref_r), 32));
+            when 16#09C# => v := std_logic_vector(resize(frame_peak, 32));
+            ---------------------------------------------------------------
+            -- Provisional Phase-0 debug block
+            ---------------------------------------------------------------
+            when 16#100# => v := std_logic_vector(resize(signed(xp_r), 32));
+            when 16#104# => v := std_logic_vector(resize(unsigned(z_r), 32));
+            when 16#108# => v := std_logic_vector(resize(signed(pitch_r), 32));
+            when 16#10C# => v := std_logic_vector(resize(unsigned(fnum_r), 32));
+            when 16#110# => v := std_logic_vector(resize(unsigned(invz_r), 32));
+            when 16#114# => v := std_logic_vector(resize(signed(tx_r), 32));
+            when 16#118# => v := std_logic_vector(resize(unsigned(row_r), 32));
+            when 16#11C# => v := std_logic_vector(resize(unsigned(col_r), 32));
+            when 16#160# => v := apod_wr_r;
+            when 16#164# => v := std_logic_vector(resize(unsigned(apod_d_r), 32));
+            when 16#168# => v := std_logic_vector(resize(unsigned(grow_r), 32));
+            when 16#16C# => v := std_logic_vector(resize(unsigned(gsel_r), 32));
+            when 16#170# => v := gdata_r;
+            when 16#180# => v := std_logic_vector(f2s0_base_r);
+            when 16#184# => v := std_logic_vector(resize(f2s0_b_r, 32));
+            when 16#18C# => v := std_logic_vector(resize(f2s0_count, 32));
+            when 16#190# => v := std_logic_vector(f2s1_base_r);
+            when 16#194# => v := std_logic_vector(resize(f2s1_b_r, 32));
+            when 16#19C# => v := std_logic_vector(resize(f2s1_count, 32));
+            when 16#1A0# => v := std_logic_vector(f2s2_base_r);
+            when 16#1A4# => v := std_logic_vector(resize(f2s2_b_r, 32));
+            when 16#1AC# => v := std_logic_vector(resize(f2s2_count, 32));
             when others =>
-                if addr_i >= 16#060# and addr_i <= 16#09C# and (addr_i mod 4) = 0 then
-                    v := std_logic_vector(resize(xf((addr_i - 16#060#)/4), 32));
+                if addr_i >= 16#020# and addr_i <= 16#033# and
+                   (addr_i mod 4) = 0 then
+                    idx := (addr_i - 16#020#) / 4;
+                    v := angle_tbl(idx);
+                elsif addr_i >= 16#070# and addr_i <= 16#097# and
+                      (addr_i mod 4) = 0 then
+                    idx := (addr_i - 16#070#) / 4;
+                    v := cos_sin(idx);
+                elsif addr_i >= 16#120# and addr_i <= 16#15C# and
+                      (addr_i mod 4) = 0 then
+                    idx := (addr_i - 16#120#) / 4;
+                    v := std_logic_vector(resize(xf(idx), 32));
+                elsif addr_i >= 16#068# and addr_i <= 16#06F# then
+                    v := (others => '0');    -- RESERVED
+                else
+                    v := (others => '0');
                 end if;
         end case;
         rdata <= v;
@@ -367,10 +567,17 @@ begin
     -- Outputs
     ---------------------------------------------------------------------------
     enable     <= ctrl_r(0);
-    start      <= ctrl_r(1);
-    n_pw       <= unsigned('0' & ctrl_r(4 downto 3));
-    gain_shift <= unsigned(gain_r(4 downto 0));
-    debug_x2   <= gain_r(5);
+    start      <= start_r;
+    n_pw       <= unsigned(npw_r);
+    gain_shift <= unsigned(gain_r);
+    debug_x2   <= log_mode_r;
+
+    -- The delay engine uses angle 0's Q2.21 pair; the rest of the table is
+    -- programmed for the sequencer's per-angle walk (Milestone B).
+    cos_q21 <= signed(cos_sin(0)(23 downto 0));
+    sin_q21 <= signed(cos_sin(1)(23 downto 0));
+
+    log_ref <= unsigned(logref_r);
 
     xp_q6     <= signed(xp_r);
     z_q6      <= unsigned(z_r);
@@ -378,20 +585,17 @@ begin
     two_fnum  <= unsigned(fnum_r);
     inv_z     <= unsigned(invz_r);
     tx_q6     <= signed(tx_r);
-    cos_q21   <= signed(cos_r);
-    sin_q21   <= signed(sin_r);
     x_first   <= xf;
-    log_ref   <= unsigned(logref_r);
     row_index <= unsigned(row_r);
     col_index <= unsigned(col_r);
 
     -- Shadow write strobes are combinational on the bus cycle.
-    apod_we   <= '1' when we = '1' and addr_i = 16#0A8# and wdata(15) = '1' else '0';
+    apod_we   <= '1' when we = '1' and addr_i = 16#160# and wdata(15) = '1' else '0';
     apod_lane <= unsigned(apod_wr_r(3 downto 0));
     apod_addr <= unsigned(apod_wr_r(10 downto 4));
     apod_data <= unsigned(apod_d_r);
 
-    geom_we   <= '1' when we = '1' and addr_i = 16#0BC# and wdata(0) = '1' else '0';
+    geom_we   <= '1' when we = '1' and addr_i = 16#174# and wdata(0) = '1' else '0';
     geom_row  <= unsigned(grow_r);
     geom_sel  <= unsigned(gsel_r);
     geom_data <= gdata_r;
@@ -406,6 +610,12 @@ begin
     f2s2_base  <= f2s2_base_r;
     f2s2_beats <= f2s2_b_r;
 
-    irq0 <= status_r(0) or status_r(1);
+    -- Level-sensitive, gated by IRQ_ENABLE and the master enable. If either
+    -- side did not enable, the line stays low and the source bit stays set
+    -- for when it does. IRQ_GLOBAL_EN default is 0, so nothing fires before
+    -- the first CONTROL arm.
+    irq0 <= irq_status_r(0) and irq_enable_r(0) and ctrl_r(2);
+    irq1 <= (irq_status_r(1) and irq_enable_r(1) and ctrl_r(2)) or
+            (irq_status_r(2) and irq_enable_r(2) and ctrl_r(2));
 
 end architecture rtl;

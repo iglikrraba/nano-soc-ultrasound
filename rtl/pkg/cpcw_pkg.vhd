@@ -33,6 +33,13 @@ package cpcw_pkg is
     constant C_ROW_AW       : natural := 8;               -- Even/Odd row index
     constant C_CH_AW        : natural := 3;               -- channel in lane
 
+    -- DMA record length per channel: n_ax = 1,792 samples (57.34 us, 11.5 %
+    -- margin over the 1,538-sample worst case). This is the length the host
+    -- writes into RF_POOL and the fabric reads back through the SAMPLES CSR;
+    -- it is NOT the ring depth (C_RING_SAMPLES = 512). AGENTS.md invariant 5,
+    -- ADR-0002 amendment, sw/include/us_csr_map.h US_SAMPLES_PER_CHANNEL.
+    constant C_RECORD_SAMPLES : natural := 1792;
+
     ---------------------------------------------------------------------------
     -- Delay generation latency (cpcw-datapath.md "Pipeline")
     ---------------------------------------------------------------------------

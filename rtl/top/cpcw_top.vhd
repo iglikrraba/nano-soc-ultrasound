@@ -624,14 +624,17 @@ begin
             f2s0_done => f2s0_done, f2s1_done => f2s1_done,
             f2s2_done => f2s2_done,
             any_err => f2s0_err or f2s1_err or f2s2_err or wm_err,
+            f2s0_busy => f2s0_busy, f2s1_busy => f2s1_busy,
+            f2s2_busy => f2s2_busy,
             f2s0_count => f2s0_count, f2s1_count => f2s1_count,
             f2s2_count => f2s2_count,
             frame_peak => frame_peak, frame_done => f2s2_done,
             frame_seq => frame_seq,
-            irq0 => f2h_irq0_irq(0)
+            irq0 => f2h_irq0_irq(0),
+            irq1 => f2h_irq0_irq(1)
         );
 
-    f2h_irq0_irq(31 downto 1) <= (others => '0');
+    f2h_irq0_irq(31 downto 2) <= (others => '0');
     f2h_irq1_irq <= (others => '0');
 
     ---------------------------------------------------------------------------
@@ -912,7 +915,6 @@ begin
                 pix_cnt    <= (others => '0');
                 beat_buf   <= (others => '0');
                 beat_valid <= '0';
-                frame_seq  <= (others => '0');
             else
                 beat_valid <= '0';
                 if pix_valid = '1' then
@@ -921,11 +923,27 @@ begin
                         pix_cnt    <= (others => '0');
                         beat_buf   <= std_logic_vector(pix_code) & pix_buf(63 downto 8);
                         beat_valid <= '1';
-                        frame_seq  <= frame_seq + 1;
                     else
                         pix_cnt <= pix_cnt + 1;
                     end if;
                 end if;
+            end if;
+        end if;
+    end process;
+
+    ---------------------------------------------------------------------------
+    -- Frame sequence: the frame in PIXEL_POOL (us_csr_map.h FRAME_SEQ).
+    -- Until the pixel sequencer exists the only frame-level event the skeleton
+    -- has is the F2S_2 completion, so that is what advances it; the sequencer
+    -- owns this counter in Milestone B.
+    ---------------------------------------------------------------------------
+    process (clk_100_clk)
+    begin
+        if rising_edge(clk_100_clk) then
+            if rst_n = '0' then
+                frame_seq <= (others => '0');
+            elsif f2s2_done = '1' then
+                frame_seq <= frame_seq + 1;
             end if;
         end if;
     end process;
