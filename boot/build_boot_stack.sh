@@ -71,12 +71,25 @@ stage_uboot() {
 	for f in pll_config.h pinmux_config.h iocsr_config.h sdram_config.h; do
 		cmp "$BSP_OUT/$f" "$STAGE/board/terasic/de0-nano-soc/qts/$f"
 	done
-	if grep -Eq 'CFG_HPS_SDRPLLGRP_VCO_DENOM[[:space:]]+4$' \
-		"$STAGE/board/terasic/de0-nano-soc/qts/pll_config.h"; then
-		echo "WARNING: SDR PLL solves to VCO 160 MHz / SDRAM 80 MHz;" >&2
-		echo "         the EMIF is timed for 400 MHz. See boot/README.md" >&2
-		echo "         ('SDR PLL') before trusting DDR3 bring-up." >&2
-	fi
+	# The SDR PLL must solve against the board's 25 MHz HPS_CLK1, not the
+	# altera_hps default of 125 MHz: DENOM 0 / NUMER 31 -> 800 MHz VCO and
+	# 400 MHz SDRAM, which is what the EMIF is timed for. This used to be a
+	# warning because the handoff carried the 125 MHz solution; the root cause
+	# is fixed in quartus/qsys/make_hps_subsys.tcl (REF_CLK_FREQ 25.0), so a
+	# regression here is a hard error, not a note.
+	for pat in 'CFG_HPS_SDRPLLGRP_VCO_DENOM 0' \
+		   'CFG_HPS_SDRPLLGRP_VCO_NUMER 31' \
+		   'CFG_HPS_CLK_SDRVCO_HZ 800000000'; do
+		if ! grep -q "^#define $pat$" \
+			"$STAGE/board/terasic/de0-nano-soc/qts/pll_config.h"; then
+			echo "SDR PLL: '$pat' missing from pll_config.h" >&2
+			echo "  the EMIF is timed for 400 MHz; refusing to build a" >&2
+			echo "  preloader with a different SDRAM clock." >&2
+			grep -n 'SDRPLLGRP_VCO\|CLK_SDRVCO_HZ' \
+				"$STAGE/board/terasic/de0-nano-soc/qts/pll_config.h" >&2
+			exit 1
+		fi
+	done
 
 	say "U-Boot: build u-boot-with-spl.sfp"
 	make -C "$STAGE" O="$UBOOT_OUT" ARCH=arm CROSS_COMPILE=$CROSS \

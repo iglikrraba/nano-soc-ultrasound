@@ -7,9 +7,11 @@ the DE10-Nano A6; every budget in this repository is against the A4.
 ```sh
 # 1. regenerate the Platform Designer HPS subsystem (only after editing the
 #    generator or its parameters)
-quartus/sopc_builder/bin/qsys-script --script=quartus/qsys/make_hps_subsys.tcl
-quartus/sopc_builder/bin/qsys-generate quartus/qsys/hps_subsys.qsys \
-    --synthesis=VHDL --output-directory=quartus/output_files/hps_subsys
+cd quartus/qsys
+$QUARTUS_ROOTDIR/sopc_builder/bin/qsys-script --script=make_hps_subsys.tcl
+$QUARTUS_ROOTDIR/sopc_builder/bin/qsys-generate hps_subsys.qsys \
+    --synthesis=VHDL --output-directory=../output_files/hps_subsys
+cd ../..
 
 # 2. compile
 quartus_sh --flow compile quartus/nano_soc_us

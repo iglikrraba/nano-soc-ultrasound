@@ -8,9 +8,15 @@
 # but every parameter is set here exactly once, in one place, with the citation
 # for the value. Regenerate with:
 #
-#   quartus/sopc_builder/bin/qsys-script --script=quartus/qsys/make_hps_subsys.tcl
-#   quartus/sopc_builder/bin/qsys-generate quartus/qsys/hps_subsys.qsys \
-#       --synthesis=VHDL --output-directory=quartus/output_files/hps_subsys
+#   cd quartus/qsys
+#   $QUARTUS_ROOTDIR/sopc_builder/bin/qsys-script --script=make_hps_subsys.tcl
+#   $QUARTUS_ROOTDIR/sopc_builder/bin/qsys-generate hps_subsys.qsys \
+#       --synthesis=VHDL \
+#       --output-directory=../output_files/hps_subsys
+#
+# ($QUARTUS_ROOTDIR is /media/igli/externaldrive/quarts_lite_edition/quartus.
+# qsys-script writes hps_subsys.qsys into the current directory, which is why
+# the generator is run from quartus/qsys and not from the repository root.)
 #
 # What the system contains, and nothing else:
 #
@@ -28,6 +34,10 @@
 #     address/command bus, 400 MHz target. de0-nano-soc-manual p.36 (Table 3-17),
 #     schematic sheet 04 (HPS_DDR3_ADDR[14:0], DQ[31:0], DQS[3:0]).
 #     IS43TR16256A = 4 Gb, 256M x 16, 15 row / 10 column / 3 bank.
+#   * HPS_CLK1 (PIN_E20) is 25 MHz, and it is the SDRAM PLL's reference clock
+#     (de0-nano-soc-manual p.22, Table 3-5; docs/board/README.md). altera_hps
+#     defaults REF_CLK_FREQ to 125 MHz, which is what made the EMIF PLL solver
+#     emit DENOM 4 / NUMER 31. See REF_CLK_FREQ below.
 #   * EMAC1 at 0xFF702000, UART0 at 0xFFC02000, SDMMC at 0xFF704000:
 #     cyclone-v-trm chapter 2 p.2-18/2-19. All three are bonused to HPS I/O
 #     Set 0 on this board; nothing is muxed to the FPGA.
@@ -102,6 +112,18 @@ set_instance_parameter_value hps_0 LWH2F_Enable true
 
 # --- Interrupts: f2h_irq0[1:0] -> GIC 40/41, f2h_irq1 left low ---------------
 set_instance_parameter_value hps_0 F2SINTERRUPT_Enable true
+
+# --- SDRAM PLL reference: 25 MHz, not the 125 MHz default -------------------
+# The board drives 25 MHz into HPS_CLK1 (PIN_E20), HPS_CLK2 (PIN_D20) is the
+# second 25 MHz input (de0-nano-soc-manual p.22, Table 3-5; docs/board/README.md).
+# altera_hps defaults REF_CLK_FREQ to 125.0 and the EMIF PLL solver *believes*
+# it: with MEM_CLK_FREQ 400.0 it emitted PLL_MEM_CLK_DIV 4 / MULT 31, i.e.
+# 125/5 * 32 = 800 MHz VCO, and cv_bsp_generator turns that into
+# VCO_DENOM 4 / NUMER 31 = 25/5 * 32 = 160 MHz -> 80 MHz SDRAM, five times
+# below the EMIF's timing. Declaring the real 25 MHz makes the same solver emit
+# DIV 0 / MULT 31 -> 25 * 32 = 800 MHz VCO and 400 MHz SDRAM after the /2.
+# This is the ONLY reason the handoff disagreed with the board reference.
+set_instance_parameter_value hps_0 REF_CLK_FREQ 25.0
 
 # --- No unused fabric-facing HPS interfaces --------------------------------
 set_instance_parameter_value hps_0 F2S_Width 0
