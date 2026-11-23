@@ -95,8 +95,17 @@ or off, respectively" (same chapter, p.24).
 | MSEL[4:0] | Mode | Meaning |
 | --- | --- | --- |
 | `10010` (AS) | active serial | FPGA configured from the EPCS device |
-| `01010` (FPPx32, default) | fast passive parallel | FPGA configured by HPS software (Linux) |
-| `00000` (FPPx16) | fast passive parallel | FPGA configured by U-Boot from an image on the SD card |
+| `01010` (FPPx32, default) | fast passive parallel, 32-bit | **compressed bitstreams only** (TRM 5-5 Table 5-1: `cfgwdth 1`, `cdratio 8`); HPS/U-Boot `fpga load` with `nano_soc_us.rbf` |
+| `01000` | fast passive parallel, 32-bit | uncompressed only (`cfgwdth 1`, `cdratio 1`) |
+| `00000` | fast passive parallel, 16-bit | **uncompressed only** (`cfgwdth 0`, `cdratio 1`); `nano_soc_us_uncompressed.rbf` |
+| `00010` | fast passive parallel, 16-bit | compressed only (`cfgwdth 0`, `cdratio 4`) |
+
+Compression is part of the MSEL encoding, not a property of the file: the FPGA
+manager's configuration-scheme table (TRM FPGA Manager p.5-5, Table 5-1) lists a
+separate `MSEL[4:0]` row for each compression/cfgwdth/cdratio combination, and
+U-Boot's `fpgamgr_program_init()` derives `CFGWDTH` and `CDRATIO` from the MSEL
+pins at runtime. `01010` is both the board's factory default and the only value
+that pairs with the compressed 1.88 MB `nano_soc_us.rbf`.
 
 The HPS itself boots from the microSD socket (x4 data, manual p.38, Table 3-18:
 `HPS_SD_CLK` `B8`, `HPS_SD_CMD` `D14`, `HPS_SD_DATA[3:0]` `B9/B11/C13/B6`).

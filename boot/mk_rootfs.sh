@@ -1,0 +1,328 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-only
+#
+# mk_rootfs.sh - build a minimal Debian armhf rootfs tarball for the
+# DE0-Nano-SoC, pre-populated with the CPWC boot artifacts.
+#
+#   boot/mk_rootfs.sh                       # trixie, unprivileged (unshare)
+#   SUITE=bookworm boot/mk_rootfs.sh        # same builder, bookworm packages
+#   ROOT_PASSWORD=secret boot/mk_rootfs.sh
+#
+# Output: ${ROOTFS_DIR:-$SOCK_BUILD/rootfs}/debian-<suite>-armhf.tar
+#         plus a <tar>.manifest listing what went in.
+#
+# This script never writes a block device and never calls sudo. It builds a
+# tarball that you extract onto a partition yourself (boot/README.md).
+#
+# Why mmdebstrap and not debootstrap: mmdebstrap can run as an unprivileged
+# user with --mode=unshare (user namespaces + chroot), has no second-stage
+# /dev/console problem, and produces the tarball directly. debootstrap would
+# need real root. If mmdebstrap is missing, this script fetches the .deb into
+# $SOCK_BUILD/tools and unpacks it there (no root, no install).
+#
+# armhf binaries run through the host's binfmt_misc qemu-arm registration, so
+# package maintainer scripts execute without qemu-user-static being installed
+# as a package. The check below refuses to start if that registration is absent.
+set -eu
+
+REPO=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
+SOCK_BUILD=${SOCK_BUILD:-/media/igli/externaldrive/soc-build}
+ROOTFS_DIR=${ROOTFS_DIR:-$SOCK_BUILD/rootfs}
+ARTIFACTS=${ARTIFACTS:-$SOCK_BUILD/boot}
+STAGE=${STAGE:-$SOCK_BUILD/rootfs-stage}
+TOOLS=${TOOLS:-$SOCK_BUILD/tools}
+
+# unshare is the unprivileged path. Inside a container (or when the host has
+# newuidmap + /etc/subuid) --mode=root works too; set MMD_MODE=root there.
+MMD_MODE=${MMD_MODE:-unshare}
+SUITE=${SUITE:-trixie}
+MIRROR=${MIRROR:-http://deb.debian.org/debian}
+ARCH=armhf
+CROSS=${CROSS:-arm-linux-gnueabihf-}
+
+US_HOSTNAME=${US_HOSTNAME:-us-beamformer}
+IPADDR=${IPADDR:-192.168.10.2}
+PREFIXLEN=${PREFIXLEN:-24}
+GATEWAY=${GATEWAY:-192.168.10.1}
+ROOT_PASSWORD=${ROOT_PASSWORD:-usbeamformer}
+
+PKGS="systemd,udev,ifupdown,openssh-server,kmod,iproute2,ethtool,net-tools,procps,libstdc++6,iputils-ping,ca-certificates"
+
+TARBALL=$ROOTFS_DIR/debian-$SUITE-$ARCH.tar
+
+say()  { printf '\n=== %s\n' "$*"; }
+die()  { printf 'mk_rootfs: %s\n' "$*" >&2; exit 1; }
+have() { command -v "$1" >/dev/null 2>&1; }
+
+# ---------------------------------------------------------------------------
+# Preflight. STAGE_ONLY=1 stops after staging (used when the cross toolchain and
+# mmdebstrap live in different places); REUSE_STAGE=1 skips staging and builds
+# from an existing $STAGE.
+# ---------------------------------------------------------------------------
+say "Preflight"
+have tar    || die "tar not found"
+have chown  || die "chown not found"
+have openssl || die "openssl not found (needed for the root password hash)"
+
+if [ "${STAGE_ONLY:-0}" != 1 ] && [ "${REUSE_STAGE:-0}" != 1 ]; then
+	if [ "$MMD_MODE" = unshare ]; then
+		if command -v newuidmap >/dev/null 2>&1; then
+			echo "  newuidmap: ok"
+		else
+			die "mmdebstrap --mode=unshare needs newuidmap (uidmap package, setuid root) and an /etc/subuid entry. Use MMD_MODE=root (as root or in the container documented in boot/README.md), or install uidmap."
+		fi
+		unshare -r true 2>/dev/null || \
+			die "user namespaces are not available (unshare -r failed)"
+		echo "  user namespaces: ok"
+	else
+		[ "$(id -u)" = 0 ] || die "MMD_MODE=$MMD_MODE needs root"
+		echo "  mode $MMD_MODE: running as root"
+	fi
+
+	if grep -q '^enabled' /proc/sys/fs/binfmt_misc/qemu-arm 2>/dev/null; then
+		echo "  binfmt_misc qemu-arm: ok"
+	else
+		die "binfmt_misc qemu-arm is not registered (need qemu-user + binfmt-support, or qemu-arm-static); armhf maintainer scripts cannot run"
+	fi
+
+	[ -f /usr/share/keyrings/debian-archive-keyring.gpg ] || \
+		die "missing /usr/share/keyrings/debian-archive-keyring.gpg"
+fi
+
+# ---------------------------------------------------------------------------
+# mmdebstrap: prefer the host package, else fetch+unpack the .deb (no root)
+# ---------------------------------------------------------------------------
+find_mmdebstrap() {
+	if have mmdebstrap; then
+		MMD=$(command -v mmdebstrap)
+		return
+	fi
+	if [ -x "$TOOLS/mmdebstrap/usr/bin/mmdebstrap" ]; then
+		MMD=$TOOLS/mmdebstrap/usr/bin/mmdebstrap
+		return
+	fi
+	say "mmdebstrap not installed; fetching the .deb into $TOOLS"
+	mkdir -p "$TOOLS/mmdebstrap-deb" "$TOOLS/mmdebstrap"
+	( cd "$TOOLS/mmdebstrap-deb" && apt-get download mmdebstrap ) || \
+		die "apt-get download mmdebstrap failed (no network?)"
+	dpkg-deb -x "$TOOLS"/mmdebstrap-deb/mmdebstrap_*.deb "$TOOLS/mmdebstrap"
+	MMD=$TOOLS/mmdebstrap/usr/bin/mmdebstrap
+	[ -x "$MMD" ] || die "unpacked mmdebstrap not found at $MMD"
+}
+
+# ---------------------------------------------------------------------------
+# Stage the boot artifacts + cross-built bring-up tools
+# ---------------------------------------------------------------------------
+if [ "${REUSE_STAGE:-0}" = 1 ]; then
+	say "Reusing $STAGE"
+	for f in fw/us_beamformer.ko fw/us_beamformer.dtbo fw/core1.bin \
+		 fw/core1_stub.bin bin/core1_loader bin/udp_ingest \
+		 bin/cpwc_neon.arm bin/setup_rt_ingest.sh customize.sh; do
+		[ -f "$STAGE/$f" ] || die "$STAGE/$f missing (drop REUSE_STAGE or re-run with STAGE_ONLY=1)"
+	done
+	# The customize hook (and the password baked into it) comes from the
+	# staging run; ROOT_PASSWORD has no effect with REUSE_STAGE=1.
+else
+say "Staging artifacts in $STAGE"
+rm -rf "$STAGE"
+mkdir -p "$STAGE/fw" "$STAGE/bin"
+
+for f in us_beamformer.ko us_beamformer.dtbo core1.bin core1_stub.bin; do
+	[ -f "$ARTIFACTS/$f" ] || die "missing $ARTIFACTS/$f - run boot/build_boot_stack.sh first"
+	cp "$ARTIFACTS/$f" "$STAGE/fw/$f"
+done
+if [ -f "$ARTIFACTS/us_daemon" ]; then
+	cp "$ARTIFACTS/us_daemon" "$STAGE/bin/us_daemon"
+else
+	echo "  NOTE: us_daemon is not built yet (not in the work tree); skipping it" >&2
+fi
+cp "$REPO/sw/hps/app/setup_rt_ingest.sh" "$STAGE/bin/setup_rt_ingest.sh"
+
+say "Cross-building udp_ingest and core1_loader (static, $ARCH)"
+mkdir -p "$STAGE/src/sw/hps" "$STAGE/src/sw/core1"
+cp -a "$REPO/sw/hps/app" "$STAGE/src/sw/hps/app"
+cp -a "$REPO/sw/include" "$STAGE/src/sw/include"
+cp "$REPO/sw/core1/core1_boot.h" "$STAGE/src/sw/core1/"
+rm -f "$STAGE"/src/sw/hps/app/udp_ingest \
+      "$STAGE"/src/sw/hps/app/core1_load \
+      "$STAGE"/src/sw/hps/app/udp_ingest_test \
+      "$STAGE"/src/sw/hps/app/core1_load_test \
+      "$STAGE"/src/sw/hps/app/uapi_abi_test
+
+# -static: the host cross toolchain is newer than any suite's glibc, and these
+# are bring-up tools, so a version-pinned dynamic link would be a trap.
+make -C "$STAGE/src/sw/hps/app" CXX="${CROSS}g++" \
+	CXXFLAGS="-std=c++20 -O2 -g -Wall -Wextra -Wpedantic -Werror -static" \
+	udp_ingest core1_load >/dev/null
+cp "$STAGE/src/sw/hps/app/udp_ingest" "$STAGE/bin/udp_ingest"
+cp "$STAGE/src/sw/hps/app/core1_load" "$STAGE/bin/core1_loader"
+
+say "Cross-building cpwc_neon.arm"
+"${CROSS}g++" -std=c++20 -O2 -Wall -Wextra -Wpedantic -Werror -static \
+	-march=armv7-a -mfpu=neon -mfloat-abi=hard -D__ARM_NEON \
+	-I"$REPO/sw/hps/neon_baseline" -I"$REPO/sw/include" \
+	-o "$STAGE/bin/cpwc_neon.arm" \
+	"$REPO/sw/hps/neon_baseline/cpwc_neon.cpp"
+
+for f in "$STAGE"/bin/*; do file "$f" | sed 's/^/  /'; done
+fi
+
+
+# ---------------------------------------------------------------------------
+# customize hook: runs with $1 = chroot root, as fake root in the userns
+# ---------------------------------------------------------------------------
+if [ "${REUSE_STAGE:-0}" != 1 ]; then
+ROOT_HASH=$(openssl passwd -6 "$ROOT_PASSWORD")
+
+cat > "$STAGE/customize.sh" <<EOF
+#!/bin/sh
+set -eu
+r=\$1
+s=$STAGE
+
+# --- boot artifacts -------------------------------------------------------
+install -D -m 0644 "\$s/fw/us_beamformer.ko"   "\$r/boot/us_beamformer.ko"
+install -D -m 0644 "\$s/fw/us_beamformer.dtbo" "\$r/boot/us_beamformer.dtbo"
+install -D -m 0644 "\$s/fw/core1.bin"          "\$r/boot/core1.bin"
+install -D -m 0644 "\$s/fw/core1_stub.bin"     "\$r/boot/core1_stub.bin"
+
+# --- bring-up tools -------------------------------------------------------
+install -D -m 0755 "\$s/bin/core1_loader"       "\$r/usr/local/bin/core1_loader"
+install -D -m 0755 "\$s/bin/udp_ingest"         "\$r/usr/local/bin/udp_ingest"
+install -D -m 0755 "\$s/bin/setup_rt_ingest.sh" "\$r/usr/local/bin/setup_rt_ingest.sh"
+install -D -m 0755 "\$s/bin/cpwc_neon.arm"      "\$r/usr/local/bin/cpwc_neon.arm"
+if [ -f "\$s/bin/us_daemon" ]; then
+	install -D -m 0755 "\$s/bin/us_daemon" "\$r/usr/local/bin/us_daemon"
+fi
+
+# --- identity -------------------------------------------------------------
+printf '%s\n' "$US_HOSTNAME" > "\$r/etc/hostname"
+cat > "\$r/etc/hosts" <<'HOSTS'
+127.0.0.1	localhost
+127.0.1.1	us-beamformer
+HOSTS
+
+# --- static eth0 (ifupdown; Debian's default network stack) ---------------
+cat > "\$r/etc/network/interfaces" <<NET
+# Managed by boot/mk_rootfs.sh. eth0 is the DE0-Nano-SoC's EMAC1 (KSZ9031).
+auto lo
+iface lo inet loopback
+
+auto eth0
+iface eth0 inet static
+	address $IPADDR/$PREFIXLEN
+	gateway $GATEWAY
+
+# The ingest socket is a 1500-byte-MTU UDP stream at ~110 MB/s; the default
+# 212 KB rmem_max stalls recvmmsg(). Keep this in step with us_csr_map.h.
+NET
+
+cat > "\$r/etc/sysctl.d/90-us-ingest.conf" <<'SYSCTL'
+net.core.rmem_max = 4194304
+net.core.rmem_default = 1048576
+net.core.netdev_max_backlog = 1000
+SYSCTL
+
+printf 'nameserver %s\n' "$GATEWAY" > "\$r/etc/resolv.conf"
+
+# --- fstab: root is /dev/mmcblk0p3 (boot.cmd passes root=) -----------------
+cat > "\$r/etc/fstab" <<'FSTAB'
+# <file system>        <mount point>  <type>  <options>          <dump> <pass>
+/dev/mmcblk0p3         /              ext4    noatime,errors=remount-ro 0 1
+/dev/mmcblk0p2         /boot          vfat    noauto,nofail      0 0
+tmpfs                  /tmp           tmpfs   defaults,size=64m  0 0
+FSTAB
+
+# --- root password (console + ssh bring-up) ------------------------------
+if grep -q '^root:' "\$r/etc/shadow"; then
+	sed -i 's|^root:[^:]*:|root:$ROOT_HASH:|' "\$r/etc/shadow"
+fi
+mkdir -p "\$r/etc/ssh/sshd_config.d"
+cat > "\$r/etc/ssh/sshd_config.d/10-us-bringup.conf" <<'SSH'
+# Bench bring-up image: password login on the wired link only.
+PermitRootLogin yes
+PasswordAuthentication yes
+SSH
+chmod 0600 "\$r/etc/shadow"
+
+# --- ownership ------------------------------------------------------------
+chown -R 0:0 "\$r/boot" "\$r/usr/local/bin" "\$r/etc/network" \
+	"\$r/etc/sysctl.d" "\$r/etc/fstab" "\$r/etc/hosts" "\$r/etc/hostname" \
+	"\$r/etc/shadow" "\$r/etc/resolv.conf" "\$r/etc/ssh/sshd_config.d"
+EOF
+chmod +x "$STAGE/customize.sh"
+fi
+
+# ---------------------------------------------------------------------------
+# STAGE_ONLY: stop here. The stage directory is self-contained (sources, the
+# cross-built binaries and the customize hook), so the mmdebstrap half can run
+# somewhere else (e.g. a container) with REUSE_STAGE=1.
+# ---------------------------------------------------------------------------
+if [ "${STAGE_ONLY:-0}" = 1 ]; then
+	say "Staged only (STAGE_ONLY=1); not building a tarball"
+	exit 0
+fi
+
+find_mmdebstrap
+echo "  mmdebstrap: $MMD"
+
+# ---------------------------------------------------------------------------
+# Build
+# ---------------------------------------------------------------------------
+mkdir -p "$ROOTFS_DIR"
+rm -f "$TARBALL"
+
+say "mmdebstrap $SUITE/$ARCH -> $TARBALL"
+"$MMD" \
+	--mode="$MMD_MODE" \
+	--architectures="$ARCH" \
+	--variant=minbase \
+	--components=main \
+	--include="$PKGS" \
+	--skip=check/qemu \
+	--aptopt='Acquire::Retries "3"' \
+	--customize-hook="$STAGE/customize.sh" \
+	"$SUITE" "$TARBALL" "$MIRROR"
+
+[ -s "$TARBALL" ] || die "mmdebstrap did not produce $TARBALL"
+
+# ---------------------------------------------------------------------------
+# Verify
+# ---------------------------------------------------------------------------
+say "Verify"
+tar -tf "$TARBALL" | sed 's|^\./||' > "$TARBALL.list"
+missing=0
+for p in boot/us_beamformer.ko boot/us_beamformer.dtbo boot/core1.bin \
+	 boot/core1_stub.bin usr/local/bin/core1_loader usr/local/bin/udp_ingest \
+	 usr/local/bin/cpwc_neon.arm usr/local/bin/setup_rt_ingest.sh \
+	 etc/network/interfaces etc/sysctl.d/90-us-ingest.conf \
+	 usr/sbin/sshd usr/sbin/ethtool usr/sbin/insmod; do
+	if grep -qx "$p" "$TARBALL.list"; then
+		printf '  ok   %s\n' "$p"
+	else
+		printf '  MISS %s\n' "$p" >&2
+		missing=1
+	fi
+done
+[ "$missing" = 0 ] || die "tarball is missing required paths"
+
+{
+	echo "suite:    $SUITE"
+	echo "arch:     $ARCH"
+	echo "mirror:   $MIRROR"
+	echo "packages: $PKGS"
+	echo "ip:       $IPADDR/$PREFIXLEN gw $GATEWAY"
+	echo "hostname: $US_HOSTNAME"
+	echo "root pw:  (set from ROOT_PASSWORD)"
+	ls -l "$STAGE/fw" "$STAGE/bin"
+	sha256sum "$TARBALL"
+} > "$TARBALL.manifest"
+
+say "Done"
+ls -l "$TARBALL" "$TARBALL.manifest"
+echo
+echo "Extract onto the rootfs partition (see boot/README.md):"
+echo "  sudo mkfs.ext4 -L us-rootfs /dev/sdX3"
+echo "  sudo mount /dev/sdX3 /mnt"
+echo "  sudo tar -xpf $TARBALL -C /mnt"
+echo "  sync && sudo umount /mnt"

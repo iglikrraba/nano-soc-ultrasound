@@ -15,13 +15,14 @@ device from a script.
 | --- | --- |
 | `boot.cmd` | U-Boot script: FPGA → bridges → Core 1 stub → CPU1 release → kernel |
 | `build_boot_stack.sh` | reproducible out-of-tree build of every artifact |
+| `mk_rootfs.sh` | minimal Debian `armhf` rootfs tarball, pre-populated for bring-up |
 | `linux-us.fragment` | kernel config fragment on top of `socfpga_defconfig` |
 | `README.md` | this file |
 
 No binaries are committed. Every artifact lands in
-`${SOCK_BUILD:-/media/igli/externaldrive/soc-build}/boot/`, outside the work
-tree, so `git status` stays clean and no `.rbf`/`zImage`/`.dtb`/`.ko` ever enters
-git history.
+`${SOCK_BUILD:-/media/igli/externaldrive/soc-build}/boot/`, and the rootfs
+tarball in `${SOCK_BUILD}/rootfs/`, outside the work tree, so `git status` stays
+clean and no `.rbf`/`zImage`/`.dtb`/`.ko`/`.tar` ever enters git history.
 
 ## Reproduce the whole stack
 
@@ -45,7 +46,7 @@ The BSP is regenerated from `quartus/hps_isw_handoff/hps_subsys_hps_0/` on every
 run with `cv_bsp_generator.py`, then `cmp`-verified against what the build
 consumes.
 
-## Artifacts (built 2026-11-21)
+## Artifacts (built 2026-11-21; SPL rebuilt 2026-11-23 with the 25 MHz SDR PLL)
 
 | File | Size (B) | Source | Notes |
 | --- | --- | --- | --- |
@@ -60,6 +61,23 @@ consumes.
 | `us_beamformer.ko` | 242,668 | `sw/hps/driver` | vermagic `6.12.43-g611cc4c36039 SMP preempt mod_unload ARMv7 p2v8` |
 | `boot.scr` | 4,805 | `boot.cmd` via `mkimage` | 4,741 B data, data CRC `0x45682FF0` |
 
+`boot/mk_rootfs.sh` adds, in `${SOCK_BUILD}/rootfs/`:
+
+| File | Size (B) | Notes |
+| --- | --- | --- |
+| `debian-trixie-armhf.tar` | 199,687,680 | minimal Debian trixie armhf rootfs, 8,731 entries |
+| `debian-trixie-armhf.tar.manifest` | 1,027 | package list, IP, sha256 of the tarball |
+
+and these cross-built bring-up binaries inside it (all `-static`, so the tar
+outlives a suite change):
+
+| Path in rootfs | Size (B) |
+| --- | --- |
+| `/usr/local/bin/udp_ingest` | 1,004,500 |
+| `/usr/local/bin/cpwc_neon.arm` | 641,472 |
+| `/usr/local/bin/core1_loader` | 538,504 |
+| `/usr/local/bin/setup_rt_ingest.sh` | 1,724 |
+
 ## SD card layout
 
 The Cyclone V BootROM reads the preloader from a **raw partition of type `0xA2`**
@@ -69,53 +87,94 @@ p.A-13/A-14, Figure A-5, Table A-9). `u-boot-with-spl.sfp` already has the
 4 × 64 KiB preloader form the ROM expects.
 
 `boot.cmd` hardcodes `mmc 0:2`, so the **FAT partition must be partition 2** and
-the rootfs partition 3:
+the rootfs partition 3 (`bootargs` passes `root=/dev/mmcblk0p3`):
 
 ```
 Device      Start      End  Sectors  Size Type
 /dev/sdX1    2048    10239     8192    4M A2   Altera SOCFPGA (raw, no FS)
-/dev/sdX2   10240  1058815  1048576  512M b    W95 FAT32  (boot)  -> mmc 0:2
-/dev/sdX3 1058816  ...          ...  ... 83   Linux ext4 (rootfs) -> mmcblk0p3
+/dev/sdX2   10240  1058815  1048576  512M  b   W95 FAT32  (boot)  -> mmc 0:2
+/dev/sdX3 1058816  ...          ...  ...  83   Linux ext4 (rootfs) -> mmcblk0p3
 ```
 
-Create it with your partitioning tool of choice (`fdisk`: `n`, `t` = `a2` for
-partition 1), then — **after re-checking the device name with `lsblk`, because
-these commands destroy data**:
+### Step by step (spare card, nothing on it you want)
+
+Everything below is a manual step on purpose: no script in this repository
+writes a block device (AGENTS.md). **Check the device name with `lsblk` first
+and substitute it for `/dev/sdX`.** On a 8 GB or larger card, give the rootfs
+the rest of the device.
 
 ```sh
-# 1. preloader + U-Boot into the A2 partition (not into the raw disk: the MBR stays)
+# 0. Identify the card. /dev/sdX must be the card, not your system disk.
+lsblk -o NAME,SIZE,TYPE,MODEL,TRAN
+
+# 1. One MBR table with three primary partitions.
+sudo sfdisk /dev/sdX <<'EOF'
+label: dos
+start=2048,  size=8192,   type=a2
+start=10240, size=1048576, type=b
+start=1058816, type=83
+EOF
+
+# 2. Formats: FAT32 boot, ext4 root, no filesystem on the A2 partition.
+sudo mkfs.vfat -F 32 -n us-boot  /dev/sdX2
+sudo mkfs.ext4 -L us-rootfs     /dev/sdX3
+
+# 3. Preloader + U-Boot into the A2 partition (not into the raw disk: the MBR
+#    stays). u-boot-with-spl.sfp is exactly 4 x 64 KiB + u-boot.img.
+cd /media/igli/externaldrive/soc-build/boot
 sudo dd if=u-boot-with-spl.sfp of=/dev/sdX1 bs=64k conv=fsync
 
-# 2. boot files on the FAT partition
+# 4. Boot files on the FAT partition. nano_soc_us.rbf is the *compressed* one.
 sudo mount /dev/sdX2 /mnt
 sudo cp zImage socfpga_cyclone5_de0_nano_soc.dtb us_beamformer.dtbo \
          nano_soc_us.rbf core1_stub.bin boot.scr /mnt/
 sync
+sudo umount /mnt
 
-# 3. rootfs (ext4) on partition 3, plus core1.bin wherever you will pass it to
-#    core1_loader:  core1_loader /boot/core1.bin
-sudo cp core1.bin us_beamformer.ko /mnt2/boot/
+# 5. Rootfs: extract the tarball boot/mk_rootfs.sh produced.
+sudo mount /dev/sdX3 /mnt
+sudo tar -xpf /media/igli/externaldrive/soc-build/rootfs/debian-trixie-armhf.tar -C /mnt
+sync
+sudo umount /mnt
 ```
 
-U-Boot's distro boot finds `boot.scr` on the FAT partition and sources it.
+U-Boot's distro boot finds `boot.scr` on the FAT partition and sources it. The
+kernel then mounts `mmcblk0p3` read-write and starts `systemd`; the rootfs
+already carries `/boot/us_beamformer.ko`, `/boot/us_beamformer.dtbo`,
+`/boot/core1.bin`, `/boot/core1_stub.bin` and the four bring-up binaries in
+`/usr/local/bin/`.
 
 ## SW10 / MSEL on the DE0-Nano-SoC
 
-`MSEL[4:0]` is set by DIP switch `SW10` (board manual p.12-13, Tables 3-1/3-2; see
-`docs/board/README.md`):
+`MSEL[4:0]` is set by DIP switch `SW10` (board manual p.12-13, Tables 3-1/3-2;
+`docs/board/README.md`). The FPGA manager's own table is authoritative for what
+each value means: **TRM FPGA Manager p.5-5, Table 5-1** (`Compression`,
+`MSEL[4:0]`, `cfgwdth`, `cdratio`).
 
-| `MSEL[4:0]` | Mode | When to use it |
-| --- | --- | --- |
-| `00000` | FPP x16 | **this boot stack**: U-Boot programs the fabric from the SD card |
-| `01010` (default) | FPP x32 | fabric programmed by Linux software, not by U-Boot |
-| `10010` | AS | fabric from the EPCS/SPI configuration device |
+| `MSEL[4:0]` | Scheme | Compression | `cfgwdth`/`cdratio` | Image to put on the card |
+| --- | --- | --- | --- | --- |
+| `00000` | FPP ×16, Fast | **disabled** | 0 / 1 | `nano_soc_us_uncompressed.rbf` **only** |
+| `00010` | FPP ×16, Fast | enabled | 0 / 4 | compressed, 16-bit path |
+| `01000` | FPP ×32, Fast | **disabled** | 1 / 1 | uncompressed, 32-bit path |
+| **`01010`** (factory default) | FPP ×32, Fast | **enabled** | 1 / 8 | **`nano_soc_us.rbf`** |
 
-**Bitstream compression does not change MSEL.** Compression is handled inside
-the FPGA's configuration engine; it changes the file (1.88 MB instead of
-4.24 MB) and nothing about the configuration scheme. If you want the
-uncompressed image, rename `nano_soc_us_uncompressed.rbf` to `nano_soc_us.rbf`
-on the card — `boot.cmd` loads that filename and does not care which form it is.
-The same `00000` (FPP x16) setting covers both.
+So the two combinations this repository ships are:
+
+* **`01010` (the DE0-Nano-SoC factory default) + `nano_soc_us.rbf`** — the
+  configuration this boot stack is built for. Compression is part of the MSEL
+  encoding, not a property of the file, and U-Boot's `socfpga_gen5.c`
+  `fpgamgr_program_init()` reads MSEL and sets `CFGWDTH` and `CDRATIO` from it
+  (`msel & 0x8` selects 32-bit; `msel[1:0] == 2` selects x8), so `fpga load`
+  works directly.
+* **`00000` + `nano_soc_us_uncompressed.rbf`** — also valid, but *uncompressed
+  only*: FPP ×16 has compression disabled in that MSEL encoding
+  (`00010` would be the compressed 16-bit row). A compressed RBF on `00000`
+  fails configuration.
+
+The earlier revision of this file said `00000` was the setting for this boot
+stack. That was wrong: it is the FPP ×16 row, and it only accepts the
+uncompressed image. Leave `SW10` at its factory default `01010` and use the
+compressed RBF.
 
 If `fpga load` fails, check SW10 first: a wrong MSEL makes the FPGA manager
 report a configuration error and `boot.cmd` stops at step 1.
@@ -193,34 +252,173 @@ resolves. Verified by applying the overlay to the built DTB with `fdtoverlay`:
 `6.12.43-g611cc4c36039 SMP preempt mod_unload ARMv7 p2v8`, identical to the
 `zImage` release.
 
-## Open risk before the first DDR3 access: the SDR PLL value
+## SDR PLL: root-caused and fixed in the generator
 
-`cv_bsp_generator.py` turns the handoff's `<pll>` block (`PLL_MEM_CLK_MULT 31`,
-`DIV 4`) into `CFG_HPS_SDRPLLGRP_VCO_DENOM 4 / NUMER 31` with the 25 MHz
-HPS_CLK1, i.e. a 160 MHz VCO and — with the generator's hardcoded
-`DDRDQSCLK_CNT = 1` — an **80 MHz SDRAM clock**. The EMIF in the same handoff is
-timed for **400 MHz** (`PLL_MEM_CLK_FREQ 400.0`, `AFI_RATE_RATIO 1`,
-`HALF_RATE 0`, 2.500 ns sampling clock, `TREFI 3120` = 7.8 µs at 2.5 ns), and the
-DE0-Nano-SoC reference `qts/pll_config.h` uses `DENOM 0 / NUMER 31` (800 MHz VCO
-→ 400 MHz). The 31/4 pair only makes sense against the 125 MHz reference declared
-in the generated `hps_sdram_pll.sv` (125 × 32/5 = 800).
+The handoff used to say `PLL_MEM_CLK_MULT 31 / DIV 4`, which
+`cv_bsp_generator.py` turns into `CFG_HPS_SDRPLLGRP_VCO_DENOM 4 / NUMER 31`:
+`25 MHz / 5 × 32 = 160 MHz` VCO and, with `DDRDQSCLK_CNT = 1`, an **80 MHz
+SDRAM clock** — while the EMIF in the same handoff is timed for **400 MHz**
+(`PLL_MEM_CLK_FREQ 400.0`, `AFI_RATE_RATIO 1`, `HALF_RATE 0`, 2.500 ns sampling
+clock, `TREFI 3120` = 7.8 µs at 2.5 ns).
 
-The build script prints a warning when it sees `DENOM 4`. The BSP is applied
-verbatim on purpose: it is what Quartus produced, and the point of this stack is
-to test it. Confirm on the board before trusting the DDR (Clock Manager base
-`0xFFD04000`; SDRAM PLL group at offset `0xC0`, TRM 02 p.3-65 and p.3-68):
+The cause was not the handoff. `altera_hps`'s **`REF_CLK_FREQ` defaults to
+125.0 MHz** and the EMIF PLL solver believes it: `125 × 32 / 5 = 800 MHz` VCO is
+a correct solution *for a 125 MHz reference*, which this board does not have.
+The DE0-Nano-SoC drives 25 MHz into `HPS_CLK1` (`PIN_E20`; board manual p.22,
+Table 3-5). `quartus/qsys/make_hps_subsys.tcl` now sets
+
+```tcl
+set_instance_parameter_value hps_0 REF_CLK_FREQ 25.0
+```
+
+and the same solver emits `PLL_MEM_CLK_MULT 31 / DIV 0` → `25 × 32 = 800 MHz`
+VCO → 400 MHz SDRAM, i.e. `DENOM 0 / NUMER 31`. `hps_subsys.qsys` regenerates
+byte-identically apart from that one parameter, so the fix is a single declared
+fact, not a patch to a generated file.
+
+The build script no longer warns about `DENOM 4`; it fails if the generated
+`pll_config.h` is not `DENOM 0 / NUMER 31`. Confirm on the board anyway (Clock
+Manager base `0xFFD04000`; SDRAM PLL group at offset `0xC0`, TRM 02 p.3-65 and
+p.3-68):
 
 ```
 md.l 0xFFD040C0 1     # SDR PLL vco: denom = bits [21:16], numer = bits [15:3]
 md.l 0xFFD040C8 1     # SDR PLL ddrdqsclk: cnt = bits [8:0]
 ```
 
-The BSP as generated programs `0x000400F9` (denom 4, numer 31, PLL enabled) and
-`ddrdqsclk = 1`, i.e. `25 MHz / 5 × 32 / 2 = 80 MHz`. A 400 MHz SDRAM clock needs
-`denom 0`, `numer 31` (`0x000000F9`, 800 MHz VCO, then `/2`) with `cnt 1` — which
-is exactly what the board's stock `qts/pll_config.h` has. If the read-back is
-`0x000400F9`, DDR3 init will hang or calibrate wrong; the fix is two lines in the
-generated `pll_config.h` (`VCO_DENOM 0`, `VCO_NUMER 31`), not a code change.
+Expected after the preloader runs: `0x000000F9` (denom 0, numer 31, PLL enabled)
+and `ddrdqsclk = 1`, i.e. `25 MHz × 32 / 2 = 400 MHz`. `0x000400F9` would mean
+80 MHz and a DDR3 problem — that value no longer exists in any artifact this
+tree produces.
+
+## Root filesystem (`mk_rootfs.sh`)
+
+`boot/mk_rootfs.sh` builds a minimal Debian `armhf` rootfs tarball, without root
+and without writing a block device:
+
+```sh
+boot/mk_rootfs.sh                      # Debian trixie (default)
+SUITE=bookworm boot/mk_rootfs.sh       # same builder, bookworm packages
+ROOT_PASSWORD=… boot/mk_rootfs.sh      # console/ssh password (default: usbeamformer)
+```
+
+It uses `mmdebstrap --mode=unshare` (user namespaces + chroot) so no `sudo` is
+needed. If `mmdebstrap` is not installed, the script fetches its `.deb` into
+`${SOCK_BUILD}/tools/` and unpacks it there — still no root, no `apt install`.
+It refuses to start unless `/proc/sys/fs/binfmt_misc/qemu-arm` is registered,
+because that is how the armhf package maintainer scripts execute.
+
+Output: `${SOCK_BUILD}/rootfs/debian-<suite>-armhf.tar` plus a `.manifest`.
+
+The rootfs contains:
+
+| Path | What |
+| --- | --- |
+| `boot/us_beamformer.ko` | driver, vermagic-matched to `zImage` |
+| `boot/us_beamformer.dtbo` | overlay (`fdt apply`ed by U-Boot; also loadable at runtime) |
+| `boot/core1.bin`, `boot/core1_stub.bin` | Core 1 image and OCRAM release stub |
+| `usr/local/bin/core1_loader` | writes `core1.bin` to `0xFFFF0000`, sets the GO word |
+| `usr/local/bin/udp_ingest` | MTU-1500 `recvmmsg()` ingest; `--selftest` covers 15 cases |
+| `usr/local/bin/cpwc_neon.arm` | NEON Q26.6 compounding kernel, for the A9 |
+| `usr/local/bin/setup_rt_ingest.sh` | CPU affinity / scheduling for the ingest thread |
+| `usr/local/bin/us_daemon` | *not built yet* — skipped with a warning |
+| `etc/network/interfaces` | static `eth0` `192.168.10.2/24`, gateway `192.168.10.1` |
+| `etc/sysctl.d/90-us-ingest.conf` | `net.core.rmem_max = 4194304` |
+| `etc/ssh/sshd_config.d/10-us-bringup.conf` | root password login on the bench link |
+
+`udev`, `ifupdown` and `systemd` are installed: Debian's default network stack
+is ifupdown, so the static address is in `/etc/network/interfaces` and systemd
+brings `networking.service` up. `systemd-getty-generator` starts a getty on the
+kernel console (`ttyS0,115200`), so the UART is a login even before the network
+is up.
+
+If a future environment cannot run user namespaces, `--mode=unshare` is not the
+only path: the same script accepts `MMD_MODE=root` and then needs real root. The
+one command is
+
+```sh
+sudo MMD_MODE=root boot/mk_rootfs.sh
+```
+
+### The container path used on this host
+
+`unshare --map-root-user` alone is not enough for mmdebstrap: it maps a *range*
+of uids through the setuid `newuidmap` helper so `dpkg` can create system users
+(`sshd`, …), and this host has neither `uidmap` nor an `/etc/subuid` entry. The
+tarball in this tree was produced by splitting the script: stage on the host
+(which has the cross toolchain), build the filesystem in a throwaway Debian
+container (which has `mmdebstrap`):
+
+```sh
+cd /media/igli/externaldrive/nano-soc-ultrasound
+
+# 1. Stage: boot artifacts + cross-built tools + the customize hook.
+STAGE_ONLY=1 boot/mk_rootfs.sh
+
+# 2. Rootfs: mmdebstrap in a container, reusing that stage.
+docker run --rm --privileged -e MMD_MODE=root -e REUSE_STAGE=1 \
+  -v "$PWD:$PWD" \
+  -v /media/igli/externaldrive/soc-build:/media/igli/externaldrive/soc-build \
+  -w "$PWD" debian:trixie sh -c '
+    mount -t binfmt_misc none /proc/sys/fs/binfmt_misc
+    apt-get update -qq && apt-get install -y -qq mmdebstrap
+    ./boot/mk_rootfs.sh'
+```
+
+The `binfmt_misc` mount is what lets the armhf maintainer scripts run: the
+registrations are kernel-global and `qemu-arm` is pinned by the `F` flag, so the
+host's registration is usable inside the container without `qemu-user-static`
+being installed there. `--privileged` is needed only for `mount` and `chroot`;
+the container sees no devices and nothing outside the two bind mounts. The
+script's own `MMD_MODE=root` check refuses to run unless `id -u` is 0.
+
+On a host that does have `uidmap` + `subuid` entries, `boot/mk_rootfs.sh` with
+no arguments runs fully unprivileged in one step.
+
+## Bring-up verification on the board
+
+Console is `ttyS0` at 115200 8N1. In order:
+
+```sh
+# 1. Preloader + SDR PLL: must be 0x000000F9 and ddrdqsclk 1 (400 MHz).
+#    Do this in U-Boot *and* again once Linux is up (same physical registers).
+md.l 0xFFD040C0 1
+md.l 0xFFD040C8 1
+
+# 2. Boot to a shell (log in as root), then check the fabric and the clocks.
+dmesg | grep -iE 'fpga|bridge|sdram|emac|mmc'
+cat /proc/interrupts | grep -i us_
+fpga-manager: cat /sys/class/fpga_manager/fpga0/state        # operating
+
+# 3. The CSR is alive before the driver binds: VERSION = 0x00020000, and the
+#    geometry the driver probe insists on (256 x 768, 1792 samples).
+devmem 0xFF200000 32     # 0x00020000
+devmem 0xFF200040 32     # 0x00000100 (256)
+devmem 0xFF200044 32     # 0x00000300 (768)
+devmem 0xFF20004C 32     # 0x00000700 (1792)
+
+# 4. Overlay + driver. The overlay is normally applied by U-Boot; if you boot a
+#    stock image instead, apply the dtbo here and then load the module.
+insmod /boot/us_beamformer.ko
+dmesg | tail -20          # "ready: irq …, csr @0xff200000, pools rf_a@… "
+ls -l /dev/us_beamformer
+cat /sys/class/us_beamformer/us_beamformer/frames
+
+# 5. Core 1: image into OCRAM, GO word, then confirm it is not in reset.
+core1_loader /boot/core1.bin
+# Core 1 starts FreeRTOS in 64 KiB at 0xFFFF0000 (AGENTS.md #9).
+
+# 6. The NEON kernel on the A9: same checksum as x86-64.
+cpwc_neon.arm --selftest          # 10 cases, checksum 48df73abf7c806f0
+
+# 7. Host ingest loopback and the fabric in one shot.
+udp_ingest --selftest             # 15 cases, no network needed
+ip -br addr show eth0             # 192.168.10.2/24
+sysctl net.core.rmem_max          # 4194304
+```
+
+If step 1 shows `0x000400F9`, the preloader on the card is older than this
+commit: rebuild `u-boot-with-spl.sfp`, re-`dd` it, and re-check.
 
 ## Verification performed on the built artifacts
 
@@ -235,10 +433,12 @@ strings us_beamformer.ko | grep ^vermagic                # 6.12.43-g611cc4c36039
 ```
 
 The BSP really is in the SPL: `u-boot-spl.bin` contains exactly one word
-`0x000400F8` (SDR_VCO_BASE for `DENOM 4`, `NUMER 31`) at offset `0xba80`, inside
-`cm_default_cfg`. A stock DE0-Nano-SoC BSP would give `0x000000F8` there.
+`0x000000F8` (`SDR_VCO_BASE` for `DENOM 0`, `NUMER 31`) at offset `0xba80`,
+inside `cm_default_cfg`. The old `0x000400F8` was the 125 MHz-reference
+solution; it is gone by construction now.
 
 ## Not done here
 
 Nothing writes an SD card automatically, nothing programs flash, and no JTAG or
-`quartus_pgm` is used. Partitioning the card and the `dd` above are manual steps.
+`quartus_pgm` is used. Partitioning the card, the `dd` and the `tar` extraction
+above are manual steps.
