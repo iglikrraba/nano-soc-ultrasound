@@ -179,7 +179,9 @@ architecture rtl of cpcw_csr is
     constant C_ELEMENTS : natural := C_CHANNELS;         -- 128
     constant C_SAMPLES  : natural := C_RECORD_SAMPLES;   -- 1792
 
-    -- Byte-lane helper: WSTRB must be honoured (AGENTS.md RTL invariant 7).
+    -- AXI WSTRB is byte granularity: bits whose strobe is low keep the old
+    -- value. Every RW register goes through this merge so a zero strobe is a
+    -- no-op instead of a silent full-word write (AGENTS.md RTL invariant 7).
     function byte_mask(strb : std_logic_vector(3 downto 0))
         return std_logic_vector is
         variable m : std_logic_vector(31 downto 0) := (others => '0');
@@ -202,11 +204,27 @@ architecture rtl of cpcw_csr is
         return (old_v and not m) or (new_v and m);
     end function;
 
+    -- Same merge, truncated to the register width. The result is sliced from a
+    -- variable, not from a function call: GHDL rejects a slice whose direction
+    -- would be taken from a call's return value.
+    function merge_strb_lo(old_v : std_logic_vector(31 downto 0);
+                           new_v : std_logic_vector(31 downto 0);
+                           strb  : std_logic_vector(3 downto 0);
+                           width : natural)
+        return std_logic_vector is
+        variable r : std_logic_vector(31 downto 0);
+    begin
+        r := merge_strb(old_v, new_v, strb);
+        return r(width - 1 downto 0);
+    end function;
+
     signal we      : std_logic;
-    signal addr    : unsigned(11 downto 0);
-    signal wdata   : std_logic_vector(31 downto 0);
-    signal strb    : std_logic_vector(3 downto 0);
-    signal rdata   : std_logic_vector(31 downto 0);
+    -- Delta-0 initial values; the bus slave drives all five combinationally.
+    signal addr    : unsigned(11 downto 0) := (others => '0');
+    signal raddr   : unsigned(11 downto 0) := (others => '0');
+    signal wdata   : std_logic_vector(31 downto 0) := (others => '0');
+    signal strb    : std_logic_vector(3 downto 0) := (others => '0');
+    signal rdata   : std_logic_vector(31 downto 0) := (others => '0');
 
     -- Ratified map state
     signal ctrl_r        : std_logic_vector(3 downto 0) := (others => '0');
@@ -260,10 +278,12 @@ architecture rtl of cpcw_csr is
     signal f2s2_b_r    : unsigned(4 downto 0) := (others => '0');
 
     signal addr_i : natural range 0 to 4095;
+    signal raddr_i : natural range 0 to 4095;
 
 begin
 
-    addr_i <= to_integer(addr);
+    addr_i  <= to_integer(addr);
+    raddr_i <= to_integer(raddr);
 
     u_bus : entity work.axi3_csr_slave
         generic map (
@@ -286,7 +306,8 @@ begin
             s_arvalid => s_arvalid, s_arready => s_arready,
             s_rid => s_rid, s_rdata => s_rdata, s_rresp => s_rresp,
             s_rlast => s_rlast, s_rvalid => s_rvalid, s_rready => s_rready,
-            reg_we => we, reg_addr => addr, reg_wdata => wdata,
+            reg_we => we, reg_addr => addr, reg_raddr => raddr,
+            reg_wdata => wdata,
             reg_strb => strb, reg_rdata => rdata
         );
 
@@ -360,14 +381,17 @@ begin
                             null;                       -- VERSION is read-only
                         when 16#004# =>
                             -- CONTROL. Bit 1 is a command, not state: it is
-                            -- never stored, so it self-clears.
-                            if wdata(1) = '1' then
-                                soft := true;
-                            else
-                                ctrl_r(0) <= wdata(0);
-                                ctrl_r(2) <= wdata(2);
-                                if wdata(3) = '1' then
-                                    start_r <= '1';
+                            -- never stored, so it self-clears. A store that
+                            -- does not cover byte 0 cannot command anything.
+                            if strb(0) = '1' then
+                                if wdata(1) = '1' then
+                                    soft := true;
+                                else
+                                    ctrl_r(0) <= wdata(0);
+                                    ctrl_r(2) <= wdata(2);
+                                    if wdata(3) = '1' then
+                                        start_r <= '1';
+                                    end if;
                                 end if;
                             end if;
                         when 16#008# =>
@@ -405,28 +429,28 @@ begin
                         ---------------------------------------------------------
                         -- Provisional Phase-0 debug block
                         ---------------------------------------------------------
-                        when 16#100# => xp_r    <= wdata(15 downto 0);
-                        when 16#104# => z_r     <= wdata(15 downto 0);
-                        when 16#108# => pitch_r <= wdata(15 downto 0);
-                        when 16#10C# => fnum_r  <= wdata(13 downto 0);
-                        when 16#110# => invz_r  <= wdata(17 downto 0);
-                        when 16#114# => tx_r    <= wdata(17 downto 0);
-                        when 16#118# => row_r   <= wdata(9 downto 0);
-                        when 16#11C# => col_r   <= wdata(7 downto 0);
-                        when 16#160# => apod_wr_r <= wdata;
-                        when 16#164# => apod_d_r  <= wdata(15 downto 0);
-                        when 16#168# => grow_r  <= wdata(9 downto 0);
-                        when 16#16C# => gsel_r  <= wdata(1 downto 0);
-                        when 16#170# => gdata_r <= wdata;
-                        when 16#180# => f2s0_base_r <= unsigned(wdata);
-                        when 16#184# => f2s0_b_r <= unsigned(wdata(4 downto 0));
-                        when 16#188# => go0 <= wdata(0);
-                        when 16#190# => f2s1_base_r <= unsigned(wdata);
-                        when 16#194# => f2s1_b_r <= unsigned(wdata(4 downto 0));
-                        when 16#198# => go1 <= wdata(0);
-                        when 16#1A0# => f2s2_base_r <= unsigned(wdata);
-                        when 16#1A4# => f2s2_b_r <= unsigned(wdata(4 downto 0));
-                        when 16#1A8# => go2 <= wdata(0);
+                        when 16#100# => xp_r    <= merge_strb_lo(std_logic_vector(resize(unsigned(xp_r), 32)), wdata, strb, 16);
+                        when 16#104# => z_r     <= merge_strb_lo(std_logic_vector(resize(unsigned(z_r), 32)), wdata, strb, 16);
+                        when 16#108# => pitch_r <= merge_strb_lo(std_logic_vector(resize(unsigned(pitch_r), 32)), wdata, strb, 16);
+                        when 16#10C# => fnum_r  <= merge_strb_lo(std_logic_vector(resize(unsigned(fnum_r), 32)), wdata, strb, 14);
+                        when 16#110# => invz_r  <= merge_strb_lo(std_logic_vector(resize(unsigned(invz_r), 32)), wdata, strb, 18);
+                        when 16#114# => tx_r    <= merge_strb_lo(std_logic_vector(resize(unsigned(tx_r), 32)), wdata, strb, 18);
+                        when 16#118# => row_r   <= merge_strb_lo(std_logic_vector(resize(unsigned(row_r), 32)), wdata, strb, 10);
+                        when 16#11C# => col_r   <= merge_strb_lo(std_logic_vector(resize(unsigned(col_r), 32)), wdata, strb, 8);
+                        when 16#160# => apod_wr_r <= merge_strb(apod_wr_r, wdata, strb);
+                        when 16#164# => apod_d_r  <= merge_strb_lo(std_logic_vector(resize(unsigned(apod_d_r), 32)), wdata, strb, 16);
+                        when 16#168# => grow_r  <= merge_strb_lo(std_logic_vector(resize(unsigned(grow_r), 32)), wdata, strb, 10);
+                        when 16#16C# => gsel_r  <= merge_strb_lo(std_logic_vector(resize(unsigned(gsel_r), 32)), wdata, strb, 2);
+                        when 16#170# => gdata_r <= merge_strb(gdata_r, wdata, strb);
+                        when 16#180# => f2s0_base_r <= unsigned(merge_strb(std_logic_vector(f2s0_base_r), wdata, strb));
+                        when 16#184# => f2s0_b_r <= unsigned(merge_strb_lo(std_logic_vector(resize(f2s0_b_r, 32)), wdata, strb, 5));
+                        when 16#188# => go0 <= wdata(0) and strb(0);
+                        when 16#190# => f2s1_base_r <= unsigned(merge_strb(std_logic_vector(f2s1_base_r), wdata, strb));
+                        when 16#194# => f2s1_b_r <= unsigned(merge_strb_lo(std_logic_vector(resize(f2s1_b_r, 32)), wdata, strb, 5));
+                        when 16#198# => go1 <= wdata(0) and strb(0);
+                        when 16#1A0# => f2s2_base_r <= unsigned(merge_strb(std_logic_vector(f2s2_base_r), wdata, strb));
+                        when 16#1A4# => f2s2_b_r <= unsigned(merge_strb_lo(std_logic_vector(resize(f2s2_b_r, 32)), wdata, strb, 5));
+                        when 16#1A8# => go2 <= wdata(0) and strb(0);
                         when others =>
                             if addr_i >= 16#020# and addr_i <= 16#033# and
                                (addr_i mod 4) = 0 then
@@ -445,7 +469,9 @@ begin
                             elsif addr_i >= 16#120# and addr_i <= 16#15C# and
                                   (addr_i mod 4) = 0 then
                                 idx := (addr_i - 16#120#) / 4;
-                                xf(idx) <= signed(wdata(15 downto 0));
+                                xf(idx) <= signed(merge_strb_lo(
+                                    std_logic_vector(resize(unsigned(xf(idx)), 32)),
+                                    wdata, strb, 16));
                             end if;
                     end case;
                 end if;
@@ -487,7 +513,9 @@ begin
         variable idx : natural;
     begin
         v := (others => '0');
-        case addr_i is
+        -- The read address is ARADDR, never the last AW address: AW and AR are
+        -- captured independently by axi3_csr_slave.
+        case raddr_i is
             ---------------------------------------------------------------
             -- Ratified UAPI
             ---------------------------------------------------------------
@@ -542,19 +570,19 @@ begin
             when 16#1A4# => v := std_logic_vector(resize(f2s2_b_r, 32));
             when 16#1AC# => v := std_logic_vector(resize(f2s2_count, 32));
             when others =>
-                if addr_i >= 16#020# and addr_i <= 16#033# and
-                   (addr_i mod 4) = 0 then
-                    idx := (addr_i - 16#020#) / 4;
+                if raddr_i >= 16#020# and raddr_i <= 16#033# and
+                   (raddr_i mod 4) = 0 then
+                    idx := (raddr_i - 16#020#) / 4;
                     v := angle_tbl(idx);
-                elsif addr_i >= 16#070# and addr_i <= 16#097# and
-                      (addr_i mod 4) = 0 then
-                    idx := (addr_i - 16#070#) / 4;
+                elsif raddr_i >= 16#070# and raddr_i <= 16#097# and
+                      (raddr_i mod 4) = 0 then
+                    idx := (raddr_i - 16#070#) / 4;
                     v := cos_sin(idx);
-                elsif addr_i >= 16#120# and addr_i <= 16#15C# and
-                      (addr_i mod 4) = 0 then
-                    idx := (addr_i - 16#120#) / 4;
+                elsif raddr_i >= 16#120# and raddr_i <= 16#15C# and
+                      (raddr_i mod 4) = 0 then
+                    idx := (raddr_i - 16#120#) / 4;
                     v := std_logic_vector(resize(xf(idx), 32));
-                elsif addr_i >= 16#068# and addr_i <= 16#06F# then
+                elsif raddr_i >= 16#068# and raddr_i <= 16#06F# then
                     v := (others => '0');    -- RESERVED
                 else
                     v := (others => '0');
@@ -589,13 +617,21 @@ begin
     row_index <= unsigned(row_r);
     col_index <= unsigned(col_r);
 
-    -- Shadow write strobes are combinational on the bus cycle.
-    apod_we   <= '1' when we = '1' and addr_i = 16#160# and wdata(15) = '1' else '0';
-    apod_lane <= unsigned(apod_wr_r(3 downto 0));
-    apod_addr <= unsigned(apod_wr_r(10 downto 4));
+    -- Shadow write strobes are combinational on the bus cycle. The lane and
+    -- index travel in the same APOD_WR word as the trigger, so they must come
+    -- from the live WDATA, not from the register written at the same edge;
+    -- otherwise the LUT records the previous lane every time.
+    apod_we   <= '1' when we = '1' and addr_i = 16#160# and
+                          strb(0) = '1' and strb(1) = '1' and
+                          wdata(15) = '1' else '0';
+    apod_lane <= unsigned(wdata(3 downto 0)) when (we = '1' and addr_i = 16#160#)
+                 else unsigned(apod_wr_r(3 downto 0));
+    apod_addr <= unsigned(wdata(10 downto 4)) when (we = '1' and addr_i = 16#160#)
+                 else unsigned(apod_wr_r(10 downto 4));
     apod_data <= unsigned(apod_d_r);
 
-    geom_we   <= '1' when we = '1' and addr_i = 16#174# and wdata(0) = '1' else '0';
+    geom_we   <= '1' when we = '1' and addr_i = 16#174# and
+                          strb(0) = '1' and wdata(0) = '1' else '0';
     geom_row  <= unsigned(grow_r);
     geom_sel  <= unsigned(gsel_r);
     geom_data <= gdata_r;

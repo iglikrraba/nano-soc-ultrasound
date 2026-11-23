@@ -9,8 +9,11 @@
 -- hanging the bridge.
 --
 -- The register side is deliberately dumb: one-cycle write strobe with byte
--- enables, and a combinational read. That keeps the register file free of bus
--- protocol and the bus free of register semantics.
+-- enables, a separate read address, and a combinational read. The write and
+-- read addresses are distinct signals because AW and AR are captured
+-- independently; sharing one register address made a read return whatever
+-- offset was written last. That keeps the register file free of bus protocol
+-- and the bus free of register semantics.
 library ieee;
 use ieee.std_logic_1164.all;
 use ieee.numeric_std.all;
@@ -76,6 +79,7 @@ entity axi3_csr_slave is
         -- register side
         reg_we    : out std_logic;
         reg_addr  : out unsigned(11 downto 0);
+        reg_raddr : out unsigned(11 downto 0);
         reg_wdata : out std_logic_vector(31 downto 0);
         reg_strb  : out std_logic_vector(3 downto 0);
         reg_rdata : in  std_logic_vector(31 downto 0)
@@ -154,6 +158,7 @@ begin
 
     reg_we    <= we_r;
     reg_addr  <= unsigned(aw_addr(11 downto 0));
+    reg_raddr <= unsigned(ar_addr(11 downto 0));
     reg_wdata <= w_data;
     reg_strb  <= w_strb;
 
