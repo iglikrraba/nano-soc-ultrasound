@@ -828,6 +828,163 @@ void test_tcp_loopback(void)
 	close(rf_sock);
 }
 
+/*
+ * N_pw = 3 at full record length: three angles x 319 datagrams x 1,792 samples
+ * = 1,376,256 B of RF, copied straight into the double-buffered RF arena the
+ * fabric reads. The single-angle cases above never cross the 458,752-byte angle
+ * stride, so a slot or stride error would survive them; this one checks every
+ * angle's first, middle and last byte against the deterministic pattern and
+ * verifies that the daemon reports the compounded depth end to end
+ * (control -> ioctl -> frame header -> drop count).
+ */
+void test_multi_angle_npw3(void)
+{
+	const uint32_t frame = 3;
+	MockBeamformer bf;
+	std::string e;
+	std::vector<uint8_t> shared(US_CORE1_SHARED_SIZE, 0);
+	us::SharedTelemetry shm;
+	us::UdpRfReceiver rx;
+	us::FrameLink link;
+	us::FrameLink::Config lcfg;
+	std::atomic<int> rc(-99);
+	struct us_disp_ctrl ctrl;
+	struct us_disp_ctrl ack;
+	struct us_tracker_telemetry tel;
+
+	printf("== N_pw = 3: 3 angles x 319 datagrams, 1792 samples, direct arena\n");
+
+	CHECK_EQ(us::kSamples, 1792);
+	CHECK_EQ(us::kPktPerAngle, 319u);
+	CHECK_EQ(us::kPktPerAngle * us::kRfDataMax, 319u * 1440u);
+	CHECK(us::kPktPerAngle * us::kRfDataMax - us::kRfBytesPerAngle <
+	      us::kRfDataMax);
+
+	CHECK(bf.open(&e));
+	shm.attach(shared.data(), shared.size());
+	memset(&tel, 0, sizeof(tel));
+	tel.magic = US_TRACKER_SHARED_MAGIC;
+	tel.version = US_TRACKER_SHARED_VERSION;
+	tel.frame_seq = frame;
+	tel.flags = US_TRACK_FLAG_ANT_FOUND | US_TRACK_FLAG_POST_FOUND;
+	tel.diameter_q6 = 402;
+	tel.peak_env = 63000;
+	tel.quality_q8 = 190;
+	publish_telemetry(shared, tel);
+
+	lcfg.transport = us::FrameLink::Transport::Tcp;
+	lcfg.bind_addr = "127.0.0.1";
+	lcfg.port = 0;
+	CHECK(link.open(lcfg, &e));
+
+	us::UdpRfReceiver::Config rcfg;
+
+	rcfg.bind_addr = "127.0.0.1";
+	rcfg.port = 0;
+	rcfg.rcvbuf = us::kRcvbufFloor;
+	rcfg.realtime_priority = 0;
+	CHECK(rx.open(rcfg, &e));
+	rx.attach_arena(bf.rf_bank(0), bf.rf_bank(1));
+
+	us::Daemon daemon(one_frame_cfg(), bf, rx, shm, link);
+	std::thread runner([&] { rc = daemon.run(); });
+
+	int cli = connect_tcp(link.port());
+	CHECK(cli >= 0);
+
+	ctrl = make_control(9, 3);
+	ctrl.gain_shift = 6;
+	CHECK(send_control_tcp(cli, ctrl, false));
+	CHECK(read_exact(cli, &ack, sizeof(ack)));
+	us_disp_ctrl_ntoh(&ack);
+	CHECK_EQ(ack.type, US_DISP_CTRL_ACK);
+	CHECK_EQ(ack.seq, 9u);
+	CHECK((ack.flags & US_DISP_ACK_OK) != 0u);
+	CHECK_EQ(ack.n_pw, 3u);
+	CHECK_EQ(ack.gain_shift, 6u);
+	/* make_control() sets theta_q21[0] = 1000 and leaves the rest at 0. */
+	CHECK_EQ(ack.theta_q21[0], 1000);
+	CHECK_EQ(ack.theta_q21[1], 0);
+	CHECK_EQ(ack.theta_q21[2], 0);
+	CHECK_EQ(bf.n_pw_, 3u);
+	CHECK_EQ(bf.n_angles_, 3u);
+
+	bf.fill_pixels(frame, 0x77);
+
+	uint16_t local_port = 0;
+	int rf_sock = udp_client(&local_port);
+	CHECK(rf_sock >= 0);
+
+	for (uint8_t a = 0; a < 3; ++a)
+		send_rf_angle(rf_sock, rx.port(), frame, 3, a);
+	kick_next_frame(rf_sock, rx.port(), frame + 1);
+	CHECK(wait_for([&] { return rx.stats().frames_complete >= 1; }, 20000));
+	CHECK_EQ(rx.stats().angles_complete, 3ull);
+	CHECK_EQ(rx.stats().angles_incomplete, 0ull);
+	CHECK_EQ(rx.stats().packets, 3ull * us::kPktPerAngle);
+	CHECK_EQ(rx.stats().bad, 0ull);
+	CHECK_EQ(rx.stats().seq_gaps, 0ull);
+	CHECK_EQ(rx.stats().duplicate, 0ull);
+	/* The ingest callback reports missing datagrams per angle; a full record
+	 * must report none, and that is what reaches the fabric as DROP_COUNT. */
+	CHECK_EQ(bf.drops_, 0u);
+
+	/* The arena is the fabric's source: every angle sits at
+	 * angle * US_RF_BYTES_PER_ANGLE inside the bank selected by
+	 * FRAME_SEQ & 1, sample-major. Compare the head, the middle and the tail
+	 * of each angle against the same pattern the sender used. */
+	std::vector<uint8_t> expect(us::kRfBytesPerAngle);
+	const uint8_t *bank = bf.rf_bank(frame & 1u);
+	const size_t probes[] = { 0, us::kRfBytesPerAngle / 2,
+				  us::kRfBytesPerAngle - 8 };
+
+	for (uint8_t a = 0; a < 3; ++a) {
+		us::make_test_pattern(frame, a, expect.data());
+		for (size_t off : probes) {
+			const uint8_t *got = bank + a * us::kRfBytesPerAngle + off;
+
+			CHECK(memcmp(got, expect.data() + off, 8) == 0);
+		}
+	}
+	/* 3 x 458,752 B on the wire, the last datagram of each angle 832 B. */
+	CHECK_EQ(rx.stats().payload_bytes, 3ull * us::kRfBytesPerAngle);
+
+	us_frame_info fi;
+
+	memset(&fi, 0, sizeof(fi));
+	fi.frame_seq = frame;
+	fi.n_pw = 3;
+	fi.angle_mask = 0x7;
+	fi.drops = 0;
+	bf.signal_frame(fi);
+
+	struct us_disp_frame_hdr h;
+
+	CHECK(read_exact(cli, &h, sizeof(h)));
+	us_disp_frame_hdr_ntoh(&h);
+	CHECK_EQ(h.magic, US_DISP_MAGIC);
+	CHECK_EQ(h.frame_seq, frame);
+	CHECK_EQ(h.n_pw, 3u);
+	CHECK_EQ(h.angle_mask, 0x7u);
+	CHECK_EQ(h.drops, 0u);
+	CHECK_EQ(h.peak_env, 63000u);
+	CHECK_EQ(h.lumen_diameter_q6, 402);
+
+	std::vector<uint8_t> pix(US_DISP_PIX_BYTES);
+
+	CHECK(read_exact(cli, pix.data(), pix.size()));
+	CHECK_EQ(us_disp_crc32(pix.data(), pix.size()), h.payload_crc32);
+	for (size_t i = 0; i < pix.size(); i += 4093)
+		CHECK_EQ(pix[i], static_cast<uint8_t>(i * 37u + 0x77));
+
+	runner.join();
+	CHECK_EQ(rc.load(), 0);
+	CHECK_EQ(daemon.stats().frames_exported, 1u);
+	CHECK_EQ(daemon.stats().ingest_drops, 0ull);
+	close(cli);
+	close(rf_sock);
+}
+
 void test_udp_loopback(void)
 {
 	MockBeamformer bf;
@@ -980,6 +1137,7 @@ int main(void)
 	test_seqlock_and_mailbox();
 	test_control_without_shared();
 	test_tcp_loopback();
+	test_multi_angle_npw3();
 	test_udp_loopback();
 
 	if (failures != 0) {

@@ -172,9 +172,11 @@ static void us_bf_arm_frame(struct us_bf *bf)
 
 	/* 1-frame lagged peak: the frame just written was compressed against the
 	 * previous value; latch its peak for the next one. PIXEL_POOL stays 192 KiB
-	 * uint8 and there is no second DDR3 pass (ADR-0003 amendment). */
+	 * uint8 and there is no second DDR3 pass (ADR-0003 amendment). Both peak
+	 * registers are 18-bit raw envelope magnitudes, so a zero peak means the
+	 * frame produced no envelope and must not overwrite a good reference. */
 	if (auto_peak) {
-		u32 peak = us_bf_rd(bf, US_CSR_FRAME_PEAK_ENV);
+		u32 peak = us_bf_rd(bf, US_CSR_FRAME_PEAK_ENV) & US_PEAK_ENV_MASK;
 
 		if (peak != 0u)
 			us_bf_wr(bf, US_CSR_LOG_REF_PEAK, peak);
@@ -547,9 +549,15 @@ static long us_bf_ioctl(struct file *filp, unsigned int cmd, unsigned long arg)
 		break;
 
 	case US_IOCTL_SET_LOG_REF:
-		/* Explicit 1-frame-lagged log reference; 0 = use the in-frame peak. */
+		/* Explicit 1-frame-lagged log reference: the raw 18-bit envelope
+		 * peak of the previous frame (`FRAME_PEAK_ENV`). The fabric keeps
+		 * 18 bits, so a wider value is rejected instead of silently
+		 * truncated - a truncated reference is a wrong 0 dB point on
+		 * every pixel with no diagnostic. 0 = nothing latched yet. */
 		if (copy_from_user(&val, uarg, sizeof(val)))
 			return -EFAULT;
+		if (val > US_PEAK_ENV_MASK)
+			return -EINVAL;
 		mutex_lock(&bf->ioctl_lock);
 		us_bf_wr(bf, US_CSR_LOG_REF_PEAK, val);
 		mutex_unlock(&bf->ioctl_lock);

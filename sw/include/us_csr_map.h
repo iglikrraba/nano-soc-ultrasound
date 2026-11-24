@@ -164,8 +164,24 @@
 #define US_CSR_SCRATCH          0x064u  /* RW, liveness / W1C probe            */
 #define US_CSR_RESERVED_034     0x068u  /* RO, 0; 0x068..0x06F reserved        */
 #define US_CSR_ANGLE_COS_SIN    0x070u  /* RW, 10 x i32 Q2.21, 0x070..0x097    */
-#define US_CSR_LOG_REF_PEAK     0x098u  /* RW, log2 reference peak, 0=in-frame */
-#define US_CSR_FRAME_PEAK_ENV   0x09Cu  /* RO, envelope peak of last frame     */
+#define US_CSR_LOG_REF_PEAK     0x098u  /* RW, 18-bit raw envelope peak        */
+#define US_CSR_FRAME_PEAK_ENV   0x09Cu  /* RO, 18-bit raw envelope peak        */
+
+/*
+ * Both peak registers carry the raw 18-bit envelope magnitude (Q0, the
+ * `env_mag` port of rtl/dsp/envelope.vhd) - not a UQ4.12 log2. The fabric
+ * widens them to 18 bits and truncates a wider write, so user space must mask
+ * before it writes and must never expect a wider readback.
+ *
+ * `FRAME_PEAK_ENV` is the max of `env_mag` over the frame's final angle.
+ * `LOG_REF_PEAK` is the peak the *next* frame is compressed against, and 0
+ * means "nothing has been latched yet" - it is not an in-frame fallback. The
+ * first frame after START therefore runs with no 0 dB reference (its pixels
+ * saturate) and is a calibration frame to be discarded; see
+ * docs/journal/2026-11-24.md, audit finding C1.
+ */
+#define US_PEAK_ENV_BITS        18u
+#define US_PEAK_ENV_MASK        ((1u << US_PEAK_ENV_BITS) - 1u) /* 0x3FFFF */
 
 /* ANGLE_COS_SIN is interleaved (cos, sin) per angle; the fabric does not derive
  * them. The Q1.15 ANGLE_TABLE is kept for logging/back-compat but is not what

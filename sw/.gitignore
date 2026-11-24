@@ -15,8 +15,13 @@ build/
 .tmp_versions/
 core1/test/test_core1_gic
 core1/test/test_mmu_core1
+core1/test/test_wall_tracker
 hps/app/udp_ingest
 hps/app/udp_ingest_test
+hps/app/us_daemon
+hps/app/us_daemon_test
+hps/app/us_daemon.arm
+hps/app/us_daemon_test.arm
 hps/neon_baseline/cpwc_neon
 hps/neon_baseline/cpwc_neon_test
 hps/neon_baseline/cpwc_neon.arm

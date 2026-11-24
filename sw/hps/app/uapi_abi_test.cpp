@@ -36,6 +36,14 @@ static_assert(US_CSR_ANGLE_SIN(4) + 4u == US_CSR_LOG_REF_PEAK,
 	      "ANGLE_COS_SIN must stop before LOG_REF_PEAK");
 static_assert(US_CSR_VERSION_VALUE >> 16 == 2u, "major version bumped by ADR-0003");
 
+/* LOG_REF_PEAK / FRAME_PEAK_ENV are 18-bit raw envelope magnitudes, and the
+ * driver rejects a wider SET_LOG_REF rather than letting the fabric truncate
+ * it. The bound must stay below the CSR word: an 18-bit peak reaches 0x3FFFF,
+ * a 16-bit one would silently wrap at 65,536 and move the 0 dB point. */
+static_assert(US_PEAK_ENV_BITS == 18u, "peak registers are 18 bits wide");
+static_assert(US_PEAK_ENV_MASK == 0x3FFFFu, "18-bit envelope peak mask");
+static_assert(US_PEAK_ENV_MASK < 0xFFFFFFFFu, "mask must not be a no-op");
+
 /* The pools are contiguous, so one reserved-memory node covers them. The mmap
  * window offsets are page-granular views into that pool. */
 static_assert(US_MMAP_RF_A % 4096 == 0, "mmap offset must be page aligned");

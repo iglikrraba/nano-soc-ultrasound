@@ -978,7 +978,7 @@ bool Daemon::apply_control(const struct us_disp_ctrl &in,
 	 * leave a half-applied display configuration. */
 	if ((in.n_pw != 1 && in.n_pw != 3 && in.n_pw != 5) ||
 	    in.gain_shift > 31 || in.debug_x2 > 1 ||
-	    in.log_ref_peak > 0x3FFFFu)
+	    in.log_ref_peak > US_PEAK_ENV_MASK)
 		flags |= US_DISP_ACK_BAD_FIELD;
 
 	if (flags == US_DISP_ACK_OK) {
