@@ -8,6 +8,7 @@
 # DMA links.
 SIM ?= ghdl
 TOPLEVEL_LANG = vhdl
+GHDL ?= ghdl
 
 .DEFAULT_GOAL := sim
 
@@ -28,5 +29,14 @@ GHDL_ARGS += --std=08
 
 # The cocotb module lives next to the harness.
 export PYTHONPATH := $(CURDIR):$(PYTHONPATH)
+
+# Static check: analyse the whole source set with every GHDL warning enabled and
+# treated as an error, then elaborate the top. No simulation, no BFMs.
+.PHONY: check
+check:
+	rm -rf $(CURDIR)/sim_build/check_work
+	mkdir -p $(CURDIR)/sim_build/check_work
+	$(GHDL) -a --std=08 -Wall -Werror --workdir=$(CURDIR)/sim_build/check_work $(VHDL_SOURCES)
+	$(GHDL) -e --std=08 -Werror --workdir=$(CURDIR)/sim_build/check_work $(TOPLEVEL)
 
 include $(shell cocotb-config --makefiles)/Makefile.sim

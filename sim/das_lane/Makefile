@@ -11,6 +11,7 @@
 #   make -C sim/das_lane
 SIM ?= ghdl
 TOPLEVEL_LANG = vhdl
+GHDL ?= ghdl
 
 .DEFAULT_GOAL := sim
 
@@ -41,5 +42,14 @@ DAS_LANE_VECTORS ?= /media/igli/externaldrive/nano-soc-ultrasound/host/out/vecto
 export DAS_LANE_VECTORS
 
 export PYTHONPATH := $(CURDIR):$(REPO):$(PYTHONPATH)
+
+# Static check: analyse the whole source set with every GHDL warning enabled and
+# treated as an error, then elaborate the top. No simulation, no vectors.
+.PHONY: check
+check:
+	rm -rf $(CURDIR)/sim_build/check_work
+	mkdir -p $(CURDIR)/sim_build/check_work
+	$(GHDL) -a --std=08 -Wall -Werror --workdir=$(CURDIR)/sim_build/check_work $(VHDL_SOURCES)
+	$(GHDL) -e --std=08 -Werror --workdir=$(CURDIR)/sim_build/check_work $(TOPLEVEL)
 
 include $(shell cocotb-config --makefiles)/Makefile.sim

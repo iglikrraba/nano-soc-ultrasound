@@ -1,6 +1,6 @@
-"""AXI3 bus regression: CSR slave, F2S_0 read DMA and F2S_2 write DMA.
+"""AXI3 bus regression: CSR slave, F2S_0/F2S_1 read DMA and F2S_2 write DMA.
 
-Four links are exercised through cocotb BFMs, not through a behavioural AXI
+Five links are exercised through cocotb BFMs, not through a behavioural AXI
 model:
 
 * ``Lwh2fMasterBFM`` drives the 32-bit LWH2F link into ``axi3_csr_slave`` +
@@ -11,6 +11,8 @@ model:
   bytes in a sparse byte memory, and asserts the AXI3 rules on every transfer:
   ``AxLEN <= 15``, 64-bit beats, INCR, 8-byte-aligned start addresses, no burst
   crossing 4 KB, WLAST exactly on the last beat, and no BVALID before WLAST.
+  Two read instances share the class: ``rd_`` at ``c_row_shift = 8`` (the 256 B
+  RF row) and ``rd2_`` at ``c_row_shift = 10`` (the 1 KiB accumulator row).
 
 Coverage:
 
@@ -35,6 +37,9 @@ Coverage:
    ``frame_done`` is registered from the final pixel BRESP, never WLAST;
 8. ``acc_drained`` gates the next F2S_1 read: the first read AR is observed
    after the final ACC B, on a separate bus.
+9. the 1 KiB accumulator row (``c_row_shift = 10``, 128 beats) on a 4 KB-aligned
+   base, straddling a 4 KB boundary and randomised: burst tiling and data, plus
+   the ``done``/``write_k`` handshake that a 6-bit beat counter used to stall.
 """
 
 from __future__ import annotations
@@ -166,11 +171,16 @@ IDLE_INPUTS = (
     "csr_f2s0_done", "csr_f2s1_done", "csr_f2s2_done", "csr_any_err",
     "csr_f2s0_busy", "csr_f2s1_busy", "csr_f2s2_busy",
     "csr_f2s0_count", "csr_f2s1_count", "csr_f2s2_count", "csr_frame_peak",
-    "csr_frame_done", "csr_frame_seq",
+    "csr_frame_done", "csr_frame_seq", "csr_angle_seq", "csr_seq_busy",
+    "csr_angle_sel",
     # F2S_0 read DMA
     "rd_start", "rd_base", "rd_n_rows", "rd_row_min", "rd_row_max",
     "rd_arready", "rd_rdata", "rd_rresp", "rd_rlast", "rd_rid", "rd_rvalid",
     "rd_dout_ready",
+    # F2S_1 read DMA (1 KiB row, c_row_shift = 10)
+    "rd2_start", "rd2_base", "rd2_n_rows", "rd2_row_min", "rd2_row_max",
+    "rd2_arready", "rd2_rdata", "rd2_rresp", "rd2_rlast", "rd2_rid",
+    "rd2_rvalid", "rd2_dout_ready",
     # F2S_2 write DMA
     "wr_start", "wr_is_pixel", "wr_base", "wr_n_bytes",
     "wr_din", "wr_din_bytes", "wr_din_valid",
@@ -199,20 +209,24 @@ async def wait_signal(dut, handle, max_cycles: int, label: str) -> int:
     raise AssertionError(f"timeout ({max_cycles} cycles) waiting for {label}")
 
 
-async def collect_stream(dut, count: int, max_cycles: int) -> list[int]:
-    """Consume `count` 64-bit beats from the read DMA's dout stream."""
+async def collect_stream(dut, count: int, max_cycles: int,
+                         prefix: str = "rd_") -> list[int]:
+    """Consume `count` 64-bit beats from a read DMA's dout stream."""
     out: list[int] = []
-    dut.rd_dout_ready.value = 1
+    ready = getattr(dut, prefix + "dout_ready")
+    valid_h = getattr(dut, prefix + "dout_valid")
+    data_h = getattr(dut, prefix + "dout")
+    ready.value = 1
     for _ in range(max_cycles):
-        valid = int(dut.rd_dout_valid.value)
-        data = int(dut.rd_dout.value)
+        valid = int(valid_h.value)
+        data = int(data_h.value)
         await tick(dut)
         if valid:
             out.append(data)
             if len(out) == count:
                 break
-    dut.rd_dout_ready.value = 0
-    assert len(out) == count, f"dout drained {len(out)} of {count} beats"
+    ready.value = 0
+    assert len(out) == count, f"{prefix}dout drained {len(out)} of {count} beats"
     return out
 
 
@@ -717,6 +731,8 @@ class Rig:
         self.csr = Lwh2fMasterBFM(dut, seed=seed ^ (0xC5 << 8))
         self.rd = Axi3SlaveBFM(dut, "rd_", seed=seed ^ 0x1234,
                                read_channel=True, write_channel=False)
+        self.rd2 = Axi3SlaveBFM(dut, "rd2_", seed=seed ^ 0x9ABC,
+                                read_channel=True, write_channel=False)
         self.wr = Axi3SlaveBFM(dut, "wr_", seed=seed ^ 0x5678,
                                read_channel=False, write_channel=True)
         self.mon = CsrMonitor(dut)
@@ -724,17 +740,20 @@ class Rig:
     async def start(self) -> None:
         await bring_up(self.dut)
         self.rd.start()
+        self.rd2.start()
         self.wr.start()
         self.mon.start()
         await tick(self.dut)
 
     def stop(self) -> None:
         self.rd.stop()
+        self.rd2.stop()
         self.wr.stop()
         self.mon.stop()
 
     def check(self) -> None:
         self.rd.assert_ok()
+        self.rd2.assert_ok()
         self.wr.assert_ok()
 
 
@@ -752,7 +771,7 @@ REGS_RW = [
     (CSR_PIXEL_POOL, 32, False),
     (CSR_DROP_COUNT, 32, False),
     (CSR_SCRATCH, 32, False),
-    (CSR_LOG_REF, 16, False),
+    (CSR_LOG_REF, 18, False),
     (CSR_XP, 16, True),
     (CSR_Z, 16, False),
     (CSR_PITCH, 16, True),
@@ -811,17 +830,24 @@ async def check_csr_offsets(rig: Rig) -> None:
     dut.csr_f2s2_count.value = 0x3456
     dut.csr_frame_peak.value = 0x2ABCD
     dut.csr_frame_seq.value = 0x4567
+    dut.csr_angle_seq.value = 5
     assert await csr.read(CSR_F2S0_COUNT) == 0x1234
     assert await csr.read(CSR_F2S1_COUNT) == 0x2345
     assert await csr.read(CSR_F2S2_COUNT) == 0x3456
     assert await csr.read(CSR_FRAME_PEAK) == 0x2ABCD
     assert await csr.read(CSR_FRAME_SEQ) == 0x4567
+    assert await csr.read(CSR_ANGLE_SEQ) == 5
 
-    # STATUS reports the three F2S busy inputs and nothing else sticky yet.
+    # STATUS reports the three F2S busy inputs, the sequencer's own busy, and
+    # nothing else sticky yet.
     dut.csr_f2s0_busy.value = 1
     status = await csr.read(CSR_STATUS)
     assert status & 0x03 == 0x01, f"BUSY/IDLE {status:#x}"
     dut.csr_f2s0_busy.value = 0
+    dut.csr_seq_busy.value = 1
+    status = await csr.read(CSR_STATUS)
+    assert status & 0x03 == 0x01, f"BUSY from the sequencer {status:#x}"
+    dut.csr_seq_busy.value = 0
     dut.csr_f2s1_busy.value = 1
     status = await csr.read(CSR_STATUS)
     assert status & 0x03 == 0x01, f"BUSY on f2s1 {status:#x}"
@@ -851,6 +877,20 @@ async def check_csr_offsets(rig: Rig) -> None:
     # Write-only registers read as zero.
     for offset in (CSR_F2S0_GO, CSR_F2S1_GO, CSR_F2S2_GO, CSR_GEOM_WE):
         assert await csr.read(offset) == 0, f"WO {offset:#05x} reads non-zero"
+
+    # LOG_REF_PEAK / FRAME_PEAK_ENV are 18-bit raw envelope peaks, not UQ4.12
+    # logs: a wider write is truncated by the register, which is exactly why
+    # the driver rejects a value above the 18-bit mask instead of letting the
+    # 0 dB point move silently.
+    await csr.write(CSR_LOG_REF, 0xFFFFFFFF)
+    assert await csr.read(CSR_LOG_REF) == 0x3FFFF, (
+        f"LOG_REF_PEAK is not 18 bits: {await csr.read(CSR_LOG_REF):#x}")
+    await csr.write(CSR_LOG_REF, 0x2ABCD)
+    assert await csr.read(CSR_LOG_REF) == 0x2ABCD
+    await csr.write(CSR_LOG_REF, 0)
+    assert await csr.read(CSR_LOG_REF) == 0
+    dut.csr_frame_peak.value = 0x3FFFF
+    assert await csr.read(CSR_FRAME_PEAK) == 0x3FFFF, "FRAME_PEAK_ENV is not 18 bits"
 
     # Reserved / unmapped offsets read as zero, and writes are ignored.
     for offset in (0x034, 0x068, 0x06C, 0x1B0, 0x3FC):
@@ -883,6 +923,35 @@ async def check_csr_offsets(rig: Rig) -> None:
     await csr.write(CSR_ANGLE_COS_SIN, 0x00AB0000, strb=0x4)
     assert await csr.read(CSR_ANGLE_COS_SIN) == 0x00AB1234, (
         "ANGLE_COS_SIN partial strobe")
+
+    # ANGLE_COS_SIN is interleaved (cos, sin) per angle and the fabric muxes the
+    # pair with `angle_sel`; these are the Q2.21 coefficients the delay engine
+    # multiplies with, so a transposed or swapped pair steers the wrong way.
+    # The 24-bit port truncates the stored word, including the sign bit.
+    for a in range(5):
+        await csr.write(CSR_ANGLE_COS_SIN + 8 * a, 0x00800000 - a)
+        await csr.write(CSR_ANGLE_COS_SIN + 8 * a + 4, 0x00040000 + a)
+    for a in range(5):
+        dut.csr_angle_sel.value = a
+        await tick(dut)
+        assert int(dut.csr_cos_q21.value) == 0x800000 - a, (
+            f"angle {a}: cos mux {int(dut.csr_cos_q21.value):#x}")
+        assert int(dut.csr_sin_q21.value) == 0x40000 + a, (
+            f"angle {a}: sin mux {int(dut.csr_sin_q21.value):#x}")
+    # A negative coefficient keeps its sign through the 24-bit slice.
+    await csr.write(CSR_ANGLE_COS_SIN + 8 * 4, 0x00FFFFFF)
+    dut.csr_angle_sel.value = 4
+    await tick(dut)
+    assert int(dut.csr_cos_q21.value) == 0xFFFFFF, (
+        "24-bit cos slice lost the sign bit")
+    dut.csr_angle_sel.value = 0
+    await tick(dut)
+
+    # LOG_REF_PEAK reaches the datapath as an 18-bit raw envelope peak.
+    await csr.write(CSR_LOG_REF, 0x3FFFF)
+    await tick(dut)
+    assert int(dut.csr_log_ref.value) == 0x3FFFF, (
+        f"log_ref port {int(dut.csr_log_ref.value):#x}")
 
     # Datapath-control outputs.
     await csr.write(CSR_N_PW, 3)
@@ -1064,18 +1133,22 @@ def check_ar_shape(events: list[dict], expected: list[tuple[int, int]]) -> None:
 
 
 async def read_run(rig: Rig, base: int, n_rows: int, row_min: int, row_max: int,
-                   max_cycles: int) -> list[int]:
+                   max_cycles: int, prefix: str = "rd_",
+                   row_bytes: int = 256) -> list[int]:
     dut = rig.dut
-    dut.rd_base.value = base
-    dut.rd_n_rows.value = n_rows
-    dut.rd_row_min.value = row_min
-    dut.rd_row_max.value = row_max
-    dut.rd_start.value = 1
+    getattr(dut, prefix + "base").value = base
+    getattr(dut, prefix + "n_rows").value = n_rows
+    getattr(dut, prefix + "row_min").value = row_min
+    getattr(dut, prefix + "row_max").value = row_max
+    start = getattr(dut, prefix + "start")
+    start.value = 1
     await tick(dut)
-    dut.rd_start.value = 0
+    start.value = 0
 
-    collector = cocotb.start_soon(collect_stream(dut, n_rows * 32, max_cycles))
-    await wait_signal(dut, dut.rd_done, max_cycles, "read DMA done")
+    collector = cocotb.start_soon(
+        collect_stream(dut, n_rows * (row_bytes // 8), max_cycles, prefix))
+    await wait_signal(dut, getattr(dut, prefix + "done"), max_cycles,
+                      f"{prefix} read DMA done")
     beats = await with_timeout(collector, 20, "ms")
     return beats
 
@@ -1292,6 +1365,104 @@ async def read_watermark_bounds(dut) -> None:
         assert int(dut.rd_wm_err.value) == 1, "span > 510 not flagged"
         assert int(dut.rd_row_ready.value) == 0
         assert int(dut.rd_err.value) == 0
+    finally:
+        rig.check()
+        rig.stop()
+
+
+# ------------------------------------------------- 1 KiB accumulator row tests
+def ar_events(bfm: Axi3SlaveBFM, since: int = 0) -> list[tuple[int, int]]:
+    ars = [(event["addr"], event["length"])
+           for event in bfm.events if event["kind"] == "AR"]
+    return ars[since:]
+
+
+def ar_count(bfm: Axi3SlaveBFM) -> int:
+    return sum(1 for event in bfm.events if event["kind"] == "AR")
+
+
+@cocotb.test()
+async def read_acc_row_1kib(dut) -> None:
+    """c_row_shift = 10: one 1 KiB accumulator row is 128 beats, not 32.
+
+    This is the generic the F2S_1 accumulator read runs with. The 6-bit beat
+    counter bug that deadlocked every N_pw > 1 frame hid here because this
+    harness only instantiated the 256 B RF row; both widths now have a direct
+    regression, independent of sim/cpcw_top.
+    """
+    rig = Rig(dut, seed=13)
+    await rig.start()
+    try:
+        # 4 KB-aligned base: eight 16-beat INCR bursts per 1 KiB row.
+        base = 0x2000
+        beats = await read_run(rig, base, n_rows=1, row_min=0, row_max=0,
+                               max_cycles=20000, prefix="rd2_", row_bytes=1024)
+        assert ar_events(rig.rd2) == [
+            (0x2000, 15), (0x2080, 15), (0x2100, 15), (0x2180, 15),
+            (0x2200, 15), (0x2280, 15), (0x2300, 15), (0x2380, 15),
+        ], f"1 KiB AR shape {ar_events(rig.rd2)}"
+        assert len(beats) == 128, f"{len(beats)} beats, expected 128"
+        assert beats == rig.rd2.expected_words(base, 128), "1 KiB row data mismatch"
+        assert int(dut.rd2_write_k.value) == 0
+        assert int(dut.rd2_k_valid.value) == 1
+        assert int(dut.rd2_busy.value) == 0
+        assert int(dut.rd2_err.value) == 0
+        assert int(dut.rd2_wm_err.value) == 0
+        # The same write_k must not move the 256 B engine.
+        assert int(dut.rd_busy.value) == 0
+        assert ar_count(rig.rd) == 0, "the 256 B engine ran unasked"
+
+        # Straddle a 4 KB boundary: the row is clipped at the page, so the
+        # bursts stay <= 16 beats and never cross 0x1000.
+        base = 0x2F00
+        since = ar_count(rig.rd2)
+        beats = await read_run(rig, base, n_rows=1, row_min=0, row_max=0,
+                               max_cycles=20000, prefix="rd2_", row_bytes=1024)
+        assert ar_events(rig.rd2, since) == [
+            (0x2F00, 15), (0x2F80, 15), (0x3000, 15), (0x3080, 15),
+            (0x3100, 15), (0x3180, 15), (0x3200, 15), (0x3280, 15),
+        ], f"1 KiB straddling AR shape {ar_events(rig.rd2, since)}"
+        assert beats == rig.rd2.expected_words(base, 128)
+        assert int(dut.rd2_err.value) == 0
+
+        # Two rows in one command: 256 beats, write_k ends at row 1.
+        base = 0x5000
+        since = ar_count(rig.rd2)
+        beats = await read_run(rig, base, n_rows=2, row_min=0, row_max=0,
+                               max_cycles=40000, prefix="rd2_", row_bytes=1024)
+        assert len(beats) == 256
+        expected = []
+        for row in range(2):
+            expected += rig.rd2.expected_words(base + 1024 * row, 128)
+        assert beats == expected, "two 1 KiB rows mismatched"
+        assert ar_events(rig.rd2, since) == [
+            (0x5000 + 0x80 * i, 15) for i in range(16)
+        ], f"two-row AR shape {ar_events(rig.rd2, since)}"
+        assert int(dut.rd2_write_k.value) == 1
+        assert int(dut.rd2_row_ready.value) == 1  # write_k=1 >= floor(0)+1
+        assert int(dut.rd2_err.value) == 0
+        assert int(dut.rd2_wm_err.value) == 0
+
+        # Randomised: any 8-byte-aligned base, 1..3 rows, tile data and shape.
+        rng = random.Random(0x1ACC)
+        for run in range(3):
+            base = rng.randrange(0x8000, 0xC000) & ~7
+            n_rows = rng.randrange(1, 4)
+            since = ar_count(rig.rd2)
+            beats = await read_run(rig, base, n_rows=n_rows, row_min=0,
+                                   row_max=0, max_cycles=60000, prefix="rd2_",
+                                   row_bytes=1024)
+            expected = []
+            for row in range(n_rows):
+                expected += rig.rd2.expected_words(base + 1024 * row, 128)
+            assert beats == expected, f"random 1 KiB run {run} data mismatch"
+            shape = ar_events(rig.rd2, since)
+            assert sum(length + 1 for _, length in shape) == 128 * n_rows, (
+                f"run {run}: burst lengths {shape} do not tile {128 * n_rows} beats")
+            assert all(length <= 15 for _, length in shape)
+            assert int(dut.rd2_err.value) == 0
+            assert int(dut.rd2_write_k.value) == n_rows - 1
+            assert int(dut.rd2_wm_err.value) == 0
     finally:
         rig.check()
         rig.stop()

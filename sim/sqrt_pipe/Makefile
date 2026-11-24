@@ -8,6 +8,7 @@
 #   make -C sim/sqrt_pipe
 SIM ?= ghdl
 TOPLEVEL_LANG = vhdl
+GHDL ?= ghdl
 
 .DEFAULT_GOAL := sim
 
@@ -33,5 +34,14 @@ CUSTOM_SIM_DEPS += $(VECTORS)
 
 $(VECTORS): $(REPO)/host/ref_fixed.py
 	cd $(REPO) && $(PYTHON_BIN) -c "from host.ref_fixed import export_test_vectors; export_test_vectors('sim/sqrt_pipe/vectors')"
+
+# Static check: analyse the whole source set with every GHDL warning enabled and
+# treated as an error, then elaborate the top. No simulation, no vectors.
+.PHONY: check
+check:
+	rm -rf $(CURDIR)/sim_build/check_work
+	mkdir -p $(CURDIR)/sim_build/check_work
+	$(GHDL) -a --std=08 -Wall -Werror --workdir=$(CURDIR)/sim_build/check_work $(VHDL_SOURCES)
+	$(GHDL) -e --std=08 -Werror --workdir=$(CURDIR)/sim_build/check_work $(TOPLEVEL)
 
 include $(shell cocotb-config --makefiles)/Makefile.sim

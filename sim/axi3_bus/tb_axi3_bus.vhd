@@ -80,6 +80,8 @@ entity tb_axi3_bus is
         csr_frame_peak : in unsigned(17 downto 0);
         csr_frame_done : in std_logic;
         csr_frame_seq  : in unsigned(15 downto 0);
+        csr_angle_seq  : in unsigned(2 downto 0);
+        csr_seq_busy   : in std_logic;
 
         -- CSR outputs under test
         csr_irq0        : out std_logic;
@@ -89,6 +91,10 @@ entity tb_axi3_bus is
         csr_n_pw        : out unsigned(2 downto 0);
         csr_gain_shift  : out unsigned(4 downto 0);
         csr_debug_x2    : out std_logic;
+        csr_cos_q21     : out signed(23 downto 0);
+        csr_sin_q21     : out signed(23 downto 0);
+        csr_log_ref     : out unsigned(17 downto 0);
+        csr_angle_sel   : in  unsigned(2 downto 0);
         csr_f2s0_go     : out std_logic;
         csr_f2s1_go     : out std_logic;
         csr_f2s2_go     : out std_logic;
@@ -140,6 +146,49 @@ entity tb_axi3_bus is
         rd_busy      : out std_logic;
         rd_done      : out std_logic;
         rd_err       : out std_logic;
+
+        -----------------------------------------------------------------------
+        -- Second F2S read engine: c_row_shift = 10, the 1 KiB int32
+        -- accumulator row (128 beats). Same entity, different generic, so the
+        -- 8-bit beat counters are covered directly here and not only through
+        -- sim/cpcw_top.
+        -----------------------------------------------------------------------
+        rd2_start    : in  std_logic := '0';
+        rd2_base     : in  unsigned(31 downto 0) := (others => '0');
+        rd2_n_rows   : in  unsigned(11 downto 0) := (others => '0');
+        rd2_row_min  : in  unsigned(16 downto 0) := (others => '0');
+        rd2_row_max  : in  unsigned(16 downto 0) := (others => '0');
+
+        rd2_araddr   : out std_logic_vector(31 downto 0);
+        rd2_arlen    : out std_logic_vector(3 downto 0);
+        rd2_arid     : out std_logic_vector(7 downto 0);
+        rd2_arsize   : out std_logic_vector(2 downto 0);
+        rd2_arburst  : out std_logic_vector(1 downto 0);
+        rd2_arlock   : out std_logic_vector(1 downto 0);
+        rd2_arcache  : out std_logic_vector(3 downto 0);
+        rd2_arprot   : out std_logic_vector(2 downto 0);
+        rd2_arvalid  : out std_logic;
+        rd2_arready  : in  std_logic;
+
+        rd2_rdata    : in  std_logic_vector(63 downto 0);
+        rd2_rresp    : in  std_logic_vector(1 downto 0);
+        rd2_rlast    : in  std_logic;
+        rd2_rid      : in  std_logic_vector(7 downto 0);
+        rd2_rvalid   : in  std_logic;
+        rd2_rready   : out std_logic;
+
+        rd2_dout       : out std_logic_vector(63 downto 0);
+        rd2_dout_valid : out std_logic;
+        rd2_dout_ready : in  std_logic;
+
+        rd2_write_k   : out unsigned(11 downto 0);
+        rd2_k_valid   : out std_logic;
+        rd2_row_ready : out std_logic;
+        rd2_wm_block  : out std_logic;
+        rd2_wm_err    : out std_logic;
+        rd2_busy      : out std_logic;
+        rd2_done      : out std_logic;
+        rd2_err       : out std_logic;
 
         -----------------------------------------------------------------------
         -- F2S_2 write DMA <-> SDRAM slave BFM
@@ -251,10 +300,11 @@ begin
             two_fnum   => open,
             inv_z      => open,
             tx_q6      => open,
-            cos_q21    => open,
-            sin_q21    => open,
+            cos_q21    => csr_cos_q21,
+            sin_q21    => csr_sin_q21,
             x_first    => open,
-            log_ref    => open,
+            log_ref    => csr_log_ref,
+            angle_sel  => csr_angle_sel,
             row_index  => open,
             col_index  => open,
 
@@ -291,6 +341,8 @@ begin
             frame_peak => csr_frame_peak,
             frame_done => csr_frame_done,
             frame_seq  => csr_frame_seq,
+            angle_seq  => csr_angle_seq,
+            seq_busy   => csr_seq_busy,
             irq0       => csr_irq0,
             irq1       => csr_irq1
         );
@@ -338,6 +390,52 @@ begin
             busy      => rd_busy,
             done      => rd_done,
             err       => rd_err
+        );
+
+    ---------------------------------------------------------------------------
+    -- Second read engine: the 1 KiB accumulator row (c_row_shift = 10).
+    ---------------------------------------------------------------------------
+    u_rd2 : entity work.axi3_dma_read
+        generic map (
+            c_addr_bits => 32,
+            c_id_bits   => 8,
+            c_row_shift => 10
+        )
+        port map (
+            clk => clk, rst_n => rst_n,
+            start => rd2_start, base_addr => rd2_base, n_rows => rd2_n_rows,
+            row_min => rd2_row_min, row_max => rd2_row_max,
+
+            m_araddr  => rd2_araddr,
+            m_arlen   => rd2_arlen,
+            m_arid    => rd2_arid,
+            m_arsize  => rd2_arsize,
+            m_arburst => rd2_arburst,
+            m_arlock  => rd2_arlock,
+            m_arcache => rd2_arcache,
+            m_arprot  => rd2_arprot,
+            m_arvalid => rd2_arvalid,
+            m_arready => rd2_arready,
+
+            m_rdata  => rd2_rdata,
+            m_rresp  => rd2_rresp,
+            m_rlast  => rd2_rlast,
+            m_rid    => rd2_rid,
+            m_rvalid => rd2_rvalid,
+            m_rready => rd2_rready,
+
+            dout       => rd2_dout,
+            dout_valid => rd2_dout_valid,
+            dout_ready => rd2_dout_ready,
+
+            write_k   => rd2_write_k,
+            k_valid   => rd2_k_valid,
+            row_ready => rd2_row_ready,
+            wm_block  => rd2_wm_block,
+            wm_err    => rd2_wm_err,
+            busy      => rd2_busy,
+            done      => rd2_done,
+            err       => rd2_err
         );
 
     ---------------------------------------------------------------------------
