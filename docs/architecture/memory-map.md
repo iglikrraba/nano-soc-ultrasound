@@ -51,9 +51,12 @@ can be described with one power-of-two node.
 
 `RF_POOL` (`0x050`) and `PIXEL_POOL` (`0x058`) name the bank for the **next**
 frame. The fabric latches RF, ACC and PIX bases at frame start, so the driver can
-flip the pair at `FRAME_DONE` without tearing a frame. Frame `n` uses bank
-`n & 1`; `FRAME_SEQ` is that `n`. The kernel starts on bank 0 and alternates
-(`sw/hps/driver/us_beamformer.c: us_bf_program_pools`).
+program the pair at `FRAME_DONE` without tearing a frame. Frame `n` uses bank
+`n & 1`. `FRAME_SEQ` is a *completed-frame count*, so it reads `n + 1` for the
+frame in the pool: the next bank is `US_BANK_FROM_FRAME_SEQ(FRAME_SEQ)` and the
+completed one is `US_BANK_OF_COMPLETED_FRAME(FRAME_SEQ)` = `(FRAME_SEQ - 1) & 1`
+(ADR-0003 §6, amendment 2026-11-24). The kernel derives both from the register,
+never from its own toggle (`sw/hps/driver/us_beamformer.c: us_bf_arm_frame`).
 
 | mmap selector | Window | Maps |
 | --- | --- | --- |

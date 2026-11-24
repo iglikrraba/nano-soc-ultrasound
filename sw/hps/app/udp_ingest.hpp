@@ -163,6 +163,11 @@ public:
 	 * angle * kRfBytesPerAngle, and the frame callback hands out pointers
 	 * into that bank: no second copy between ingest and the fabric.
 	 *
+	 * `frame_seq` here is the *wire* frame number, and the mapping is parity
+	 * only: RF frame s lands in bank s & 1, the pool the fabric reads with
+	 * US_BANK_FROM_FRAME_SEQ. Keeping the wire numbering in step with the
+	 * fabric's frame index is the sender's cadence contract (ADR-0003 §8).
+	 *
 	 * The caller must only overwrite a bank after FRAME_DONE for the frame
 	 * that used it; the callback is that boundary. Pass nullptrs to detach
 	 * and fall back to internal storage.

@@ -13,9 +13,16 @@
  *   - RF datagrams land directly in RF bank (frame_seq & 1) through
  *     UdpRfReceiver::attach_arena(), so the frame that satisfies the probe
  *     emulator is the frame the fabric reads. No second copy.
- *   - PIX_A/PIX_B are read out directly from the mmap: the fabric writes the
- *     opposite bank while the daemon sends this one, which is what the
- *     double-buffered FRAME_SEQ gives us. The send path never allocates.
+ *   - PIX_A/PIX_B are read out directly from the mmap. FRAME_SEQ counts
+ *     *completed* frames, so the frame of record is FRAME_SEQ - 1 and the bank
+ *     to read is (FRAME_SEQ - 1) & 1 (ADR-0003 amendment 2026-11-24, C2);
+ *     FRAME_SEQ == 0 means no frame has completed. The fabric is writing the
+ *     other bank, which is what makes the read safe. The send path never
+ *     allocates.
+ *   - The first completed frame (FRAME_SEQ == 1) is discarded: the fabric
+ *     latched LOG_REF_PEAK = 0 at its start, has no in-frame fallback, and
+ *     saturates every pixel to 255. It is a calibration frame, not an image
+ *     (C1 in docs/journal/2026-11-24.md).
  *   - The Core 1 tracker telemetry is read through an optional /dev/mem
  *     mapping of the reserved 4 KiB block. On a target that forbids /dev/mem
  *     the frame stream still works; only telemetry and the ROI mailbox are
@@ -47,6 +54,34 @@
 namespace us {
 
 /* --------------------------------------------------------------------- */
+/* Frame sequence contract (ADR-0003 amendment 2026-11-24)               */
+/* --------------------------------------------------------------------- */
+/* FRAME_SEQ is the count of frames the fabric has completed, not the index of
+ * the frame sitting in PIXEL_POOL. Three consequences the whole app shares:
+ *   - seq 0 is "nothing completed yet" and never names a bank;
+ *   - the frame of record is seq - 1, in bank (seq - 1) & 1;
+ *   - seq 1 is the calibration frame (LOG_REF_PEAK = 0 at its start), whose
+ *     pixels saturate to 255.
+ * Keep the arithmetic here so the rule has exactly one implementation. */
+constexpr bool frame_seq_valid(uint32_t frame_seq)
+{
+	return frame_seq != US_FRAME_SEQ_INVALID;
+}
+
+constexpr bool frame_is_calibration(uint32_t frame_seq)
+{
+	return frame_seq == US_FRAME_SEQ_CALIBRATION;
+}
+
+/* Byte offset of the completed frame's pixel bank inside the PIX mmap. Only
+ * valid for a published frame (frame_seq >= 1). */
+constexpr size_t pixel_bank_offset(uint32_t frame_seq)
+{
+	return static_cast<size_t>(US_BANK_OF_COMPLETED_FRAME(frame_seq)) *
+	       US_POOL_PIX_BANK_BYTES;
+}
+
+/* --------------------------------------------------------------------- */
 /* Device under test seam                                                */
 /* --------------------------------------------------------------------- */
 class Beamformer {
@@ -68,6 +103,8 @@ public:
 	virtual bool get_frame(us_frame_info *fi, std::string *err) = 0;
 
 	virtual uint8_t *rf_bank(int bank) = 0;
+	/* Completed frame `frame_seq` (>= 1) of PIXEL_POOL; nullptr if there is
+	 * no mapping. Bank = US_BANK_OF_COMPLETED_FRAME(frame_seq). */
 	virtual const uint8_t *pixel_bank(uint32_t frame_seq) const = 0;
 
 	virtual bool set_drops(uint32_t drops, std::string *err) = 0;
@@ -252,6 +289,7 @@ public:
 	struct Stats {
 		uint64_t frames_exported = 0;
 		uint64_t frames_skipped = 0;
+		uint64_t frames_calibration = 0;	/* C1: FRAME_SEQ == 1 */
 		uint64_t bytes_exported = 0;
 		uint64_t control_rx = 0;
 		uint64_t control_tx = 0;

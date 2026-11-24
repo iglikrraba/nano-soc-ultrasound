@@ -153,12 +153,20 @@ public:
 
 	const uint8_t *pixel_bank(uint32_t frame_seq) const override
 	{
-		return (frame_seq & 1u) != 0u ? pix_b_.data() : pix_a_.data();
+		if (!us::frame_seq_valid(frame_seq))
+			return nullptr;
+		/* Isolated statement of the device contract: FRAME_SEQ is a
+		 * completed-frame count, so the pixels of frame F are in bank
+		 * (F - 1) & 1 (ADR-0003 amendment 2026-11-24). */
+		return US_BANK_OF_COMPLETED_FRAME(frame_seq) != 0u
+			       ? pix_b_.data()
+			       : pix_a_.data();
 	}
 
 	bool pixels_ready(uint32_t frame_seq) const override
 	{
-		return pix_ready_[frame_seq & 1u];
+		return us::frame_seq_valid(frame_seq) &&
+		       pix_ready_[US_BANK_OF_COMPLETED_FRAME(frame_seq)];
 	}
 
 	bool set_drops(uint32_t drops, std::string *) override
@@ -215,12 +223,13 @@ public:
 
 	void set_pixels_ready(uint32_t seq, bool ready)
 	{
-		pix_ready_[seq & 1u] = ready;
+		pix_ready_[US_BANK_OF_COMPLETED_FRAME(seq)] = ready;
 	}
 
 	void fill_pixels(uint32_t seq, uint8_t seed)
 	{
-		uint8_t *p = (seq & 1u) != 0u ? pix_b_.data() : pix_a_.data();
+		uint8_t *p = us::pixel_bank_offset(seq) != 0u ? pix_b_.data()
+							     : pix_a_.data();
 
 		for (size_t i = 0; i < US_DISP_PIX_BYTES; ++i)
 			p[i] = static_cast<uint8_t>(i * 37u + seed);
@@ -481,8 +490,14 @@ void send_rf_angle(int fd, uint16_t port, uint32_t frame_seq,
 	}
 }
 
-/* The receiver publishes a frame when the *next* one starts, so one datagram
- * of frame_seq+1 is what makes frame_seq visible to the callback. */
+/* One well-formed datagram of the *next* frame. The receiver publishes a frame
+ * as soon as its last angle lands, so this only exercises the frame-transition
+ * path (delta == 1); it is kept as a valid datagram rather than a short one so
+ * that it is never rejected as `bad`.
+ *
+ * The wire format fixes chunk 0 at byte offset 0 with kRfDataMax bytes, and an
+ * undersized one fails validation (payload_len != the length its pkt_index
+ * implies) - which is what the receiver's validation is for. */
 void kick_next_frame(int fd, uint16_t port, uint32_t frame_seq)
 {
 	std::vector<uint8_t> pkt(us::kRfHdrLen + us::kRfDataMax);
@@ -496,14 +511,14 @@ void kick_next_frame(int fd, uint16_t port, uint32_t frame_seq)
 	h.n_pw = 1;
 	h.pkt_index = 0;
 	h.pkt_count = static_cast<uint16_t>(us::kPktPerAngle);
-	h.payload_len = 64;
+	h.payload_len = static_cast<uint16_t>(us::kRfDataMax);
 	h.byte_offset = 0;
 	h.n_ax = us::kSamples;
 	h.n_el = us::kElements;
 	us::rf_hdr_hton(&h);
 	memcpy(pkt.data(), &h, sizeof(h));
-	memset(pkt.data() + sizeof(h), 0x5A, 64);
-	(void)send_to(fd, port, pkt.data(), sizeof(h) + 64);
+	memset(pkt.data() + sizeof(h), 0x5A, us::kRfDataMax);
+	(void)send_to(fd, port, pkt.data(), sizeof(h) + us::kRfDataMax);
 }
 
 /* --------------------------------------------------------------------- */
@@ -668,6 +683,157 @@ void test_control_without_shared(void)
 	CHECK((ack.flags & US_DISP_ACK_ROI_INVALID) != 0u);
 }
 
+/*
+ * C1: the frame the fabric completes first runs against LOG_REF_PEAK = 0, has
+ * no in-frame fallback and saturates every pixel to 255. FRAME_SEQ == 1 is
+ * therefore a calibration frame, and the daemon must drop it before it reaches
+ * the wire. The device is a mock, but the decision is the daemon's, so this is
+ * the real test of the rule.
+ */
+void test_calibration_frame_discarded(void)
+{
+	MockBeamformer bf;
+	us::UdpRfReceiver rx;
+	us::SharedTelemetry shm;
+	us::FrameLink link;
+	us::FrameLink::Config lcfg;
+	std::atomic<int> rc(-99);
+	us::Daemon::Config cfg = one_frame_cfg();
+	struct us_disp_frame_hdr h;
+	us_frame_info fi;
+	std::string e;
+
+	printf("== C1: FRAME_SEQ 1 is a calibration frame, not an image\n");
+
+	CHECK_EQ(us::frame_is_calibration(US_FRAME_SEQ_CALIBRATION), true);
+	CHECK_EQ(us::frame_is_calibration(2u), false);
+	CHECK_EQ(us::frame_seq_valid(US_FRAME_SEQ_INVALID), false);
+
+	lcfg.transport = us::FrameLink::Transport::Tcp;
+	lcfg.bind_addr = "127.0.0.1";
+	lcfg.port = 0;
+	CHECK(link.open(lcfg, &e));
+
+	us::Daemon daemon(cfg, bf, rx, shm, link);
+	std::thread runner([&] { rc = daemon.run(); });
+
+	int cli = connect_tcp(link.port());
+	CHECK(cli >= 0);
+
+	bf.fill_pixels(1, 0xFF);	/* what a saturated frame looks like */
+	bf.fill_pixels(2, 0x22);
+
+	memset(&fi, 0, sizeof(fi));
+	fi.frame_seq = 1;
+	fi.n_pw = 1;
+	fi.angle_mask = 1;
+	bf.signal_frame(fi);
+	CHECK(wait_for([&] { return daemon.stats().frames_calibration >= 1; }, 5000));
+	CHECK_EQ(daemon.stats().frames_exported, 0u);
+
+	memset(&fi, 0, sizeof(fi));
+	fi.frame_seq = 2;
+	fi.n_pw = 1;
+	fi.angle_mask = 1;
+	bf.signal_frame(fi);
+
+	CHECK(read_exact(cli, &h, sizeof(h)));
+	us_disp_frame_hdr_ntoh(&h);
+	CHECK_EQ(h.magic, US_DISP_MAGIC);
+	CHECK_EQ(h.frame_seq, 2u);
+
+	std::vector<uint8_t> pix(US_DISP_PIX_BYTES);
+
+	CHECK(read_exact(cli, pix.data(), pix.size()));
+	CHECK_EQ(us_disp_crc32(pix.data(), pix.size()), h.payload_crc32);
+	for (size_t i = 0; i < pix.size(); i += 4093)
+		CHECK_EQ(pix[i], static_cast<uint8_t>(i * 37u + 0x22));
+
+	runner.join();
+	CHECK_EQ(rc.load(), 0);
+	CHECK_EQ(daemon.stats().frames_exported, 1u);
+	CHECK_EQ(daemon.stats().frames_calibration, 1u);
+	close(cli);
+}
+
+/*
+ * C2: FRAME_SEQ counts completed frames, so the frame of record is FRAME_SEQ-1
+ * and its pixel bank is (FRAME_SEQ - 1) & 1. Consecutive frames must therefore
+ * alternate banks starting at PIX_A for FRAME_SEQ = 1: 2 -> PIX_B, 3 -> PIX_A.
+ * The two banks are filled with different patterns, so selecting FRAME_SEQ & 1
+ * (the defect) returns the other frame's pixels and fails here.
+ */
+void test_completed_bank_phase(void)
+{
+	MockBeamformer bf;
+	us::UdpRfReceiver rx;
+	us::SharedTelemetry shm;
+	us::FrameLink link;
+	us::FrameLink::Config lcfg;
+	std::atomic<int> rc(-99);
+	us::Daemon::Config cfg = one_frame_cfg();
+	struct us_disp_frame_hdr h;
+	us_frame_info fi;
+	std::string e;
+
+	printf("== C2: completed-bank phase (FRAME_SEQ - 1) & 1\n");
+
+	/* The rule itself, at compile time in uapi_abi_test and here as values:
+	 * FRAME_SEQ 1 -> bank 0, 2 -> 1, 3 -> 0, 4 -> 1. */
+	CHECK_EQ(US_BANK_OF_COMPLETED_FRAME(1u), 0u);
+	CHECK_EQ(US_BANK_OF_COMPLETED_FRAME(2u), 1u);
+	CHECK_EQ(US_BANK_OF_COMPLETED_FRAME(3u), 0u);
+	CHECK_EQ(US_BANK_OF_COMPLETED_FRAME(4u), 1u);
+	CHECK_EQ(us::pixel_bank_offset(2u), US_POOL_PIX_BANK_BYTES);
+	CHECK_EQ(us::pixel_bank_offset(3u), 0u);
+
+	cfg.frames = 2;
+	lcfg.transport = us::FrameLink::Transport::Tcp;
+	lcfg.bind_addr = "127.0.0.1";
+	lcfg.port = 0;
+	CHECK(link.open(lcfg, &e));
+
+	us::Daemon daemon(cfg, bf, rx, shm, link);
+	std::thread runner([&] { rc = daemon.run(); });
+
+	int cli = connect_tcp(link.port());
+	CHECK(cli >= 0);
+
+	/* FRAME_SEQ 2 is bank 1 and FRAME_SEQ 3 is bank 0, with different
+	 * payloads, so a consumer that picks the bank from FRAME_SEQ itself reads
+	 * the wrong one of the two and the byte compare fails. */
+	bf.fill_pixels(2, 0xA1);
+	bf.fill_pixels(3, 0xB3);
+
+	std::vector<uint8_t> pix(US_DISP_PIX_BYTES);
+	const uint32_t seqs[] = { 2u, 3u };
+	const uint8_t seeds[] = { 0xA1u, 0xB3u };
+
+	for (size_t f = 0; f < 2; ++f) {
+		memset(&fi, 0, sizeof(fi));
+		fi.frame_seq = seqs[f];
+		fi.n_pw = 1;
+		fi.angle_mask = 1;
+		bf.signal_frame(fi);
+
+		memset(&h, 0, sizeof(h));
+		CHECK(read_exact(cli, &h, sizeof(h)));
+		us_disp_frame_hdr_ntoh(&h);
+		CHECK_EQ(h.magic, US_DISP_MAGIC);
+		CHECK_EQ(h.frame_seq, seqs[f]);
+		CHECK(read_exact(cli, pix.data(), pix.size()));
+		CHECK_EQ(us_disp_crc32(pix.data(), pix.size()), h.payload_crc32);
+		for (size_t i = 0; i < pix.size(); i += 4093)
+			CHECK_EQ(pix[i], static_cast<uint8_t>(i * 37u + seeds[f]));
+	}
+
+	runner.join();
+	CHECK_EQ(rc.load(), 0);
+	CHECK_EQ(daemon.stats().frames_exported, 2u);
+	CHECK_EQ(daemon.stats().frames_calibration, 0u);
+	close(cli);
+}
+
 void test_tcp_loopback(void)
 {
 	MockBeamformer bf;
@@ -762,7 +928,7 @@ void test_tcp_loopback(void)
 	CHECK_EQ(bf.n_angles_, 1u);
 	CHECK_EQ(bf.angles_[0], 1000);
 
-	bf.fill_pixels(1, 0x11);
+	bf.fill_pixels(2, 0x11);
 
 	uint16_t local_port = 0;
 	int rf_sock = udp_client(&local_port);
@@ -776,7 +942,9 @@ void test_tcp_loopback(void)
 	us_frame_info fi;
 
 	memset(&fi, 0, sizeof(fi));
-	fi.frame_seq = 1;
+	/* FRAME_SEQ 2 = first compounded frame after the (discarded) calibration
+	 * frame; its pixels are in bank (2 - 1) & 1 = 1 (PIX_B). */
+	fi.frame_seq = 2;
 	fi.n_pw = 1;
 	fi.angle_mask = 1;
 	fi.drops = 0;
@@ -789,7 +957,7 @@ void test_tcp_loopback(void)
 	CHECK_EQ(h.magic, US_DISP_MAGIC);
 	CHECK_EQ(h.version, US_DISP_VERSION);
 	CHECK_EQ(h.hdr_len, US_DISP_HDR_LEN);
-	CHECK_EQ(h.frame_seq, 1u);
+	CHECK_EQ(h.frame_seq, 2u);
 	CHECK_EQ(h.width, US_DISP_WIDTH);
 	CHECK_EQ(h.height, US_DISP_HEIGHT);
 	CHECK_EQ(h.angle_mask, 1u);
@@ -917,7 +1085,9 @@ void test_multi_angle_npw3(void)
 
 	for (uint8_t a = 0; a < 3; ++a)
 		send_rf_angle(rf_sock, rx.port(), frame, 3, a);
-	kick_next_frame(rf_sock, rx.port(), frame + 1);
+	/* No "kick" datagram: the receiver publishes as soon as the last angle of
+	 * the frame lands, so nothing else is needed - and any extra datagram
+	 * would be counted in the packet totals asserted below. */
 	CHECK(wait_for([&] { return rx.stats().frames_complete >= 1; }, 20000));
 	CHECK_EQ(rx.stats().angles_complete, 3ull);
 	CHECK_EQ(rx.stats().angles_incomplete, 0ull);
@@ -930,9 +1100,12 @@ void test_multi_angle_npw3(void)
 	CHECK_EQ(bf.drops_, 0u);
 
 	/* The arena is the fabric's source: every angle sits at
-	 * angle * US_RF_BYTES_PER_ANGLE inside the bank selected by
-	 * FRAME_SEQ & 1, sample-major. Compare the head, the middle and the tail
-	 * of each angle against the same pattern the sender used. */
+	 * angle * US_RF_BYTES_PER_ANGLE inside the RF bank for the sender's
+	 * frame_seq, sample-major. (That is the ingest side of the double buffer,
+	 * which the wire numbering owns; the fabric reads
+	 * US_BANK_FROM_FRAME_SEQ(FRAME_SEQ), see the C2 test.) Compare the head,
+	 * the middle and the tail of each angle against the pattern the sender
+	 * used. */
 	std::vector<uint8_t> expect(us::kRfBytesPerAngle);
 	const uint8_t *bank = bf.rf_bank(frame & 1u);
 	const size_t probes[] = { 0, us::kRfBytesPerAngle / 2,
@@ -1136,6 +1309,8 @@ int main(void)
 	test_header_contract();
 	test_seqlock_and_mailbox();
 	test_control_without_shared();
+	test_calibration_frame_discarded();
+	test_completed_bank_phase();
 	test_tcp_loopback();
 	test_multi_angle_npw3();
 	test_udp_loopback();

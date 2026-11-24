@@ -590,7 +590,7 @@ cat /sys/class/us_beamformer/us_beamformer/{frames,irq_count,spurious_irq,fifo_o
 
 | Signal | Where | Pass |
 | --- | --- | --- |
-| `FRAME_SEQ` | `0xFF200018` | increments once per angle set, wraps at 65,536 |
+| `FRAME_SEQ` | `0xFF200018` | completed-frame count: increments once per angle set, wraps at 65,536; the published frame is `FRAME_SEQ − 1` |
 | Frame rate | `ΔFRAME_SEQ / Δt` | **63.6 / 21.2 / 12.7 FPS** for `N_pw` 1/3/5 → 15.73 / 47.2 / 78.7 ms; a *derived* number, not a target |
 | `FRAME_COUNT` | `0xFF20005C` | equals sysfs `frames` equals `irq_count` (one IRQ per frame) |
 | `FRAME_PEAK_ENV` | `0xFF20009C` | **non-zero** and within a few percent of the previous frame; 18-bit |
@@ -598,35 +598,50 @@ cat /sys/class/us_beamformer/us_beamformer/{frames,irq_count,spurious_irq,fifo_o
 | `STATUS` | `0xFF200008` | bit1 IDLE between frames, bit2 `TABLE_LOADED`, bit3 `ACC_IN_DDR`, **bit4 `ERR_BVALID` clear** |
 | sysfs | `/sys/class/us_beamformer/us_beamformer/` | `spurious_irq 0`, `fifo_overrun 0`, `started 1` |
 | Core 1 | `0x3F585000` | magic `0x55534246`, `halt_reason 0`, `frames_done` tracks `irq_count` |
-| `us_daemon` | stdout | `N frames, N × 196,704 B, telemetry valid > 0, 0 ingest drops` |
+| `us_daemon` | stdout | `N frames, N × 196,704 B, telemetry valid > 0, 0 ingest drops, ≥1 calibration discarded` |
 | Ingest | `udp_ingest` stats | `bad 0`, `seq_gaps 0`; `angles_complete` = `N_pw` per frame. One `bad` per oversize datagram is a `payload_len` mismatch, not a loss |
 
-### 5. Two contract findings to read the numbers with
+### 5. Three contract findings to read the numbers with
+
+The audit in `docs/journal/2026-11-24.md` found three places where software and
+the signed-off fabric disagreed. ADR-0003 amendment 2026-11-24 settles all three;
+the runbook below is what the settled contract means in practice.
 
 1. **Frame 0 is a calibration frame.** `LOG_REF_PEAK` is 0 until the first
    `FRAME_DONE`, and the fabric has no in-frame fallback: with a zero reference
    `log2(m) − log2(0)` is the absolute log2, so every pixel of frame 0 saturates
-   to 255. Discard it, and do not judge the image on the first frame after
-   `START` or a module reload.
+   to 255. `us_daemon` now **discards it**: the frame whose `FRAME_SEQ == 1` is
+   counted in `frames_calibration` and never reaches the display wire, and its
+   envelope peak is what frame 2 is compressed against. Expect
+   `… calibration discarded` ≥ 1 in the daemon summary after a `START`.
 2. **`FRAME_SEQ` counts completed frames, not the frame index in the pool.** The
    sequencer increments it in `FRAME_END`, so the first frame's pixels sit in
-   bank A while `FRAME_SEQ` reads 1 — i.e. the bank of record is
-   `(FRAME_SEQ − 1) & 1`, while `us_csr_map.h`, ADR-0003 §3 and the daemon use
-   `FRAME_SEQ & 1`. Consequences on the current bitstream: a consumer that
-   selects the bank from `FRAME_SEQ` reads one frame behind the reported
-   sequence, and the very first export can read an unwritten bank. The images
-   are still valid frames; fixing the phase is an ADR decision (publish
-   `seq_cnt` at arm time, or change the UAPI), so it is deliberately not
-   patched here. See `docs/journal/2026-11-24.md`.
+   bank A while `FRAME_SEQ` reads 1: the bank of record is
+   `(FRAME_SEQ − 1) & 1` (`US_BANK_OF_COMPLETED_FRAME`), and `FRAME_SEQ == 0`
+   means nothing has completed. The driver no longer keeps its own bank toggle:
+   it derives the *next* bank from the register (`US_BANK_FROM_FRAME_SEQ`) on
+   every arm, so a missed interrupt or a `STOP`/`START` cannot put the pool pair
+   out of phase with the sequence the daemon is told. `FRAME_SEQ` on the wire is
+   still the same number, so a viewer that assumed `FRAME_SEQ & 1` must switch to
+   `(FRAME_SEQ − 1) & 1`.
 3. **The arm is not phase-locked to ingest completion.** `US_IOCTL_START` arms
-   immediately and every `FRAME_DONE` re-arms with `next_bank ^= 1`; nothing
-   waits for "the sender has finished filling bank *b*". While the sender
-   outruns the fabric (the bench case above, 63.6 FPS of ingest against
-   63.6 FPS of fabric) the bank is complete by the time the fabric reads it, and
-   `DROP_COUNT` stays 0. If the sender is *slower*, the fabric re-reads a
-   partially written bank and the image is torn or stale with no counter
-   showing it. Handing the completed RF frame to the driver as the arm trigger
-   is the follow-up; until then, pace the sender at or above the frame rate.
+   immediately and every `FRAME_DONE` re-arms with the bank
+   `FRAME_SEQ & 1` names; nothing waits for "the sender has finished filling
+   bank *b*". No ioctl can express that gate today (ADR-0003 §8 explains why
+   closing it is a separate ADR). The safe cadence, which the sender script above
+   follows, is:
+
+   - number RF datagram frames `s = 1, 2, 3, …` and never renumber or restart the
+     sequence while the fabric runs: datagram frame `s` lands in bank `s & 1`;
+   - keep the sender at or above the fabric's frame rate — one compounded frame
+     per RF frame ingested, 15.73 / 47.2 / 78.7 ms at `N_pw` 1/3/5;
+   - that gives one whole frame of slack: bank 1 is filled by `s = 1` before the
+     fabric starts frame 1, bank 0 by `s = 2` before frame 2, and so on. Frame 0
+     reads a bank that is still being written and is the discarded calibration
+     frame. The image lags ingest by one frame by construction;
+   - if the sender is *slower*, the fabric re-reads a partially written bank and
+     the image is torn or stale with no counter showing it: `DROP_COUNT` stays 0,
+     because nothing was dropped. That is the symptom to look for.
 
 ## Verification performed on the built artifacts
 

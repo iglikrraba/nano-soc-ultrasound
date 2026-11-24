@@ -106,12 +106,27 @@ static_assert(US_CORE1_SHARED_OFFSET >= US_CORE1_L2_OFFSET + US_CORE1_L2_SIZE,
 	      "L2 table and the shared block overlap");
 static_assert(US_POOL_USED <= US_POOL_SPAN, "pool layout exceeds the carve-out");
 
-/* The banks alternate by FRAME_SEQ bit 0; that is the whole double-buffer
- * contract the app relies on. */
+/* The banks alternate by frame index. Two different mappings use bit 0 of the
+ * two counters, and confusing them is defect C2 (ADR-0003 amendment
+ * 2026-11-24):
+ *   - US_BANK_FROM_FRAME_SEQ(FRAME_SEQ)  is the *next* frame's bank (the one
+ *     RF_POOL/PIXEL_POOL name);
+ *   - US_BANK_OF_COMPLETED_FRAME(FRAME_SEQ) is the bank of the frame whose
+ *     pixels have just landed, because FRAME_SEQ increments in FRAME_END.
+ * Frame index 0 is the first frame, so FRAME_SEQ == 1 publishes bank A. */
 static_assert(US_BANK_COUNT == 2u, "double buffering is two banks");
 static_assert(US_BANK_FROM_FRAME_SEQ(0) == 0u, "frame 0 uses bank A");
 static_assert(US_BANK_FROM_FRAME_SEQ(1) == 1u, "frame 1 uses bank B");
 static_assert(US_BANK_FROM_FRAME_SEQ(2) == 0u, "bank alternates");
+static_assert(US_BANK_OF_COMPLETED_FRAME(1) == 0u, "seq 1 = frame 0 = bank A");
+static_assert(US_BANK_OF_COMPLETED_FRAME(2) == 1u, "seq 2 = frame 1 = bank B");
+static_assert(US_BANK_OF_COMPLETED_FRAME(3) == 0u, "seq 3 = frame 2 = bank A");
+static_assert(US_BANK_OF_COMPLETED_FRAME(4) == 1u, "bank alternates");
+static_assert(US_BANK_OF_COMPLETED_FRAME(1) ==
+		      US_BANK_FROM_FRAME_SEQ(0),
+	      "the completed frame and the next frame never share a bank");
+static_assert(US_FRAME_SEQ_INVALID == 0u, "0 = nothing completed yet");
+static_assert(US_FRAME_SEQ_CALIBRATION == 1u, "1 = the calibration frame");
 
 /* DDR3 is 1 GiB at offset 0, so the carve-out must sit inside it. */
 static_assert(US_POOL_PHYS_BASE + US_POOL_SPAN <= US_DDR_SIZE,

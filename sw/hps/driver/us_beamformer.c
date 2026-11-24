@@ -103,9 +103,6 @@ struct us_bf {
 	bool started;
 	u32 n_pw;
 	u32 drops;
-	/* Bank the fabric will use for the next frame. RF_A/PIX_A are frame 0,
-	 * RF_B/PIX_B frame 1, and it alternates from there (ADR-0003 #2). */
-	u32 next_bank;
 };
 
 /* ------------------------------------------------------------------------- */
@@ -125,16 +122,18 @@ static inline void us_bf_wr(struct us_bf *bf, u32 off, u32 val)
 /*
  * Point the fabric at one RF/PIX bank pair and the fixed accumulator.
  *
- * RF and PIX are double-buffered. The fabric reads RF bank b and writes PIX
- * bank b for frame FRAME_SEQ, where b = FRAME_SEQ & 1; RF_POOL and PIXEL_POOL
- * name the bank for the *next* frame. The driver starts on bank 0 and flips
- * the pair on every FRAME_DONE, so the app can fill the opposite RF bank
- * while the fabric reads the current one and can read the completed PIX bank
- * while the fabric fills the other.
+ * RF and PIX are double-buffered on the frame index k: the fabric reads RF bank
+ * k and writes PIX bank k. What the fabric exposes is FRAME_SEQ, the count of
+ * *completed* frames, so after frame k it reads k + 1 and the next frame's bank
+ * is US_BANK_FROM_FRAME_SEQ(FRAME_SEQ) (ADR-0003 amendment 2026-11-24). The
+ * driver derives the bank from the register instead of keeping its own toggle:
+ * a missed interrupt, an overrun or a STOP/START cycle would desynchronise a
+ * toggle from the fabric, while the register cannot go out of phase with
+ * itself. RF_POOL and PIXEL_POOL name the bank for the *next* frame.
  *
- * The fabric latches all three registers at frame start (ADR-0003 amendment
- * 2026-11-19), so a write here can never tear a frame that is already in
- * flight, and it must not start a new frame before this write lands.
+ * The fabric latches all three registers at frame start (ADR-0003 2.1), so a
+ * write here can never tear a frame that is already in flight, and it must not
+ * start a new frame before this write lands.
  */
 static void us_bf_program_pools(struct us_bf *bf, u32 bank)
 {
@@ -157,6 +156,18 @@ static void us_bf_program_pools(struct us_bf *bf, u32 bank)
  * arrives, so it can never latch a bank the driver has not finished setting up
  * (ADR-0003 2.1).
  *
+ * The bank comes from FRAME_SEQ, read here rather than carried in the driver:
+ * FRAME_SEQ is the number of completed frames, which is exactly the index of
+ * the frame this arm starts, and the sequencer holds it stable in IDLE between
+ * FRAME_END and this write. That keeps the pool pair and the published sequence
+ * in phase across a missed interrupt and across STOP/START.
+ *
+ * Note what this does *not* do: it does not wait for user space to finish
+ * filling the RF bank for the frame it is about to start. Nothing in the UAPI
+ * can express that gate yet, so the cadence is a contract on the sender - it
+ * must be at least one frame ahead of the bank parity the fabric reads - and the
+ * reasoning is written down in ADR-0003 (amendment 2026-11-24, defect C3).
+ *
  * Before this was explicit, a free-running sequencer could sample the previous
  * RF_POOL/PIXEL_POOL (and the previous LOG_REF_PEAK) while the handler was still
  * writing them, which is a torn bank pair on the very first frame after the
@@ -167,8 +178,9 @@ static void us_bf_program_pools(struct us_bf *bf, u32 bank)
 static void us_bf_arm_frame(struct us_bf *bf)
 {
 	u32 ctrl = US_CTRL_ENABLE | US_CTRL_IRQ_GLOBAL_EN | US_CTRL_SINGLE_SHOT;
+	u32 bank = US_BANK_FROM_FRAME_SEQ(us_bf_rd(bf, US_CSR_FRAME_SEQ));
 
-	us_bf_program_pools(bf, bf->next_bank);
+	us_bf_program_pools(bf, bank);
 
 	/* 1-frame lagged peak: the frame just written was compressed against the
 	 * previous value; latch its peak for the next one. PIXEL_POOL stays 192 KiB
@@ -250,14 +262,21 @@ static irqreturn_t us_bf_irq(int irq, void *data)
 	bf->frame.n_pw = bf->n_pw;
 	bf->frame.drops = bf->drops;
 	bf->frame.timestamp_ns = now;
-	/* The frame that just completed lives in bank (FRAME_SEQ & 1). Flip the
-	 * pair and re-arm: the pool/peak writes and the CONTROL write that starts
-	 * frame N+1 are one ordered sequence, so a free-running sequencer can
-	 * never sample a stale bank (ADR-0003 2.1). */
-	if (frame_done) {
-		bf->next_bank ^= 1u;
+	/* FRAME_SEQ is the completed-frame count, so the pixels just published are
+	 * the frame FRAME_SEQ - 1 in bank US_BANK_OF_COMPLETED_FRAME(FRAME_SEQ),
+	 * and the *next* frame - the one this re-arm starts - is
+	 * US_BANK_FROM_FRAME_SEQ(FRAME_SEQ). Both come from the register, so the
+	 * pair cannot drift from the sequence a consumer is told about
+	 * (ADR-0003 amendment 2026-11-24). The pool/peak writes and the CONTROL
+	 * write that starts frame N+1 are one ordered sequence, so a free-running
+	 * sequencer can never sample a stale bank (ADR-0003 2.1).
+	 *
+	 * Armed even when FRAME_SEQ wrapped to 0 (the counter is 16 bits): the
+	 * next frame index is 0 and bank 0 is the right pair, so the fabric must
+	 * not stall. What the wrap costs is one unpublished frame, because a
+	 * consumer cannot tell "0" from "nothing completed yet". */
+	if (frame_done)
 		us_bf_arm_frame(bf);
-	}
 	bf->last_irq_ns = now;
 	bf->irq_count++;
 	bf->busy_ns += ktime_get_mono_fast_ns() - t0;
@@ -567,10 +586,11 @@ static long us_bf_ioctl(struct file *filp, unsigned int cmd, unsigned long arg)
 	case US_IOCTL_STOP:
 		mutex_lock(&bf->ioctl_lock);
 		if (cmd == US_IOCTL_START) {
-			/* A START is a fresh sequence: frame 0 uses RF_A/PIX_A.
+			/* A START arms one frame on the bank FRAME_SEQ names, so a
+			 * fresh start and a restart after STOP both land on the
+			 * bank a consumer computes from the sequence it is told.
 			 * Arm through the same ordered path the IRQ uses, so the
 			 * first frame cannot latch a stale base either. */
-			bf->next_bank = 0u;
 			bf->started = true;
 			us_bf_arm_frame(bf);
 		} else {
@@ -822,7 +842,6 @@ static int us_bf_probe(struct platform_device *pdev)
 			  US_POOL_ACC_SIZE);
 	us_bf_window_init(&bf->pixel, pool_base, US_POOL_PIX_A_OFFSET,
 			  US_POOL_PIX_A_SIZE + US_POOL_PIX_B_SIZE);
-	bf->next_bank = 0u;
 
 	/* Kernel-side write-combining mapping of the accumulator, used only for
 	 * bring-up diagnostics (a pattern read-back). The hot path does not

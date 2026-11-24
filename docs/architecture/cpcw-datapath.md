@@ -682,8 +682,11 @@ the two cannot drift.
    the measured parity is in the table above.
 10. **Log peak is one frame lagged** (`LOG_REF_PEAK` / `FRAME_PEAK_ENV`, ADR-0003 §6).
     Software must write the previous frame's `FRAME_PEAK_ENV` before releasing the next
-    frame; leaving `LOG_REF_PEAK = 0` falls back to the in-frame peak and is a debug
-    mode, not the production path.
+    frame. ~~Leaving `LOG_REF_PEAK = 0` falls back to the in-frame peak and is a debug
+    mode, not the production path.~~ **Corrected 2026-11-24** (ADR-0003 §7): there is no
+    in-frame fallback — a zero reference saturates the frame to 255 — so the first
+    frame after `START` (`FRAME_SEQ == 1`) is a calibration frame and `us_daemon`
+    discards it.
 
 ## Milestone B implementation (2026-11-24)
 

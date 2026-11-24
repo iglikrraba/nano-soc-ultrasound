@@ -5,6 +5,7 @@
 #
 #   boot/build_boot_stack.sh            # everything
 #   boot/build_boot_stack.sh uboot      # one stage: uboot|linux|driver|core1|rbf|script
+#   boot/build_boot_stack.sh driver daemon   # as many stages as you like, in order
 #
 # Nothing in this script writes into soc-sources/ or into the git work tree.
 # Every build product lands under $SOCK_BUILD (default
@@ -252,25 +253,33 @@ summary() {
 }
 
 mkdir -p "$BOOT_OUT"
-case ${1:-all} in
-uboot)  stage_uboot ;;
-linux)  build_linux ;;
-driver) build_driver ;;
-daemon) build_daemon ;;
-core1)  build_core1 ;;
-rbf)    build_rbf ;;
-dtbo)   build_dtbo ;;
-script) build_script ;;
-all)
-	stage_uboot
-	build_linux
-	build_driver
-	build_daemon
-	build_core1
-	build_rbf
-	build_dtbo
-	build_script
-	summary
-	;;
-*) echo "usage: $0 [uboot|linux|driver|daemon|core1|rbf|dtbo|script|all]" >&2; exit 2 ;;
-esac
+
+# One stage per argument, so "driver daemon" rebuilds exactly those two and
+# "all" (or no argument) keeps the original behaviour.
+if [ "$#" -eq 0 ]; then
+	set -- all
+fi
+for stage in "$@"; do
+	case $stage in
+	uboot)  stage_uboot ;;
+	linux)  build_linux ;;
+	driver) build_driver ;;
+	daemon) build_daemon ;;
+	core1)  build_core1 ;;
+	rbf)    build_rbf ;;
+	dtbo)   build_dtbo ;;
+	script) build_script ;;
+	all)
+		stage_uboot
+		build_linux
+		build_driver
+		build_daemon
+		build_core1
+		build_rbf
+		build_dtbo
+		build_script
+		summary
+		;;
+	*) echo "usage: $0 [uboot|linux|driver|daemon|core1|rbf|dtbo|script|all] ..." >&2; exit 2 ;;
+	esac
+done

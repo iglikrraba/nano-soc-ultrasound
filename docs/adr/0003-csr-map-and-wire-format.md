@@ -63,7 +63,7 @@ the single W1C register and is the only one whose read and write meanings differ
 | `0x00C` | `IRQ_STATUS` | **W1C** | `FRAME_DONE_CORE1` (GIC 72), `FRAME_DONE_CORE0` (GIC 73), `ERROR` |
 | `0x010` | `IRQ_ENABLE` | RW | Same bit assignment as `IRQ_STATUS` |
 | `0x014` | `N_PW` | RW | Compounding depth, ∈ {1, 3, 5}; anything else is a bug |
-| `0x018` | `FRAME_SEQ` | RO | Snapshot of `FRAME_COUNT` for the frame in `PIXEL_POOL` |
+| `0x018` | `FRAME_SEQ` | RO | Completed-frame count: the frame in `PIXEL_POOL` is `FRAME_SEQ - 1` (§6) |
 | `0x01C` | `ANGLE_SEQ` | RO | Angle index in flight |
 | `0x020`–`0x033` | `ANGLE_TABLE` | RW | 5 × u32: steer angle **θ in Q1.15 radians** (kept for logging/back-compat) |
 | `0x034` | — | — | Reserved, reads 0 (closes the 4-byte gap before `GAIN_SHIFT`) |
@@ -81,7 +81,7 @@ the single W1C register and is the only one whose read and write meanings differ
 | `0x064` | `SCRATCH` | RW | Liveness / W1C probe, no datapath meaning |
 | `0x068`–`0x06F` | — | — | Reserved; reads 0 |
 | `0x070`–`0x097` | `ANGLE_COS_SIN` | RW | 10 × int32 **Q2.21**: `cos[0], sin[0] … cos[4], sin[4]` |
-| `0x098` | `LOG_REF_PEAK` | RW | Reference envelope peak for `log2(m/peak)`, Q0; 0 = in-frame peak (debug) |
+| `0x098` | `LOG_REF_PEAK` | RW | Reference envelope peak for `log2(m/peak)`, Q0; 0 = nothing latched (§7) |
 | `0x09C` | `FRAME_PEAK_ENV` | RO | Peak envelope of the frame just completed, Q0 (18-bit) |
 | `0x0A0`–`0x0FF` | — | — | Reserved; reads 0, writes ignored |
 
@@ -132,8 +132,11 @@ of two so it can be described, aligned and (if ever needed) mapped with a single
 | `0x586000`–`0x7FFFFF` | — | unused, inside the carve-out |
 
 `US_POOL_RF_BANK_BYTES` and `US_POOL_PIX_BANK_BYTES` are the bank strides; a bank
-is selected by **`FRAME_SEQ & 1`** (`US_BANK_FROM_FRAME_SEQ`), never by an ad-hoc
-pointer. The accumulator is not banked: the fabric overwrites it angle by angle
+is selected by the **frame index**, never by an ad-hoc pointer: the bank for the
+frame the fabric starts next is `US_BANK_FROM_FRAME_SEQ(FRAME_SEQ)`, and the bank
+of the frame that just completed is `US_BANK_OF_COMPLETED_FRAME(FRAME_SEQ)`
+(*Amendment 2026-11-24*, §6 — the two differ because `FRAME_SEQ` counts completed
+frames). The accumulator is not banked: the fabric overwrites it angle by angle
 and the host never reads it concurrently with a frame.
 
 #### 2.1 Double buffering and the frame-boundary latch
@@ -146,15 +149,19 @@ already begun, and it takes effect at the next frame boundary.
 
 Software drives the pair in lockstep:
 
-- The kernel programs bank 0 (`RF_A`/`PIX_A`) on `START`, then flips to bank 1
-  and back on every `FRAME_DONE` (`0x3F000000` / `0x3F230000`, and
-  `0x3F520000` / `0x3F550000`). `ACC_POOL` stays at `0x3F460000`.
+- The kernel arms frame `n` on bank `n & 1` by programming `RF_POOL`/`PIXEL_POOL`
+  from `US_BANK_FROM_FRAME_SEQ(FRAME_SEQ)` — the register, not a driver-side
+  toggle, so parity cannot drift across a missed interrupt or a `STOP`/`START`
+  (`0x3F000000` / `0x3F230000`, and `0x3F520000` / `0x3F550000`). `ACC_POOL`
+  stays at `0x3F460000`.
 - User space fills the RF bank for frame `n + 1` while the fabric reads the bank
-  for frame `n`, and reads the PIX bank for frame `n` (completed) while the
-  fabric writes the bank for frame `n + 1`.
-- `FRAME_SEQ` is the frame whose pixels are in PIX bank `FRAME_SEQ & 1`.
-  `US_IOCTL_WAIT_FRAME` therefore gives the consumer both the sequence number
-  and, implicitly, which PIX window to read.
+  for frame `n`, and reads the PIX bank of the completed frame `n`.
+- `FRAME_SEQ` counts completed frames, so it reads `n + 1` once frame `n` has
+  landed: the pixels of the published frame are in PIX bank
+  `US_BANK_OF_COMPLETED_FRAME(FRAME_SEQ) = (FRAME_SEQ - 1) & 1`, and
+  `FRAME_SEQ == 0` means nothing has completed. `US_IOCTL_WAIT_FRAME` therefore
+  gives the consumer both the sequence number and, implicitly, which PIX window
+  to read (*Amendment 2026-11-24*, §6).
 
 The fabric must not begin a new frame before the driver's post-`FRAME_DONE`
 pool write lands. `SINGLE_SHOT` exists for that gate; the per-frame `BVALID`
@@ -342,9 +349,11 @@ the handshake that makes that a refusal rather than a wrong image.
      against. The driver writes the previous `FRAME_PEAK_ENV` on `FRAME_DONE`
      (`auto_peak=1`, the default), or user space sets it explicitly with
      `US_IOCTL_SET_LOG_REF` (command 13).
-   `LOG_REF_PEAK = 0` means "use this frame's own peak" and exists for debug/single
-   frame captures only. Measured parity with the lagged peak is unchanged (Δ +0.00 dB
-   on PICMUS and carotid).
+   `LOG_REF_PEAK = 0` meant "use this frame's own peak" for debug/single-frame
+   captures. **Corrected 2026-11-24 (§7):** the fabric has no in-frame fallback;
+   a zero reference saturates the frame to 255. Frame `FRAME_SEQ == 1` is that
+   frame and is discarded by software. Measured parity with the lagged peak is
+   unchanged (Δ +0.00 dB on PICMUS and carotid).
 
 3. **`FRAME_SEQ` vs `FRAME_COUNT`.** They were documented as the same counter. They are
    now distinct: `FRAME_COUNT` is the free-running monotonic count of completed frames
@@ -352,6 +361,10 @@ the handshake that makes that a refusal rather than a wrong image.
    frame currently in `PIXEL_POOL`**, so it stays stable while software reads the pool.
    In an error-free stream `FRAME_SEQ` equals the latest completed frame's index;
    `FRAME_COUNT - FRAME_SEQ` is the number of frames completed since that one.
+   **Corrected 2026-11-24 (§6):** the snapshot is taken in `FRAME_END` *after* the
+   increment, so `FRAME_SEQ` is a completed-frame **count** — one more than the index
+   of the frame in `PIXEL_POOL`. Read the pool with
+   `US_BANK_OF_COMPLETED_FRAME(FRAME_SEQ)`, and treat `0` as "no frame".
 
 4. **`F2S_2` carries two streams, in order.** The port writes int32 `ACC_POOL` during
    angles 1…K−1 (16-beat bursts) and `uint8 PIXEL_POOL` on the final angle (256 B per
@@ -374,3 +387,100 @@ the handshake that makes that a refusal rather than a wrong image.
    1/64-sample lattice — so deriving a 24-bit coefficient from it would have bought
    nothing. At Q2.21 the angle contributes 5e-4 sample, and the CORDIC adds <1.2 LSB
    (measured worst case 5.5e-7 rad over ±21°).
+
+## Amendment — 2026-11-24: bank phase, calibration frame, arm cadence
+
+The Milestone C audit (`docs/journal/2026-11-24.md`) found three places where the
+contract as written and the fabric as built (`91dfc17`) disagreed. All three are
+software-visible, none needs RTL: the fabric is the reference, and this amendment
+ratifies what it actually does. §2.1 above is corrected accordingly.
+
+### 6. `FRAME_SEQ` is a completed-frame count (defect C2)
+
+`cpcw_sequencer` assigns `frame_done <= '1'` and `seq_cnt <= seq_cnt + 1` on the
+same `FRAME_END` edge, and publishes `frame_seq <= seq_cnt`. Frame `k` therefore
+lands in PIX bank `k & 1` while `FRAME_SEQ` already reads `k + 1`. Two distinct
+mappings are needed, and both are now `#define`s in `sw/include/us_csr_map.h`:
+
+| Reading | Macro | Value |
+| --- | --- | --- |
+| Bank of the frame that just completed (what a consumer reads) | `US_BANK_OF_COMPLETED_FRAME(FRAME_SEQ)` | `(FRAME_SEQ - 1) & 1` |
+| Bank of the frame the fabric starts next (what `RF_POOL`/`PIXEL_POOL` name) | `US_BANK_FROM_FRAME_SEQ(FRAME_SEQ)` | `FRAME_SEQ & 1` |
+
+`FRAME_SEQ == 0` (`US_FRAME_SEQ_INVALID`) is not a frame: nothing has completed
+since reset, and no consumer may derive a bank from it. After frame 0 the register
+reads 1 and the pixels are in PIX bank 0, i.e. `PIX_A`.
+
+Consequences, all of which land in software and none in the fabric:
+
+- `us_beamformer.c` publishes `FRAME_SEQ` unchanged in `struct us_frame_info`
+  (it is the count of completed frames, 1-based index of the published frame) and
+  derives the *next* bank from the register, so `next_bank ^= 1` is gone. A
+  driver-side toggle drifts from the fabric on a missed interrupt, on an overrun
+  and across `STOP`/`START`, because nothing resets `FRAME_SEQ` except a fabric
+  reset; the register cannot drift from itself.
+- `us_daemon.cpp` selects the PIX bank with `US_BANK_OF_COMPLETED_FRAME`. Reading
+  `FRAME_SEQ & 1` returned the bank the fabric was about to write — a stale frame
+  for the reported sequence, and an unwritten bank on the first export.
+- `us_daemon` reports `frame_seq` on the display wire unchanged, so the host sees
+  the same completed-frame count. No header field, ioctl or mmap selector changes;
+  the UAPI structs and their sizes are untouched.
+- `sim/cpcw_top` asserts the relation directly (`completed_bank()`), so a future
+  RTL change that publishes `seq_cnt` at arm time instead fails the harness
+  instead of silently re-phasing every consumer.
+
+The 16-bit counter wraps every 65,536 frames (17 min at 63.6 FPS). At the wrap
+`FRAME_SEQ` reads 0, which is indistinguishable from "nothing completed yet", and
+the frame after it reads 1, which is the calibration value. One frame is
+unpublished and one is discarded per wrap; the driver still arms that frame (bank
+0 is correct for frame index 0 modulo 65,536), so the pipeline does not stall.
+
+### 7. Frame `FRAME_SEQ == 1` is a calibration frame (defect C1)
+
+The 1-frame-lagged reference has no in-frame fallback: `LOG_REF_PEAK = 0` makes
+`log2_lut` normalise against 0 and every pixel of that frame saturates to 255,
+while the host model returns 0 for the same input. The frame that always runs
+this way is the first one after `START`, because `auto_peak` never writes a zero
+peak and there is no previous `FRAME_PEAK_ENV` to latch. It is therefore a
+calibration frame: it produces the peak that frame 2 is compressed against, and
+it is not an image.
+
+`us_daemon` drops it — `FRAME_SEQ == 1` (`US_FRAME_SEQ_CALIBRATION`) is counted in
+`frames_calibration` and never reaches the display wire. A real in-frame fallback
+is an RTL change and a superseding ADR; until then "discard the first frame" is
+the contract, and `LOG_REF_PEAK = 0` must not be described as a fallback anywhere.
+
+### 8. Arm cadence (defect C3)
+
+`us_bf_arm_frame()` runs from the `FRAME_DONE` handler and from `START`, and arms
+exactly one frame. Nothing in the ABI lets user space say "the RF bank for the
+next frame is complete": there is no arm-gate ioctl, so the handler re-arms as
+soon as the interrupt is acknowledged. The fabric then reads
+`US_BANK_FROM_FRAME_SEQ(FRAME_SEQ)` for a whole frame (15.73 / 47.2 / 78.7 ms at
+`N_pw` 1/3/5), while the receive path is filling that same bank.
+
+The cadence that is safe is therefore a property of the sender, and it is now
+stated as one:
+
+1. The sender must be **at least one frame ahead** of the bank the fabric reads
+   next. Concretely, RF datagram frame `s` lands in bank `s & 1`
+   (`UdpRfReceiver::attach_arena`), so the sender's stream must have completed
+   frame `s` before the fabric starts the frame with the same parity.
+2. That is what the bench numbering does: sending `s = 1, 2, 3, …` while the
+   fabric's first frame (index 0) reads bank 0 gives one whole frame of slack —
+   bank 1 is filled by `s = 1` before frame 1 starts, bank 0 by `s = 2` before
+   frame 2, and so on. The price is that the fabric's frame `k` is computed from
+   the sender's frame `k + 1` (one ingest frame of latency) and that frame 0
+   reads a bank that is still being written, which §7 discards anyway.
+3. A sender that runs slower than the fabric tears silently: the fabric re-reads
+   a partially written bank and `DROP_COUNT` stays 0, because no datagram was
+   lost. Pace the sender at or above the frame rate, or accept stale rows.
+4. `START` arms immediately, before any RF has arrived, exactly as in (2): the
+   first frame is discarded by §7, so an unfilled bank 0 costs nothing.
+
+Closing this properly needs user space to arm each frame: ingest would publish on
+the frame-end flag instead of on the next frame's first datagram, and the driver
+would need an arm ioctl so `FRAME_DONE` only publishes rather than re-arms. That
+adds ioctl command 14 to a frozen ABI (`'B'`, 1–13), so it is a separate ADR and a
+driver + daemon release together. Documenting the cadence is the change that fits
+this amendment.

@@ -23,9 +23,14 @@
  * multiple of the window size, because the driver picks the arena with
  * `offset & ~(US_MMAP_WINDOW_SIZE - 1)`.
  *
- * The fabric fills RF bank (FRAME_SEQ & 1) and PIX bank (FRAME_SEQ & 1);
- * user space fills the opposite RF bank with the next frame while it reads the
- * completed pixel bank. See docs/architecture/memory-map.md.
+ * The fabric runs frame index k on RF bank k and PIX bank k, where k is the
+ * frame index, not the FRAME_SEQ read-back: FRAME_SEQ is the count of completed
+ * frames, so the frame of record is FRAME_SEQ - 1 and its bank is
+ * US_BANK_OF_COMPLETED_FRAME(FRAME_SEQ). FRAME_SEQ == 0 means no frame has
+ * completed yet. US_BANK_FROM_FRAME_SEQ(FRAME_SEQ) is the bank the *next* frame
+ * will use, which is what RF_POOL/PIXEL_POOL name. User space fills the RF bank
+ * for the next frame while it reads the completed pixel bank.
+ * (docs/adr/0003, amendment 2026-11-24.)
  */
 #ifndef US_BEAMFORMER_UAPI_H
 #define US_BEAMFORMER_UAPI_H
@@ -53,7 +58,8 @@
 
 /* Frame descriptor returned by US_IOCTL_WAIT_FRAME / US_IOCTL_GET_FRAME. */
 struct us_frame_info {
-	uint32_t frame_seq;     /* monotonic, from the fabric counter           */
+	uint32_t frame_seq;     /* completed-frame count; pixels are in bank    */
+				/* US_BANK_OF_COMPLETED_FRAME(frame_seq)        */
 	uint32_t n_pw;          /* angles compounded in this frame              */
 	uint32_t angle_mask;    /* bit a set = angle a present                  */
 	uint32_t drops;         /* host ingest datagrams dropped for this frame */
@@ -74,7 +80,7 @@ struct us_info {
 	uint32_t rf_angle_stride; /* US_RF_BYTES_PER_ANGLE                      */
 	uint32_t rf_bank_stride;  /* bytes between RF_A and RF_B (2,293,760)    */
 	uint32_t pixel_bank_stride; /* bytes between PIX_A and PIX_B (196,608)  */
-	uint32_t n_banks;       /* 2, so bank = FRAME_SEQ & 1                   */
+	uint32_t n_banks;       /* 2; see US_BANK_OF_COMPLETED_FRAME             */
 	uint32_t reserved[3];   /* pad to 64 B                               */
 };
 

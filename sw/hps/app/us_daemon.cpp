@@ -9,9 +9,18 @@
  *   UdpRfReceiver --(datagram payload)--> RF_A/RF_B mmap (fabric source)
  *   fabric PIX_A/PIX_B mmap ------------> send()/sendto() to the host
  *
- * There is no staging buffer for a pixel frame. The daemon reads the bank
- * named by FRAME_SEQ, which the fabric is not writing (double buffering,
- * ADR-0003 #2), and hands the mapping straight to writev()/sendto().
+ * There is no staging buffer for a pixel frame. The daemon reads the bank of
+ * the frame of record - FRAME_SEQ counts completed frames, so that bank is
+ * (FRAME_SEQ - 1) & 1 - which the fabric is not writing (double buffering,
+ * ADR-0003 2.1 / amendment 2026-11-24), and hands the mapping straight to
+ * writev()/sendto(). FRAME_SEQ == 1 is the calibration frame and is never sent
+ * (C1).
+ *
+ * Arm cadence (C3): the driver re-arms one SINGLE_SHOT frame from the
+ * FRAME_DONE handler with no RF-ready gate from user space, so the RF bank the
+ * fabric reads next must already be complete when that interrupt lands. Section
+ * "Arm cadence" in ADR-0003 (amendment 2026-11-24) states the contract the
+ * sender has to keep; `boot/README.md` shows the pacing that satisfies it.
  *
  * The only optional piece is the Core 1 shared block: it lives in the same
  * reserved-memory carve-out as the pools but is not exposed through an mmap
@@ -240,15 +249,17 @@ uint8_t *DevBeamformer::rf_bank(int bank)
 
 const uint8_t *DevBeamformer::pixel_bank(uint32_t frame_seq) const
 {
-	if (pix_ == nullptr)
+	if (pix_ == nullptr || !frame_seq_valid(frame_seq))
 		return nullptr;
-	return pix_ + (frame_seq & 1u) * US_POOL_PIX_BANK_BYTES;
+	/* The frame of record is FRAME_SEQ - 1, not FRAME_SEQ: the fabric counts
+	 * completed frames (ADR-0003 amendment 2026-11-24). Reading the bank
+	 * FRAME_SEQ & 1 would return the pool the fabric is about to write. */
+	return pix_ + pixel_bank_offset(frame_seq);
 }
 
 bool DevBeamformer::pixels_ready(uint32_t frame_seq) const
 {
-	(void)frame_seq;
-	return pix_ != nullptr;
+	return pix_ != nullptr && frame_seq_valid(frame_seq);
 }
 
 bool DevBeamformer::set_drops(uint32_t drops, std::string *err)
@@ -1083,6 +1094,10 @@ bool Daemon::export_frame(const us_frame_info &fi)
 	if (!link_.can_send())
 		return false;
 
+	if (!frame_seq_valid(fi.frame_seq) ||
+	    frame_is_calibration(fi.frame_seq))
+		return false;
+
 	if (!bf_.pixels_ready(fi.frame_seq))
 		return false;
 
@@ -1232,11 +1247,22 @@ int Daemon::run_once(int timeout_ms)
 		us_frame_info fi;
 
 		memset(&fi, 0, sizeof(fi));
-		if (bf_.get_frame(&fi, &e) && fi.frame_seq != 0u &&
+		if (bf_.get_frame(&fi, &e) && frame_seq_valid(fi.frame_seq) &&
 		    (!have_last_seq_ || fi.frame_seq != last_seq_)) {
 			have_last_seq_ = true;
 			last_seq_ = fi.frame_seq;
-			if (export_frame(fi)) {
+			/* C1: the fabric latched LOG_REF_PEAK = 0 when it started
+			 * this frame and has no in-frame fallback, so every pixel
+			 * is saturated and the frame is a calibration frame, not
+			 * an image. The driver's auto_peak only latches a
+			 * non-zero FRAME_PEAK_ENV, so exactly this one frame is
+			 * affected. Drop it before it reaches the wire. */
+			if (frame_is_calibration(fi.frame_seq)) {
+				stats_.frames_calibration++;
+				log("frame %u is the LOG_REF_PEAK=0 calibration "
+				    "frame; discarded\n",
+				    fi.frame_seq);
+			} else if (export_frame(fi)) {
 				exported = true;
 			} else {
 				stats_.frames_skipped++;
@@ -1258,6 +1284,11 @@ int Daemon::run()
 	if (cfg_.start_beamformer) {
 		std::string e;
 
+		/* START arms frame 0 straight away. That frame is the C1
+		 * calibration frame whatever the RF arena holds, so an unfilled
+		 * bank 0 costs one discarded frame, not a torn export. The
+		 * cadence from here on is the sender's: one compounded frame per
+		 * RF frame ingested, never slower (ADR-0003, "Arm cadence"). */
 		if (!bf_.start(&e)) {
 			fprintf(stderr, "us_daemon: START failed: %s\n", e.c_str());
 			return 1;
@@ -1458,13 +1489,15 @@ int main(int argc, char **argv)
 
 	if (!quiet || rc != 0)
 		printf("us_daemon: %llu frames, %llu B, %llu control rx/tx, "
-		       "%llu telemetry valid, %llu ingest drops, %llu errors\n",
+		       "%llu telemetry valid, %llu ingest drops, %llu errors, "
+		       "%llu calibration discarded\n",
 		       (unsigned long long)s.frames_exported,
 		       (unsigned long long)s.bytes_exported,
 		       (unsigned long long)(s.control_rx + s.control_tx),
 		       (unsigned long long)s.telemetry_valid,
 		       (unsigned long long)s.ingest_drops,
-		       (unsigned long long)s.link_errors);
+		       (unsigned long long)s.link_errors,
+		       (unsigned long long)s.frames_calibration);
 
 	bf.stop();
 	return rc;

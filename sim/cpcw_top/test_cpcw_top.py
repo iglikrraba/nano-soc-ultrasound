@@ -14,7 +14,9 @@ holds.  Every frame compares uint8 pixels, FRAME_PEAK_ENV and FRAME_SEQ at
 additionally proves that the second frame is compressed against the first
 frame's envelope peak (the lagged LOG_REF_PEAK contract), and the single-frame
 tests arm with the model peak so the pixels and peak of one frame are directly
-comparable.
+comparable.  Both also pin the FRAME_SEQ phase: the pixels of the frame that
+just completed are in bank ``(FRAME_SEQ - 1) & 1``, never ``FRAME_SEQ & 1``
+(ADR-0003 amendment 2026-11-24).
 
 Default ``make`` runs scaled-row smoke frames (fast).  ``CPCW_TOP_SLOW=1``
 runs the full 256 x 768 frame.
@@ -74,6 +76,21 @@ RF_B = 0x0040_0000
 ACC = 0x0100_0000
 PIX_A = 0x0200_0000
 PIX_B = 0x0240_0000
+PIX_BANKS = (PIX_A, PIX_B)
+
+
+def completed_bank(frame_seq: int) -> int:
+    """Bank of record for a FRAME_SEQ read-back (ADR-0003, amendment 2026-11-24).
+
+    The sequencer increments FRAME_SEQ in FRAME_END, so after frame k the
+    register already reads k + 1 while the pixels of frame k are still in bank
+    k & 1. Software reads bank 0 for the first completed frame (FRAME_SEQ == 1)
+    and alternates from there; FRAME_SEQ == 0 means "nothing completed yet" and
+    never names a bank. Defect C2 in docs/journal/2026-11-24.md is exactly this
+    off-by-one, so the harness states the rule once, here.
+    """
+    assert frame_seq >= 1, f"FRAME_SEQ {frame_seq} does not name a bank"
+    return (frame_seq - 1) & 1
 
 ANGLE_STRIDE = 0x0007_0000       # 448 KiB per angle
 ACC_ROW = 1024
@@ -685,6 +702,11 @@ async def run_case(dut, rows: int, npw: int, angles_deg: list[float],
     rtl_peak0, seq0 = await arm_and_wait(
         rig, dut, npw, angles_deg, RF_A, PIX_A, log_ref0, rows, cycles)
     assert seq0 == 1, f"FRAME_SEQ {seq0} != 1"
+    # The frame just completed is FRAME_SEQ - 1 and lives in PIX bank
+    # (FRAME_SEQ - 1) & 1; PIX_A was programmed for it (ADR-0003 amendment
+    # 2026-11-24, C2).
+    assert PIX_BANKS[completed_bank(seq0)] == PIX_A, (
+        f"FRAME_SEQ {seq0} names bank {completed_bank(seq0)}, not PIX_A")
     assert rtl_peak0 > 0, "calibration frame produced a zero envelope peak"
     scale = rtl_peak0 / peak0_model
     assert 0.2 < scale < 5.0, (
@@ -716,6 +738,8 @@ async def run_case(dut, rows: int, npw: int, angles_deg: list[float],
         rtl1 = read_pixels(rig.mem, PIX_B, rows, cols)
         dmax1, nbad1 = compare(rtl1, display1, cols)
         assert seq1 == 2, f"FRAME_SEQ {seq1} != 2"
+        assert PIX_BANKS[completed_bank(seq1)] == PIX_B, (
+            f"FRAME_SEQ {seq1} names bank {completed_bank(seq1)}, not PIX_B")
         model_peak1 = int(res1.stats["env_peak_mag"])
         expect1 = int(round(model_peak1 * scale))
         dut._log.info("frame1: rtl_peak=%d expect=%d dmax=%d nbad=%d",

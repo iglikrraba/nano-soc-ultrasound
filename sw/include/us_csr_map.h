@@ -25,10 +25,16 @@
  *     fabric does not run a CORDIC. (ADR-0003 amendment 2026-11-19.)
  *   - LOG_REF_PEAK (0x098) is the 1-frame-lagged log reference; FRAME_PEAK_ENV
  *     (0x09C) reports the frame's peak for the driver to re-arm it.
- *   - FRAME_SEQ is the frame in PIXEL_POOL; FRAME_COUNT is the free-running count.
- *   - RF and PIXEL_POOL are double-buffered. The bank of record is
- *     (FRAME_SEQ & 1); RF_POOL/PIXEL_POOL name the bank for the next frame and
- *     are latched by the fabric at frame start (ADR-0003 amendment 2026-11-19).
+ *   - FRAME_SEQ is a *completed-frame count*, not the index of the frame in
+ *     PIXEL_POOL: the sequencer increments it in FRAME_END, so the frame whose
+ *     pixels have just landed is FRAME_SEQ - 1 and its bank is
+ *     US_BANK_OF_COMPLETED_FRAME(FRAME_SEQ). FRAME_SEQ == 0 means "no frame
+ *     completed yet" and is never a readable bank. FRAME_COUNT is the
+ *     free-running count. (ADR-0003 amendment 2026-11-24, defect C2.)
+ *   - RF and PIXEL_POOL are double-buffered. The bank for the *next* frame is
+ *     US_BANK_FROM_FRAME_SEQ(FRAME_SEQ); RF_POOL/PIXEL_POOL name it and are
+ *     latched by the fabric at frame start, so a write cannot tear a frame
+ *     already in flight (ADR-0003 amendment 2026-11-19 / 2026-11-24).
  *   - Only naturally aligned 32-bit accesses; no 64-bit registers, no read
  *     side effects. IRQ_STATUS is the only W1C register.
  *
@@ -89,16 +95,35 @@
  *   0x585000  Core1_shared  struct core1_shared, 4 KiB
  *   0x586000-0x7FFFFF       unused, inside the carve-out
  *
- * The fabric reads RF bank (FRAME_SEQ & 1) and writes PIX bank
- * (FRAME_SEQ & 1). US_CSR_RF_POOL / US_CSR_PIXEL_POOL hold the base of the
- * bank for the *next* frame: software programs them at START and flips them on
- * every FRAME_DONE. The fabric samples both registers at frame start, so the
- * bank switch is atomic with respect to a frame (ADR-0003 amendment).
+ * The fabric reads RF bank k and writes PIX bank k for frame index k, where k
+ * is the frame index, *not* the FRAME_SEQ read-back: after frame k completes
+ * FRAME_SEQ reads k + 1. US_CSR_RF_POOL / US_CSR_PIXEL_POOL therefore hold the
+ * base of the bank for the *next* frame (= US_BANK_FROM_FRAME_SEQ(FRAME_SEQ)),
+ * and software programs them before every arm. The fabric samples both
+ * registers at frame start, so the bank switch is atomic with respect to a
+ * frame (ADR-0003 amendment 2026-11-24).
  */
 #define US_POOL_PHYS_BASE       0x3F000000u      /* inside the 1 GiB DDR3      */
 #define US_POOL_SPAN            0x00800000u      /* 8 MiB                      */
 #define US_BANK_COUNT           2u
+
+/* Bank of the frame the fabric will run next: the frame index is the number of
+ * frames already completed, i.e. FRAME_SEQ itself. Use this for RF_POOL and
+ * PIXEL_POOL (and for the ingest bank the fabric is about to read). */
 #define US_BANK_FROM_FRAME_SEQ(seq) ((seq) & (US_BANK_COUNT - 1u))
+
+/* Bank of the frame that has just *completed*, i.e. the one a consumer may read
+ * out of PIXEL_POOL. FRAME_SEQ is incremented in the sequencer's FRAME_END, so
+ * it is one ahead of the frame it describes (defect C2, ADR-0003 amendment
+ * 2026-11-24). FRAME_SEQ == 0 is invalid here: no frame has ever completed. */
+#define US_BANK_OF_COMPLETED_FRAME(seq) \
+	(((seq) - 1u) & (US_BANK_COUNT - 1u))
+
+/* FRAME_SEQ sentinel values. 0 = nothing completed since reset; 1 = the first
+ * completed frame, which is compressed against LOG_REF_PEAK = 0, saturates to
+ * 255 and is a calibration frame to be discarded (defect C1). */
+#define US_FRAME_SEQ_INVALID     0u
+#define US_FRAME_SEQ_CALIBRATION 1u
 
 #define US_POOL_RF_A_OFFSET     0x00000000u
 #define US_POOL_RF_A_SIZE       0x00230000u      /* 2,293,760 B exactly        */
@@ -144,7 +169,8 @@
 #define US_CSR_IRQ_STATUS       0x00Cu  /* RW1C -- W1C, level-sensitive line   */
 #define US_CSR_IRQ_ENABLE       0x010u  /* RW                                  */
 #define US_CSR_N_PW             0x014u  /* RW, {1,3,5}                         */
-#define US_CSR_FRAME_SEQ        0x018u  /* RO, snapshot for the published frame*/
+#define US_CSR_FRAME_SEQ        0x018u  /* RO, completed-frame count; the frame
+                                         * in PIXEL_POOL is FRAME_SEQ - 1      */
 #define US_CSR_ANGLE_SEQ        0x01Cu  /* RO, angle index in flight            */
 #define US_CSR_ANGLE_TABLE      0x020u  /* RW, 5 x u32, Q1.15 rad, 0x020..0x033 */
 #define US_CSR_ANGLE_TABLE_END  0x034u  /* first byte past ANGLE_TABLE         */
