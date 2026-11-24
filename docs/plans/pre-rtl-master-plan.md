@@ -35,7 +35,7 @@
 
 ## Phase 4 — HPS-FPGA, DDR3 Pools, U-Boot, Core 1 Boot, GIC, DT & UDP Ingest
 - [x] 4.1 Double-Buffer `RF_POOL` (`RF_A/B`) and `PIXEL_POOL` (`PIX_A/B`) inside `8 MiB` `0x3F000000` carve-out with non-aliasing `mmap` selectors (`4 MiB` window or `8 MiB` window) & atomic CSR frame latching: `0x000000`/`0x230000` RF, `0x520000`/`0x550000` PIX, `0x460000` ACC; UAPI selectors `0x400000`/`0x800000`, `uapi_abi_test` passes; frame-boundary latch specified in ADR-0003 §2.1 and re-armed explicitly by the driver.
-- [ ] 4.2 Enforce `F2S_0` two 16-beat bursts/row, `F2S_2` `ACC_POOL`->`PIXEL_POOL` `BVALID` barriers, and `FRAME_DONE` IRQ only after final `PIXEL_POOL` `BVALID`.
+- [x] 4.2 Enforce `F2S_0` two 16-beat bursts/row, `F2S_2` `ACC_POOL`->`PIXEL_POOL` `BVALID` barriers, and `FRAME_DONE` IRQ only after final `PIXEL_POOL` `BVALID`. `cpcw_sequencer` drives the production DMA engines; `sim/axi3_bus` 13/13 and the `sim/cpcw_top` barrier check pass.
 - [ ] 4.3 Specify U-Boot `.rbf` + `APPLYCFG` (from OCRAM while DDR3 idle) + `FPGAPORTRST` sequence, direct `clk_100` bridges, native `altera_pll`, and `pll_locked`-gated reset.
 - [ ] 4.4 Fix Core 1 Boot Live-Fetch Race & BootROM `0x0` Remap Bug (Locked Option B: `0xFFFFFE00` U-Boot `WFE` stub + `DSB` + `CORE1_GO_MAGIC` + `SEV` + `ICIALLU; DSB; ISB`, stack strictly `< 0xFFFFFCC0`).
 - [x] 4.5 Fix Linux Device Tree Overlay: `sw/hps/driver/us_beamformer.dts` disables `sram@ffff0000`, `ocram-ecc@ffd08144` and `cpu@1` (with `maxcpus=1`), declares the `0x3F000000` 8 MiB `no-map` pool, enables EMAC1 at `0xFF702000`, and records `f2h_irq0[0..1]` as `<0 40 4>`, `<0 41 4>`; builds to a 1,127 B `.dtbo`.
@@ -75,3 +75,18 @@
 | 3.2/3.3/3.4 | lane tap gating + zero-init ring; 16-bank Hilbert line buffer with `x[n+7]` bypass; three 32-word MLAB delay RAMs per lane |
 | DSP breakdown | 64 lane + 2 array row + 2 `tx_steer` + 8 `hilbert_fir` + 1 `envelope` = 77; `frac·Δ` and `log2_lut` = 0 DSP |
 | `tx_steer` contract | 4-clock lead: the sequencer must launch `xp/z` four clocks before the `ch=0..7` group (ADR-0002 Amendment 4 §5) |
+
+## Milestone B evidence (2026-11-24)
+
+| Check | Result |
+| --- | --- |
+| real clocks | `mpuclk` 925 MHz / `mpu_periph_clk` 231.25 MHz; core1 uses `US_CORE1_CPU_HZ=925000000`, `US_CORE1_PERIPH_HZ=231250000` |
+| core1 | `core1.bin` 20,816 B, `__image_end` 0xFFFF8578 (26,248 B headroom); `make -C sw/core1/test` 566 checks |
+| rootfs | `systemd-sysv` in `PKGS`; tarball check asserts `sbin/init` and `sbin/reboot`; staged, tarball pending the container |
+| log peak | `LOG_REF_PEAK` / `FRAME_PEAK_ENV` 18-bit raw; `log2_lut(C_REF_BITS=18, C_REF_IS_RAW=true)` |
+| ROMs | 768 x 96-bit row table pre-initialised from `C_DEFAULT_GEOM`; apod LUTs zero-init and refreshed by `APOD_LOAD`; 16 M10K inferred for the LUTs, 6 for the row table |
+| sequencer | N_pw walk, two-sided watermark, 4-clock `tx` lead, `BVALID`-barriered RMW, 7-row flush, single-shot arm |
+| system sim | `sim/cpcw_top` 16x16: `N_pw=1` peaks 619/590 == model, **0 LSB max, 0/256 over 1 LSB**; `N_pw=3` peak 1125 == model, 0 LSB, barrier + flush PASS |
+| fit | 11,926 ALM (75 %), 21,524 FF (36 %), 177/270 M10K, 79/84 DSP |
+| timing | `clk_100` WNS **+0.223 ns**, TNS 0.000, WHS **+0.209 ns**, THS 0.000, Fmax 102.28 MHz |
+| regressions | `axi3_bus` 13/13, `das_lane` 9/9, `hilbert_log` 15+1, `sqrt_pipe` 6/6, `smoke` 3/3, `cpcw_top` 3/3 + `check`, pytest 106, `sw/hps/app check` PASS |

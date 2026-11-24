@@ -14,6 +14,7 @@ TOPLEVEL_LANG = vhdl
 REPO := $(abspath $(CURDIR)/../..)
 
 VHDL_SOURCES = $(REPO)/rtl/pkg/cpcw_pkg.vhd \
+               $(REPO)/rtl/pkg/cpcw_defaults_pkg.vhd \
                $(REPO)/rtl/bus/axi3_csr_slave.vhd \
                $(REPO)/rtl/csr/cpcw_csr.vhd \
                $(REPO)/rtl/bus/axi3_dma_read.vhd \

@@ -350,9 +350,10 @@ static void tracking_task(void *arg)
 		if (rc < 0)
 			continue;
 
-		/* The private timer counts at US_MPU_TIMER_HZ (400 MHz), so a
-		 * microsecond is 400 counts. Expressing the read time is what
-		 * makes the unbanked-ACC race visible instead of silent. */
+		/* The private timer counts at US_CORE1_PERIPH_HZ (231.25 MHz,
+		 * the measured mpu_periph_clk = mpuclk/4), so a microsecond is
+		 * 231.25 counts. Expressing the read time is what makes the
+		 * unbanked-ACC race visible instead of silent. */
 		res.scan_us = (t0 - t1) / (US_MPU_TIMER_HZ / 1000000u);
 		guard_us = CORE1_ACC_START_BUDGET_US +
 			   (uint32_t)s_tracker.roi.z0 * CORE1_ACC_ROW_BUDGET_US;

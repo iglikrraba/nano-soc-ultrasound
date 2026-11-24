@@ -37,6 +37,7 @@ set_global_assignment -name TOP_LEVEL_ENTITY cpcw_top
 set_global_assignment -name VHDL_INPUT_VERSION VHDL_2008
 
 set_global_assignment -name VHDL_FILE ../rtl/pkg/cpcw_pkg.vhd
+set_global_assignment -name VHDL_FILE ../rtl/pkg/cpcw_defaults_pkg.vhd
 set_global_assignment -name VHDL_FILE ../rtl/dsp/sqrt_pipe.vhd
 set_global_assignment -name VHDL_FILE ../rtl/dsp/signed_mul_pipe.vhd
 set_global_assignment -name VHDL_FILE ../rtl/dsp/tx_steer.vhd
@@ -52,9 +53,11 @@ set_global_assignment -name VHDL_FILE ../rtl/mem/row_apod_lut.vhd
 set_global_assignment -name VHDL_FILE ../rtl/mem/row_geom_table.vhd
 set_global_assignment -name VHDL_FILE ../rtl/mem/hilbert_linebuf.vhd
 set_global_assignment -name VHDL_FILE ../rtl/bus/axi3_csr_slave.vhd
-set_global_assignment -name VHDL_FILE ../rtl/bus/axi3_read_engine.vhd
-set_global_assignment -name VHDL_FILE ../rtl/bus/axi3_write_engine.vhd
+set_global_assignment -name VHDL_FILE ../rtl/bus/axi3_dma_read.vhd
+set_global_assignment -name VHDL_FILE ../rtl/bus/axi3_dma_write.vhd
+set_global_assignment -name VHDL_FILE ../rtl/ctrl/cpcw_sequencer.vhd
 set_global_assignment -name VHDL_FILE ../rtl/csr/cpcw_csr.vhd
+set_global_assignment -name VHDL_FILE ../rtl/top/cpcw_core.vhd
 set_global_assignment -name VHDL_FILE ../rtl/top/cpcw_top.vhd
 
 # The .qip compiles the system and its submodules into library "hps_subsys".

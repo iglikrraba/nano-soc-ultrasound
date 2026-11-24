@@ -684,3 +684,58 @@ the two cannot drift.
     Software must write the previous frame's `FRAME_PEAK_ENV` before releasing the next
     frame; leaving `LOG_REF_PEAK = 0` falls back to the in-frame peak and is a debug
     mode, not the production path.
+
+## Milestone B implementation (2026-11-24)
+
+The pre-RTL skeleton's stubs are gone. `rtl/ctrl/cpcw_sequencer.vhd` owns the
+frame: `F2S_0` starts one 448 KiB angle slice, the reader's two-sided watermark
+gates row launch, `row_geom_table` supplies `z`, `inv_z`, `row_min` and
+`row_max`, and `row_apod_lut` is refreshed at row rate with
+`hann[i] * row_gain >> 15`. `xp`/`z` lead the `ch=0..7` group by four clocks
+(`xp_tx` selects the next pixel during beats 4..7), matching `tx_steer`.
+
+The accumulator path is a genuine read-modify-write: `F2S_1` reads one 1 KiB
+row (128 x 64-bit beats) into a 128 x 64-bit row buffer, the DAS pixel
+`>> 2` is added, and `F2S_2` writes the row back. Every write waits for its
+final `BRESP` before the next angle's read is issued. The final angle instead
+adds into the line buffer, runs the centred 15-tap Hilbert, the envelope and
+the `log2` LUT, and writes 256 B pixel rows. Seven zero input rows (768..774)
+flush the last seven output rows; `FRAME_DONE` is registered from the final
+pixel `BRESP`.
+
+`row_geom_table` is 768 x 96 bit: the ratified 80-bit word plus a 16-bit Q1.15
+row `z_gain` in `[95:80]`, which is what lets the row window be expanded in 64
+clocks with one multiplier. `cpcw_defaults_pkg` is generated from
+`host/ref_fixed.py` for the exact 0.300 mm L11-5v geometry (128-element
+lateral ROM, 256-point Q9.6 grid, 768 row words). The row table is
+pre-initialised from `C_DEFAULT_GEOM` — a constant aggregate, which Quartus
+folds into the M10K init pattern; the per-lane apodisation LUTs are not
+pre-initialised (a function-valued initialiser does not fold and costs 16
+register files instead of 16 M10K) because `APOD_LOAD` writes all 64 entries
+before every row. Both write ports still accept the CSR values, and a write to
+the `0x100..0x15C` debug block switches the lane geometry back to the static
+CSR values for PICMUS/cocotb.
+
+`LOG_REF_PEAK`/`FRAME_PEAK_ENV` are 18-bit raw envelope peaks and
+`log2_lut` runs `C_REF_BITS => 18, C_REF_IS_RAW => true`.
+
+Four datapath details are load-bearing for exact pixel parity:
+
+- `ch_pitch` is an 8-entry table (`ch_pitch_tbl(i) = i * pitch_q6`) rewritten
+  one slot per clock by a free-running index, not a combinational multiply.
+  With the multiply in series (`pitch_r -> ch*pitch -> x_first + ch*pitch ->
+  xp - x_e -> dx_0`) the lane setup path measured 10.899 ns
+  (WNS -1.183 ns); as a table the DAS path is only an 8:1 mux plus one adder.
+  The product still costs one DSP block. Latency is unchanged, so the
+  4-clock `tx` lead and `C_PIPE_LAT` are untouched.
+- `das_array` pulses `ch_last_raw` on `row_start` as well as on `ch = 7`.
+  `row_start` re-aligns the channel phase, so the group in flight would
+  otherwise never reach `adder_tree16` with a marker and its stale idle sum
+  would double column 0 (+26 LSB on every row).
+- the sequencer's presentation window `mask_cnt` saturates at 40 instead of
+  wrapping in 6 bits; a wrap re-opened the window mid-row, dropped columns
+  3..7 and 11..15, shifted 8..10 to 3..5 and captured trailing `pcol = 0`
+  pixels.
+- `axi3_dma_read`'s beat counters are 8 bits, not 6. One 1 KiB accumulator
+  row is 128 beats, and a 6-bit `to_unsigned(C_ROW_BEATS, 6)` truncated 128 to
+  0, so `done` never asserted and `ACC_RD` deadlocked for N_pw > 1.

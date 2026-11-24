@@ -34,8 +34,8 @@
 --   0x064 SCRATCH          RW   liveness / read-write probe
 --   0x068..0x06F RESERVED  RO   read 0
 --   0x070 ANGLE_COS_SIN    RW   10 x i32 Q2.21, interleaved (cos,sin) per angle
---   0x098 LOG_REF_PEAK     RW   Q3.12 log2 reference, one frame lagged
---   0x09C FRAME_PEAK_ENV   RO   envelope peak of the last frame
+--   0x098 LOG_REF_PEAK     RW   raw Q0 envelope peak, 18-bit, one frame lagged
+--   0x09C FRAME_PEAK_ENV   RO   envelope peak of the last frame (18-bit)
 --
 -- STATUS is read-only; its sticky bits (TABLE_LOADED, ACC_IN_DDR, ERR_BVALID)
 -- are cleared by CONTROL.SOFT_RESET, never by a write to STATUS. IRQ_STATUS is
@@ -61,6 +61,7 @@ use ieee.numeric_std.all;
 
 library work;
 use work.cpcw_pkg.all;
+use work.cpcw_defaults_pkg.all;
 
 entity cpcw_csr is
     port (
@@ -111,6 +112,9 @@ entity cpcw_csr is
         n_pw        : out unsigned(2 downto 0);
         gain_shift  : out unsigned(4 downto 0);
         debug_x2    : out std_logic;
+        rf_pool     : out unsigned(31 downto 0);
+        acc_pool    : out unsigned(31 downto 0);
+        pix_pool    : out unsigned(31 downto 0);
         xp_q6       : out t_x_q6;
         z_q6        : out t_z_q6;
         pitch_q6    : out t_x_q6;
@@ -120,7 +124,11 @@ entity cpcw_csr is
         cos_q21     : out signed(23 downto 0);
         sin_q21     : out signed(23 downto 0);
         x_first     : out t_x_arr;
-        log_ref     : out unsigned(15 downto 0);
+        log_ref     : out unsigned(17 downto 0);
+        -- Angle whose Q2.21 cos/sin pair the delay engine is using. The
+        -- sequencer owns it; the default keeps a static single-angle test
+        -- (and every pre-sequencer harness) on angle 0.
+        angle_sel   : in  unsigned(2 downto 0) := (others => '0');
         row_index   : out unsigned(C_ROW_DEPTH_AW-1 downto 0);
         col_index   : out unsigned(7 downto 0);
 
@@ -159,6 +167,12 @@ entity cpcw_csr is
         frame_peak  : in  unsigned(17 downto 0);
         frame_done  : in  std_logic;
         frame_seq   : in  unsigned(15 downto 0);
+        angle_seq   : in  unsigned(2 downto 0) := (others => '0');
+        seq_busy    : in  std_logic := '0';
+
+        -- '1' after any write in the 0x100+ debug block; lets the core replace
+        -- the reset geometry with the static PICMUS/cocotb override.
+        debug_override : out std_logic;
 
         -- Level-sensitive interrupt sources (W1C is the clear path).
         -- irq0 is f2h_irq0[0] -> GIC 72 -> CPU1, irq1 is f2h_irq0[1] ->
@@ -235,6 +249,7 @@ architecture rtl of cpcw_csr is
     signal gain_r        : std_logic_vector(4 downto 0) := (others => '0');
     signal log_mode_r    : std_logic := '0';
     signal start_r       : std_logic := '0';
+    signal dbg_ovr       : std_logic := '0';
 
     type t_u32_arr5  is array (0 to 4) of std_logic_vector(31 downto 0);
     type t_u32_arr10 is array (0 to 9) of std_logic_vector(31 downto 0);
@@ -248,7 +263,7 @@ architecture rtl of cpcw_csr is
     signal frame_cnt   : std_logic_vector(31 downto 0) := (others => '0');
     signal drop_r      : std_logic_vector(31 downto 0) := (others => '0');
     signal scratch_r   : std_logic_vector(31 downto 0) := (others => '0');
-    signal logref_r    : std_logic_vector(15 downto 0) := (others => '0');
+    signal logref_r    : std_logic_vector(17 downto 0) := (others => '0');
 
     -- Provisional Phase-0 debug block (0x100..0x1AF)
     signal xp_r    : std_logic_vector(15 downto 0) := (others => '0');
@@ -260,7 +275,7 @@ architecture rtl of cpcw_csr is
     signal row_r   : std_logic_vector(9 downto 0) := (others => '0');
     signal col_r   : std_logic_vector(7 downto 0) := (others => '0');
 
-    signal xf : t_x_arr := (others => (others => '0'));
+    signal xf : t_x_arr := C_DEFAULT_X_FIRST;
 
     signal apod_wr_r : std_logic_vector(31 downto 0) := (others => '0');
     signal apod_d_r  : std_logic_vector(15 downto 0) := (others => '0');
@@ -334,6 +349,7 @@ begin
                 gain_r        <= (others => '0');
                 log_mode_r    <= '0';
                 start_r       <= '0';
+                dbg_ovr       <= '0';
                 angle_tbl     <= (others => (others => '0'));
                 cos_sin       <= (others => (others => '0'));
                 rf_pool_r     <= (others => '0');
@@ -345,13 +361,13 @@ begin
                 logref_r      <= (others => '0');
                 xp_r          <= (others => '0');
                 z_r           <= (others => '0');
-                pitch_r       <= (others => '0');
-                fnum_r        <= (others => '0');
+                pitch_r       <= std_logic_vector(C_DEFAULT_PITCH_Q6);
+                fnum_r        <= std_logic_vector(C_DEFAULT_TWO_FNUM);
                 invz_r        <= (others => '0');
                 tx_r          <= (others => '0');
                 row_r         <= (others => '0');
                 col_r         <= (others => '0');
-                xf            <= (others => (others => '0'));
+                xf            <= C_DEFAULT_X_FIRST;
                 apod_wr_r     <= (others => '0');
                 apod_d_r      <= (others => '0');
                 grow_r        <= (others => '0');
@@ -373,6 +389,9 @@ begin
                 start_r <= '0';
 
                 if we = '1' then
+                    if addr_i >= 16#100# and addr_i <= 16#15C# then
+                        dbg_ovr <= '1';
+                    end if;
                     case addr_i is
                         ---------------------------------------------------------
                         -- Ratified UAPI (sw/include/us_csr_map.h)
@@ -424,8 +443,8 @@ begin
                         when 16#064# =>
                             scratch_r <= merge_strb(scratch_r, wdata, strb);
                         when 16#098# =>
-                            logref_r <= (logref_r and not m(15 downto 0)) or
-                                        (wdata(15 downto 0) and m(15 downto 0));
+                            logref_r <= (logref_r and not m(17 downto 0)) or
+                                        (wdata(17 downto 0) and m(17 downto 0));
                         ---------------------------------------------------------
                         -- Provisional Phase-0 debug block
                         ---------------------------------------------------------
@@ -486,6 +505,7 @@ begin
                     irq_enable_r  <= (others => '0');
                     frame_cnt     <= (others => '0');
                     start_r       <= '0';
+                    dbg_ovr       <= '0';
                 end if;
 
                 -- 3. Sticky events / interrupt sources, after the W1C clear.
@@ -522,14 +542,14 @@ begin
             when 16#000# => v := C_VERSION;
             when 16#004# => v := std_logic_vector(resize(unsigned(ctrl_r), 32));
             when 16#008# =>
-                v(0) := f2s0_busy or f2s1_busy or f2s2_busy;         -- BUSY
-                v(1) := not (f2s0_busy or f2s1_busy or f2s2_busy);   -- IDLE
+                v(0) := f2s0_busy or f2s1_busy or f2s2_busy or seq_busy;  -- BUSY
+                v(1) := not (f2s0_busy or f2s1_busy or f2s2_busy or seq_busy);
                 v(4 downto 2) := status_sticky;
             when 16#00C# => v := std_logic_vector(resize(unsigned(irq_status_r), 32));
             when 16#010# => v := std_logic_vector(resize(unsigned(irq_enable_r), 32));
             when 16#014# => v := std_logic_vector(resize(unsigned(npw_r), 32));
             when 16#018# => v := std_logic_vector(resize(frame_seq, 32));
-            when 16#01C# => v := (others => '0');    -- ANGLE_SEQ: sequencer-owned
+            when 16#01C# => v := std_logic_vector(resize(angle_seq, 32));
             when 16#038# => v := std_logic_vector(resize(unsigned(gain_r), 32));
             when 16#03C# => v := (0 => log_mode_r, others => '0');
             when 16#040# => v := std_logic_vector(to_unsigned(C_LATERAL, 32));
@@ -599,11 +619,15 @@ begin
     n_pw       <= unsigned(npw_r);
     gain_shift <= unsigned(gain_r);
     debug_x2   <= log_mode_r;
+    debug_override <= dbg_ovr;
+    rf_pool    <= unsigned(rf_pool_r);
+    acc_pool   <= unsigned(acc_pool_r);
+    pix_pool   <= unsigned(pix_pool_r);
 
-    -- The delay engine uses angle 0's Q2.21 pair; the rest of the table is
-    -- programmed for the sequencer's per-angle walk (Milestone B).
-    cos_q21 <= signed(cos_sin(0)(23 downto 0));
-    sin_q21 <= signed(cos_sin(1)(23 downto 0));
+    -- The delay engine uses the angle the sequencer selects; the rest of the
+    -- table is programmed for the per-angle walk.
+    cos_q21 <= signed(cos_sin(2 * to_integer(angle_sel))(23 downto 0));
+    sin_q21 <= signed(cos_sin(2 * to_integer(angle_sel) + 1)(23 downto 0));
 
     log_ref <= unsigned(logref_r);
 

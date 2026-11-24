@@ -10,10 +10,14 @@
 --   [50:34] row_min   UQ12.6 first active tap of the row
 --   [67:51] row_max   UQ12.6 last active tap of the row
 --   [79:68] spare / tx_delay_offset low 12 bits
+--   [95:80] row_gain  Q1.15 aperture normaliser for the row
 --
--- 768 x 80 bit = 61,440 bit. That is six M10K (Quartz maps a 768 x 40 array to
--- three 256 x 40 blocks, and the word is two of those), not the four an
--- "80 bit" estimate suggests; the fit report is the authority.
+-- 768 x 96 bit = 73,728 bit. That is eight M10K (a 768 x 48 array is four
+-- 256 x 48 blocks; the word is two of those), not the six an 80-bit estimate
+-- suggests; the fit report is the authority. The table is pre-initialised
+-- from cpcw_defaults_pkg for the tue-carotid probe so the driver can arm a
+-- frame without writing 768 rows first; a CSR write to GEOM_ROW/SEL/DATA
+-- overrides any entry (PICMUS or a cocotb fixture).
 --
 -- row_min/row_max are the active-tap extremes that drive the two-sided
 -- watermark floor(row_max)+1 <= write_k <= floor(row_min)+511 (Plan 3.1). The
@@ -25,6 +29,7 @@ use ieee.numeric_std.all;
 
 library work;
 use work.cpcw_pkg.all;
+use work.cpcw_defaults_pkg.all;
 
 entity row_geom_table is
     port (
@@ -47,31 +52,37 @@ end entity row_geom_table;
 
 architecture rtl of row_geom_table is
 
-    constant C_DEPTH : natural := 2 ** C_ROW_DEPTH_LOG2;   -- 1024 (768 used)
+    constant C_DEPTH : natural := C_ROW_DEPTH;              -- 768 rows, no alias headroom
 
-    type t_mem is array (0 to C_DEPTH-1) of t_geom;
-
-    signal mem : t_mem := (others => (others => '0'));
+    signal mem : t_geom_mem := C_DEFAULT_GEOM;
     attribute ramstyle : string;
     attribute ramstyle of mem : signal is "M10K";
 
     signal rd_q : t_geom := (others => '0');
-    signal wr_word : t_geom;
+    signal wr_stage : t_geom := (others => '0');
 
 begin
 
-    -- Chunk merge: byte/word-enable write into the 80-bit row, one 32-bit
-    -- chunk at a time. Fields never straddle a chunk boundary.
-    wr_word <= wr_data & mem(to_integer(wr_row))(79 downto 32)          when wr_sel = 0 else
-               mem(to_integer(wr_row))(79 downto 64) & wr_data &
-                   mem(to_integer(wr_row))(31 downto 0)                 when wr_sel = 1 else
-               wr_data(15 downto 0) & mem(to_integer(wr_row))(63 downto 0);
-
+    -- Chunk merge into a staging word, committed as one 96-bit write on
+    -- sel=3.  There is deliberately no read-modify-write of `mem`: a
+    -- combinational read of the same array on the write path makes Quartus
+    -- split the table into one 1-bit RAM per bit (96 M10Ks and a large ALUT
+    -- mux tree).  Software writes the four chunks in order, as the UAPI does.
     process (clk)
     begin
         if rising_edge(clk) then
-            if wr_en = '1' then
-                mem(to_integer(wr_row)) <= wr_word;
+            if wr_en = '1' and to_integer(wr_row) < C_DEPTH then
+                case wr_sel is
+                    when "00" =>
+                        wr_stage(31 downto 0) <= wr_data;
+                    when "01" =>
+                        wr_stage(63 downto 32) <= wr_data;
+                    when "10" =>
+                        wr_stage(79 downto 64) <= wr_data(15 downto 0);
+                    when others =>
+                        mem(to_integer(wr_row)) <= wr_data(15 downto 0) &
+                                                   wr_stage(79 downto 0);
+                end case;
             end if;
             rd_q <= mem(to_integer(rd_row));
         end if;

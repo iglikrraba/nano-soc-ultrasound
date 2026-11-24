@@ -1,0 +1,771 @@
+"""End-to-end CPWC frame tests against host/ref_fixed.py.
+
+Two BFMs drive the production core:
+
+* ``Lwh2fMasterBFM``  - the CSR window (32-bit AXI3, out-of-order AW/W);
+* ``Axi3SlaveBFM`` x3 - random-latency SDRAM behind F2S_0/1/2, sharing one
+  sparse byte memory so an ACC_POOL write by F2S_2 is visible to the F2S_1
+  reader.
+
+The model is ``host/ref_fixed.py`` on the same 256-column lateral grid and the
+same first R rows of the tue-carotid geometry that the fabric's reset ROM
+holds.  Every frame compares uint8 pixels, FRAME_PEAK_ENV and FRAME_SEQ at
+0 LSB (the harness fails on any pixel more than 1 LSB out); the 2-frame test
+additionally proves that the second frame is compressed against the first
+frame's envelope peak (the lagged LOG_REF_PEAK contract), and the single-frame
+tests arm with the model peak so the pixels and peak of one frame are directly
+comparable.
+
+Default ``make`` runs scaled-row smoke frames (fast).  ``CPCW_TOP_SLOW=1``
+runs the full 256 x 768 frame.
+"""
+
+from __future__ import annotations
+
+import os
+import random
+
+import cocotb
+import numpy as np
+from cocotb.clock import Clock
+from cocotb.triggers import RisingEdge, Timer
+from cocotb.utils import get_sim_time
+
+from host import ref_fixed as fx
+from host.dataset import Dataset
+from host import ref_fp64 as fp
+
+CLK_PERIOD_NS = 10
+
+# CSR offsets (sw/include/us_csr_map.h, ADR-0003)
+CSR_VERSION = 0x000
+CSR_CTRL = 0x004
+CSR_STATUS = 0x008
+CSR_IRQ_STATUS = 0x00C
+CSR_IRQ_ENABLE = 0x010
+CSR_N_PW = 0x014
+CSR_FRAME_SEQ = 0x018
+CSR_ANGLE_SEQ = 0x01C
+CSR_ANGLE_TABLE = 0x020
+CSR_GAIN = 0x038
+CSR_LOG_MODE = 0x03C
+CSR_LATERAL = 0x040
+CSR_DEPTH = 0x044
+CSR_ELEMENTS = 0x048
+CSR_SAMPLES = 0x04C
+CSR_RF_POOL = 0x050
+CSR_ACC_POOL = 0x054
+CSR_PIXEL_POOL = 0x058
+CSR_FRAME_COUNT = 0x05C
+CSR_SCRATCH = 0x064
+CSR_ANGLE_COS_SIN = 0x070
+CSR_LOG_REF = 0x098
+CSR_FRAME_PEAK = 0x09C
+CSR_GEOM_ROW = 0x168
+CSR_GEOM_SEL = 0x16C
+CSR_GEOM_DATA = 0x170
+CSR_GEOM_WE = 0x174
+
+CTRL_ARM = 0x0000_000D          # ENABLE | IRQ_GLOBAL_EN | SINGLE_SHOT
+
+# Pool addresses used by the fixture (arbitrary, 8-byte aligned, distinct).
+RF_A = 0x0010_0000
+RF_B = 0x0040_0000
+ACC = 0x0100_0000
+PIX_A = 0x0200_0000
+PIX_B = 0x0240_0000
+
+ANGLE_STRIDE = 0x0007_0000       # 448 KiB per angle
+ACC_ROW = 1024
+PIX_ROW = 256
+
+# --------------------------------------------------------------------- bus
+BUS_NAMES = (
+    "awid", "awaddr", "awlen", "awsize", "awburst", "awlock", "awcache",
+    "awprot", "awvalid", "awready",
+    "wid", "wdata", "wstrb", "wlast", "wvalid", "wready",
+    "bid", "bresp", "bvalid", "bready",
+    "arid", "araddr", "arlen", "arsize", "arburst", "arlock", "arcache",
+    "arprot", "arvalid", "arready",
+    "rid", "rdata", "rresp", "rlast", "rvalid", "rready",
+)
+
+
+class Bus:
+    def __init__(self, dut, prefix: str):
+        self.clk = dut.clk
+        missing = object()
+        for name in BUS_NAMES:
+            handle = getattr(dut, prefix + name, missing)
+            if handle is not missing:
+                setattr(self, name, handle)
+
+    async def cycle(self) -> None:
+        await RisingEdge(self.clk)
+        await Timer(1, unit="ns")
+
+
+def now_ns() -> int:
+    return int(get_sim_time(unit="ns"))
+
+
+class Lwh2fMasterBFM:
+    """AXI3 master for the 32-bit LWH2F CSR slave."""
+
+    def __init__(self, dut, seed: int = 0, p_ready: float = 1.0):
+        self.bus = Bus(dut, "csr_")
+        self.rng = random.Random(seed)
+        self.p_ready = p_ready
+
+    async def _drive_aw(self, addr: int, ident: int) -> None:
+        bus = self.bus
+        bus.awid.value = ident
+        bus.awaddr.value = addr
+        bus.awlen.value = 0
+        bus.awsize.value = 2
+        bus.awburst.value = 1
+        bus.awlock.value = 0
+        bus.awcache.value = 0xF
+        bus.awprot.value = 0
+        bus.awvalid.value = 1
+        while True:
+            ready = int(bus.awready.value)
+            await bus.cycle()
+            if ready:
+                break
+        bus.awvalid.value = 0
+
+    async def _drive_w(self, data: int, strb: int, ident: int) -> None:
+        bus = self.bus
+        bus.wid.value = ident
+        bus.wdata.value = data
+        bus.wstrb.value = strb
+        bus.wlast.value = 1
+        bus.wvalid.value = 1
+        while True:
+            ready = int(bus.wready.value)
+            await bus.cycle()
+            if ready:
+                break
+        bus.wvalid.value = 0
+
+    async def write(self, addr: int, data: int, strb: int = 0xF,
+                    ident: int = 0) -> None:
+        aw = cocotb.start_soon(self._drive_aw(addr, ident))
+        w = cocotb.start_soon(self._drive_w(data, strb, ident))
+        await aw
+        await w
+        bus = self.bus
+        await bus.cycle()
+        for _ in range(400):
+            bvalid = int(bus.bvalid.value)
+            bresp = int(bus.bresp.value)
+            bready = 1 if self.rng.random() < self.p_ready else 0
+            bus.bready.value = bready
+            await bus.cycle()
+            if bvalid and bready:
+                bus.bready.value = 0
+                assert bresp == 0, f"BRESP {bresp} for write {addr:#x}"
+                return
+        raise AssertionError(f"timeout waiting for B of {addr:#x}")
+
+    async def read(self, addr: int, ident: int = 0) -> int:
+        bus = self.bus
+        await bus.cycle()
+        bus.arid.value = ident
+        bus.araddr.value = addr
+        bus.arlen.value = 0
+        bus.arsize.value = 2
+        bus.arburst.value = 1
+        bus.arlock.value = 0
+        bus.arcache.value = 0xF
+        bus.arprot.value = 0
+        bus.arvalid.value = 1
+        while True:
+            ready = int(bus.arready.value)
+            await bus.cycle()
+            if ready:
+                break
+        bus.arvalid.value = 0
+        for _ in range(400):
+            rvalid = int(bus.rvalid.value)
+            rdata = int(bus.rdata.value)
+            rresp = int(bus.rresp.value)
+            rlast = int(bus.rlast.value)
+            rready = 1 if self.rng.random() < self.p_ready else 0
+            bus.rready.value = rready
+            await bus.cycle()
+            if rvalid and rready:
+                bus.rready.value = 0
+                assert rresp == 0, f"RRESP {rresp} for read {addr:#x}"
+                assert rlast == 1, f"RLAST low on {addr:#x}"
+                return rdata
+        raise AssertionError(f"timeout waiting for R of {addr:#x}")
+
+
+class Axi3SlaveBFM:
+    """Random-latency AXI3 slave with a shared sparse byte memory."""
+
+    def __init__(self, dut, prefix: str, mem: dict, seed: int = 0,
+                 p_ready: float = 0.65, max_b_delay: int = 4,
+                 max_r_delay: int = 3, read_channel: bool = True,
+                 write_channel: bool = True):
+        self.dut = dut
+        self.bus = Bus(dut, prefix)
+        self.prefix = prefix
+        self.mem = mem
+        self.rng = random.Random(seed)
+        self.p_ready = p_ready
+        self.max_b_delay = max_b_delay
+        self.max_r_delay = max_r_delay
+        self.read_channel = read_channel
+        self.write_channel = write_channel
+        self.events: list[dict] = []
+        self.errors: list[str] = []
+        self.aw_desc = None
+        self.w_beats = []
+        self.b_pending = False
+        self.b_delay = 0
+        self.b_addr = 0
+        self.ar_desc = None
+        self.r_delay = 0
+        self.r_beat = 0
+        self._tasks = []
+
+    def mem_byte(self, addr: int) -> int:
+        return self.mem.get(addr & 0xFFFFFFFF, 0)
+
+    def write_byte(self, addr: int, value: int) -> None:
+        self.mem[addr & 0xFFFFFFFF] = value & 0xFF
+
+    def read_word(self, addr: int, nbytes: int = 8) -> int:
+        return int.from_bytes(bytes(self.mem_byte(addr + i) for i in range(nbytes)),
+                              "little")
+
+    def log(self, kind: str, **fields) -> None:
+        self.events.append({"kind": kind, "t": now_ns(), **fields})
+
+    def fail(self, msg: str) -> None:
+        self.errors.append(msg)
+
+    def assert_ok(self) -> None:
+        assert not self.errors, "AXI3 BFM errors:\n  " + "\n  ".join(self.errors[:12])
+
+    async def _aw_chan(self) -> None:
+        bus = self.bus
+        bus.awready.value = 0
+        await bus.cycle()
+        prev_valid = 0
+        prev_ready = 0
+        cur = None
+        held = None
+        while True:
+            if prev_valid and prev_ready:
+                if self.aw_desc is not None:
+                    self.fail(f"AW {cur['addr']:#x} with a burst in flight")
+                self.aw_desc = cur
+                self._check_aw(cur)
+                self.log("AW", addr=cur["addr"], length=cur["len"])
+                self._maybe_complete_burst()
+                held = None
+            elif prev_valid:
+                if held is None:
+                    held = cur
+                elif cur != held:
+                    self.fail(f"AW payload changed at {cur['addr']:#x}")
+            ready = 1 if self.rng.random() < self.p_ready else 0
+            bus.awready.value = ready
+            prev_valid = int(bus.awvalid.value)
+            prev_ready = ready
+            if prev_valid:
+                cur = {"addr": int(bus.awaddr.value), "len": int(bus.awlen.value),
+                       "size": int(bus.awsize.value),
+                       "burst": int(bus.awburst.value),
+                       "id": int(bus.awid.value)}
+            await bus.cycle()
+
+    def _check_aw(self, cur: dict) -> None:
+        if cur["len"] > 15:
+            self.fail(f"AWLEN {cur['len']} > 15")
+        if cur["size"] != 3:
+            self.fail(f"AWSIZE {cur['size']} != 3")
+        if cur["burst"] != 1:
+            self.fail(f"AWBURST {cur['burst']} != INCR")
+        if cur["addr"] & 7:
+            self.fail(f"AWADDR {cur['addr']:#x} not 8-byte aligned")
+        span = (cur["len"] + 1) * 8
+        if (cur["addr"] & 0xFFF) + span > 0x1000:
+            self.fail(f"AW {cur['addr']:#x}+{span} crosses 4 KB")
+
+    async def _w_chan(self) -> None:
+        bus = self.bus
+        bus.wready.value = 0
+        await bus.cycle()
+        prev_valid = 0
+        prev_ready = 0
+        cur = None
+        while True:
+            if prev_valid and prev_ready:
+                self.w_beats.append(cur)
+                if cur["last"]:
+                    self.log("WLAST")
+                self._maybe_complete_burst()
+            ready = 1 if self.rng.random() < self.p_ready else 0
+            bus.wready.value = ready
+            prev_valid = int(bus.wvalid.value)
+            prev_ready = ready
+            if prev_valid:
+                cur = {"data": int(bus.wdata.value), "strb": int(bus.wstrb.value),
+                       "last": int(bus.wlast.value), "id": int(bus.wid.value)}
+            await bus.cycle()
+
+    def _maybe_complete_burst(self) -> None:
+        if self.aw_desc is None or not self.w_beats:
+            return
+        if not self.w_beats[-1]["last"] or self.b_pending:
+            return
+        desc = self.aw_desc
+        beats = desc["len"] + 1
+        if len(self.w_beats) != beats:
+            self.fail(f"{desc['addr']:#x}: {len(self.w_beats)} beats for LEN={desc['len']}")
+        for i, beat in enumerate(self.w_beats):
+            addr = desc["addr"] + 8 * i
+            for byte in range(8):
+                if (beat["strb"] >> byte) & 1:
+                    self.write_byte(addr + byte, beat["data"] >> (8 * byte))
+        self.b_addr = desc["addr"]
+        self.b_pending = True
+        self.b_delay = self.rng.randint(0, self.max_b_delay)
+        self.w_beats = []
+
+    async def _b_chan(self) -> None:
+        bus = self.bus
+        bus.bvalid.value = 0
+        bus.bid.value = 0
+        bus.bresp.value = 0
+        await bus.cycle()
+        bvalid = 0
+        prev_bready = 0
+        while True:
+            if bvalid and prev_bready:
+                bus.bvalid.value = 0
+                bvalid = 0
+                self.log("B", addr=self.b_addr)
+                self.b_pending = False
+                self.aw_desc = None
+            if not bvalid and self.b_pending:
+                if self.b_delay > 0:
+                    self.b_delay -= 1
+                else:
+                    bus.bid.value = self.aw_desc["id"]
+                    bus.bresp.value = 0
+                    bus.bvalid.value = 1
+                    bvalid = 1
+                    self.log("BVALID", addr=self.b_addr)
+            prev_bready = int(bus.bready.value)
+            await bus.cycle()
+
+    async def _ar_chan(self) -> None:
+        bus = self.bus
+        bus.arready.value = 0
+        await bus.cycle()
+        prev_valid = 0
+        prev_ready = 0
+        cur = None
+        held = None
+        while True:
+            if prev_valid and prev_ready:
+                if self.ar_desc is not None:
+                    self.fail(f"AR {cur['addr']:#x} with a read in flight")
+                self.ar_desc = cur
+                self._check_ar(cur)
+                self.r_delay = self.rng.randint(0, self.max_r_delay)
+                self.r_beat = 0
+                self.log("AR", addr=cur["addr"], length=cur["len"])
+                held = None
+            elif prev_valid:
+                if held is None:
+                    held = cur
+                elif cur != held:
+                    self.fail(f"AR payload changed at {cur['addr']:#x}")
+            ready = 0 if self.ar_desc is not None else (
+                1 if self.rng.random() < self.p_ready else 0)
+            bus.arready.value = ready
+            prev_valid = int(bus.arvalid.value)
+            prev_ready = ready
+            if prev_valid:
+                cur = {"addr": int(bus.araddr.value), "len": int(bus.arlen.value),
+                       "size": int(bus.arsize.value),
+                       "burst": int(bus.arburst.value),
+                       "id": int(bus.arid.value)}
+            await bus.cycle()
+
+    def _check_ar(self, cur: dict) -> None:
+        if cur["len"] > 15:
+            self.fail(f"ARLEN {cur['len']} > 15")
+        if cur["size"] != 3:
+            self.fail(f"ARSIZE {cur['size']} != 3")
+        if cur["burst"] != 1:
+            self.fail(f"ARBURST {cur['burst']} != INCR")
+        if cur["addr"] & 7:
+            self.fail(f"ARADDR {cur['addr']:#x} not 8-byte aligned")
+        span = (cur["len"] + 1) * 8
+        if (cur["addr"] & 0xFFF) + span > 0x1000:
+            self.fail(f"AR {cur['addr']:#x}+{span} crosses 4 KB")
+
+    async def _r_chan(self) -> None:
+        bus = self.bus
+        bus.rdata.value = 0
+        bus.rlast.value = 0
+        bus.rresp.value = 0
+        bus.rvalid.value = 0
+        await bus.cycle()
+        rvalid = 0
+        prev_rready = 0
+        gap = 0
+        while True:
+            if rvalid and prev_rready:
+                self.r_beat += 1
+                rvalid = 0
+                bus.rvalid.value = 0
+                if self.r_beat >= self.ar_desc["len"] + 1:
+                    self.log("RLAST")
+                    self.ar_desc = None
+                    gap = 0
+                else:
+                    gap = self.rng.choice([0, 0, 0, 1, 1, 2])
+            if not rvalid and self.ar_desc is not None:
+                if self.r_delay > 0:
+                    self.r_delay -= 1
+                elif gap > 0:
+                    gap -= 1
+                else:
+                    addr = self.ar_desc["addr"] + 8 * self.r_beat
+                    bus.rid.value = self.ar_desc["id"]
+                    bus.rdata.value = self.read_word(addr, 8)
+                    bus.rlast.value = 1 if self.r_beat == self.ar_desc["len"] else 0
+                    bus.rresp.value = 0
+                    bus.rvalid.value = 1
+                    rvalid = 1
+            prev_rready = int(bus.rready.value)
+            await bus.cycle()
+
+    def start(self) -> None:
+        if self.write_channel:
+            self._tasks.append(cocotb.start_soon(self._aw_chan()))
+            self._tasks.append(cocotb.start_soon(self._w_chan()))
+            self._tasks.append(cocotb.start_soon(self._b_chan()))
+        if self.read_channel:
+            self._tasks.append(cocotb.start_soon(self._ar_chan()))
+            self._tasks.append(cocotb.start_soon(self._r_chan()))
+
+    def stop(self) -> None:
+        for t in self._tasks:
+            t.cancel()
+        self._tasks = []
+
+
+class Rig:
+    def __init__(self, dut, seed: int = 1):
+        self.dut = dut
+        self.mem: dict[int, int] = {}
+        self.csr = Lwh2fMasterBFM(dut, seed=seed, p_ready=1.0)
+        self.rd0 = Axi3SlaveBFM(dut, "f2s_0_", self.mem, seed=seed + 1,
+                                write_channel=False)
+        self.rd1 = Axi3SlaveBFM(dut, "f2s_1_", self.mem, seed=seed + 2,
+                                p_ready=0.75, write_channel=False)
+        self.rd2 = Axi3SlaveBFM(dut, "f2s_2_", self.mem, seed=seed + 3,
+                                read_channel=False)
+        self.clock = None
+
+    async def start(self) -> None:
+        self.clock = Clock(self.dut.clk, CLK_PERIOD_NS, unit="ns")
+        cocotb.start_soon(self.clock.start())
+        # Drive only the test-side (master/slave-response) inputs; forcing an
+        # output would fight the DUT and resolve to X.
+        csr_in = ("awid", "awaddr", "awlen", "awsize", "awburst", "awlock",
+                  "awcache", "awprot", "awvalid", "wid", "wdata", "wstrb",
+                  "wlast", "wvalid", "bready", "arid", "araddr", "arlen",
+                  "arsize", "arburst", "arlock", "arcache", "arprot",
+                  "arvalid", "rready")
+        f2s_in = ("arready", "rdata", "rresp", "rlast", "rid", "rvalid",
+                  "awready", "wready", "bresp", "bid", "bvalid")
+        for name in csr_in:
+            h = getattr(self.dut, "csr_" + name, None)
+            if h is not None:
+                h.value = 0
+        for prefix in ("f2s_0_", "f2s_1_", "f2s_2_"):
+            for name in f2s_in:
+                h = getattr(self.dut, prefix + name, None)
+                if h is not None:
+                    h.value = 0
+        self.dut.rst_n.value = 0
+        for _ in range(6):
+            await RisingEdge(self.dut.clk)
+        self.dut.rst_n.value = 1
+        for _ in range(3):
+            await RisingEdge(self.dut.clk)
+        # Idle masters' outputs default low; the BFMs drive theirs.
+        self.rd0.start()
+        self.rd1.start()
+        self.rd2.start()
+
+    def stop(self) -> None:
+        self.rd0.stop()
+        self.rd1.stop()
+        self.rd2.stop()
+
+    def assert_ok(self) -> None:
+        self.rd0.assert_ok()
+        self.rd1.assert_ok()
+        self.rd2.assert_ok()
+
+
+# ------------------------------------------------------------------- model
+def build_case(rows: int, angles_deg: list[float], seed: int = 7,
+               amp: int = 2000, z0_mm: float = 5.0, z1_mm: float = 35.0,
+               require_lambda4: bool = True, cols: int = 256):
+    """Synthetic dataset on exactly the fabric's default geometry."""
+    fs, c, fc = 31.25e6, 1540.0, 5.0e6
+    pitch = 0.3e-3                       # L11-5v, exact 0.300 mm
+    n_el, n_ax = 128, 1792
+    element_x = (np.arange(n_el) - (n_el - 1) / 2.0) * pitch
+    x = np.linspace(element_x.min(), element_x.max(), 256)[:cols]
+    if rows == 768 and z0_mm == 5.0 and z1_mm == 35.0:
+        z = np.linspace(5e-3, 35e-3, 768)
+    else:
+        z = np.linspace(z0_mm * 1e-3, z1_mm * 1e-3, rows)
+    grid = fp.Grid(x=x, z=z)
+    angles = np.radians(np.asarray(angles_deg, np.float64))
+    rng = np.random.default_rng(seed)
+    samples = rng.integers(-amp, amp + 1, (len(angles), n_ax, n_el),
+                           dtype=np.int16)
+    ds = Dataset(
+        name="cpcw-top-fixture", probe="verasonics_l11_5v", fs=fs, fc=fc, c=c,
+        element_x=element_x, angles=angles,
+        t0_delays=np.zeros((len(angles), n_el)),
+        initial_times=np.zeros(len(angles)),
+        samples=samples,
+    )
+    cfg = fx.FixedConfig(gain_shift=6, ref_peak=None,
+                         require_lambda_4=require_lambda4, slab_rows=128)
+    geo = fx.prepare_geometry(ds, grid, cfg)
+    res = fx.beamform_fixed(ds, grid, angles=list(range(len(angles))),
+                            cfg=cfg, geometry=geo)
+    return ds, grid, geo, res, cfg
+
+
+def cos_sin(deg: float) -> tuple[int, int]:
+    th = np.radians(deg)
+    q = 1 << 21
+    return int(round(np.cos(th) * q)), int(round(np.sin(th) * q))
+
+
+def load_rf(mem: dict[int, int], base: int, samples: np.ndarray,
+            n_ang: int, n_ax: int | None = None) -> None:
+    n = samples.shape[1] if n_ax is None else min(n_ax, samples.shape[1])
+    for a in range(n_ang):
+        raw = np.ascontiguousarray(samples[a][:n], dtype="<i2").tobytes()
+        off = base + a * ANGLE_STRIDE
+        mem.update({(off + i) & 0xFFFFFFFF: b for i, b in enumerate(raw)})
+
+
+async def program_geom(csr, geo, angles_deg: list[float], rows: int) -> int:
+    """Write the 96-bit row_geom entries for a custom (shallow) smoke grid."""
+    q = 1 << 21
+    ang = [np.radians(d) for d in angles_deg]
+    cs = [int(round(np.cos(t) * q)) for t in ang]
+    sn = [int(round(np.sin(t) * q)) for t in ang]
+    hi_last = 0
+    for i in range(rows):
+        z = int(geo.z_q6[i])
+        inv = (1 << 22) // z
+        gain = int(geo.gain_q15[i])
+        lo, hi = 1 << 30, -1
+        for c, s in zip(cs, sn):
+            tx = (z * c + (geo.x_q6.astype(np.int64) - geo.xc_q6) * s
+                  + (1 << 20)) >> 21
+            sv = (geo.r_q6[:, i, :].astype(np.int64) + tx[:, None]
+                  )[geo.active[:, i, :]]
+            lo = min(lo, int(sv.min()))
+            hi = max(hi, int(sv.max()))
+        hi_last = max(hi_last, hi)
+        word = (gain << 80) | (0 << 68) | ((hi & 0x1FFFF) << 51) | \
+               ((lo & 0x1FFFF) << 34) | ((inv & 0x3FFFF) << 16) | (z & 0xFFFF)
+        chunks = ((word >> 0) & 0xFFFFFFFF, (word >> 32) & 0xFFFFFFFF,
+                  (word >> 64) & 0xFFFFFFFF, (word >> 80) & 0xFFFF)
+        for sel, chunk in enumerate(chunks):
+            await csr.write(CSR_GEOM_ROW, i)
+            await csr.write(CSR_GEOM_SEL, sel)
+            await csr.write(CSR_GEOM_DATA, chunk)
+            await csr.write(CSR_GEOM_WE, 1)
+    return (hi_last >> 6) + 2
+
+
+async def wait_frames(dut, want: int, max_cycles: int) -> None:
+    for _ in range(max_cycles):
+        if int(dut.dbg_frame_seq.value) >= want:
+            return
+        await RisingEdge(dut.clk)
+    raise AssertionError(
+        f"timeout: FRAME_SEQ {int(dut.dbg_frame_seq.value)} < {want} "
+        f"(state {int(dut.dbg_seq_state.value)})")
+
+
+async def arm_and_wait(rig: Rig, dut, npw: int, angles_deg: list[float],
+                       rf_base: int, pix_base: int, log_ref: int,
+                       rows: int, max_cycles: int) -> tuple[int, int]:
+    csr = rig.csr
+    for i, deg in enumerate(angles_deg):
+        c, s = cos_sin(deg)
+        await csr.write(CSR_ANGLE_COS_SIN + 8 * i, c & 0xFFFFFFFF)
+        await csr.write(CSR_ANGLE_COS_SIN + 8 * i + 4, s & 0xFFFFFFFF)
+    await csr.write(CSR_N_PW, npw)
+    await csr.write(CSR_GAIN, 6)
+    await csr.write(CSR_LOG_MODE, 0)
+    await csr.write(CSR_LOG_REF, log_ref & 0x3FFFF)
+    await csr.write(CSR_ACC_POOL, ACC)
+    await csr.write(CSR_RF_POOL, rf_base)
+    await csr.write(CSR_PIXEL_POOL, pix_base)
+    before = int(dut.dbg_frame_seq.value)
+    got_npw = await csr.read(CSR_N_PW)
+    assert got_npw == npw, f"N_PW readback {got_npw} != {npw}"
+    await csr.write(CSR_CTRL, CTRL_ARM)
+    await wait_frames(dut, before + 1, max_cycles)
+    await RisingEdge(dut.clk)
+    assert int(dut.dbg_err.value) == 0, "sequencer/DMA error sticky bit is set"
+    peak = await csr.read(CSR_FRAME_PEAK)
+    seq = await csr.read(CSR_FRAME_SEQ)
+    return peak, seq
+
+
+def read_pixels(mem: dict[int, int], base: int, rows: int,
+                cols: int) -> np.ndarray:
+    raw = bytes(mem.get((base + i) & 0xFFFFFFFF, 0)
+                for i in range(rows * cols))
+    return np.frombuffer(raw, np.uint8).reshape(rows, cols)
+
+
+def compare(rtl: np.ndarray, display: np.ndarray, cols: int) -> tuple[int, int]:
+    # rtl[row, col] is memory order; the model is display[x, z].
+    want = np.ascontiguousarray(display[:cols, :].T)          # (rows, cols)
+    diff = np.abs(rtl.astype(np.int16) - want.astype(np.int16))
+    return int(diff.max()), int(np.count_nonzero(diff > 1))
+
+
+async def run_case(dut, rows: int, npw: int, angles_deg: list[float],
+                   seed: int, two_frames: bool, z0: float = 5.0,
+                   z1: float = 35.0, override: bool = False,
+                   cols: int = 256) -> dict:
+    rig = Rig(dut, seed=seed)
+    dut.cfg_rows.value = rows
+    dut.cfg_cols.value = cols
+    await rig.start()
+    ds, grid, geo, res, cfg = build_case(
+        rows, angles_deg, seed=seed, z0_mm=z0, z1_mm=z1,
+        require_lambda4=(rows == 768), cols=cols)
+    n_ang = len(angles_deg)
+    if override:
+        n_ax = await program_geom(rig.csr, geo, angles_deg, rows)
+    else:
+        n_ax = ds.samples.shape[1]
+    load_rf(rig.mem, RF_A, ds.samples, n_ang, n_ax)
+    peak0_model = int(res.stats["env_peak_mag"])
+    assert peak0_model > 0
+    cycles = 20_000 + rows * npw * 3_000
+    if rows > 64:
+        cycles = 3_000_000 * npw
+
+    # Frame 0 is the calibration frame: the driver's first acquisition has no
+    # previous peak, so its pixels are not used.  What it produces is the
+    # fabric's own envelope peak, which frame 1 is compressed against.  The
+    # single-frame case arms with the model peak as the reference instead, so
+    # the frame's own pixels are directly comparable and only one frame runs.
+    log_ref0 = peak0_model
+    rtl_peak0, seq0 = await arm_and_wait(
+        rig, dut, npw, angles_deg, RF_A, PIX_A, log_ref0, rows, cycles)
+    assert seq0 == 1, f"FRAME_SEQ {seq0} != 1"
+    assert rtl_peak0 > 0, "calibration frame produced a zero envelope peak"
+    scale = rtl_peak0 / peak0_model
+    assert 0.2 < scale < 5.0, (
+        f"envelope scale {scale:.3f} outside a plausible fixed-point range")
+    assert rtl_peak0 == peak0_model, (
+        f"FRAME_PEAK_ENV {rtl_peak0} != model env peak {peak0_model}")
+
+    # BVALID barrier: angle 0's ACC writes must all have seen their BRESP
+    # before angle 1's first F2S_1 read is issued.  N_pw = 1 has no readback.
+    if npw > 1:
+        bwrites = [e["t"] for e in rig.rd2.events
+                   if e["kind"] == "B" and e.get("addr", 0) < PIX_A]
+        areads = [e["t"] for e in rig.rd1.events if e["kind"] == "AR"]
+        assert len(bwrites) >= rows and areads, "no ACC write/read traffic"
+        assert areads[0] > bwrites[rows - 1], (
+            "F2S_1 read issued before angle 0's final ACC BRESP")
+
+    if two_frames:
+        # Frame 1: a different capture, compressed against frame 0's measured
+        # peak (the 1-frame-lagged LOG_REF_PEAK contract).
+        ds1, grid1, geo1, res1, cfg1 = build_case(
+            rows, angles_deg, seed=seed + 1, z0_mm=z0, z1_mm=z1,
+            require_lambda4=(rows == 768), cols=cols)
+        load_rf(rig.mem, RF_B, ds1.samples, n_ang, n_ax)
+        display1 = fx.log_compress_u8(res1.env_mag, peak=rtl_peak0,
+                                      db_per_lsb=fx.DB_PER_LSB)
+        got_peak1, seq1 = await arm_and_wait(rig, dut, npw, angles_deg, RF_B,
+                                             PIX_B, rtl_peak0, rows, cycles)
+        rtl1 = read_pixels(rig.mem, PIX_B, rows, cols)
+        dmax1, nbad1 = compare(rtl1, display1, cols)
+        assert seq1 == 2, f"FRAME_SEQ {seq1} != 2"
+        model_peak1 = int(res1.stats["env_peak_mag"])
+        expect1 = int(round(model_peak1 * scale))
+        dut._log.info("frame1: rtl_peak=%d expect=%d dmax=%d nbad=%d",
+                      got_peak1, expect1, dmax1, nbad1)
+        assert nbad1 == 0 and dmax1 <= 1, (
+            f"frame1 pixels differ: max {dmax1} LSB, {nbad1} over 1 LSB")
+        assert abs(got_peak1 - expect1) <= max(4, expect1 // 10), (
+            f"frame1 peak {got_peak1} does not scale from model {model_peak1}")
+        out = dict(peak0=rtl_peak0, peak1=got_peak1, dmax=dmax1, nbad=nbad1)
+    else:
+        # Single frame: the log reference was the model peak, so the frame's
+        # own pixels are directly comparable and its measured envelope peak
+        # must reproduce the model exactly.
+        display0 = fx.log_compress_u8(res.env_mag, peak=rtl_peak0,
+                                      db_per_lsb=fx.DB_PER_LSB)
+        rtl0 = read_pixels(rig.mem, PIX_A, rows, cols)
+        dmax0, nbad0 = compare(rtl0, display0, cols)
+        assert nbad0 == 0 and dmax0 <= 1, (
+            f"frame pixels differ: max {dmax0} LSB, {nbad0} over 1 LSB")
+        out = dict(peak0=rtl_peak0, dmax=dmax0, nbad=nbad0)
+
+    rig.stop()
+    rig.assert_ok()
+    return out
+
+
+# ------------------------------------------------------------------- tests
+@cocotb.test()
+async def npw1_two_frame_lagged_peak(dut):
+    out = await run_case(dut, rows=16, npw=1, angles_deg=[0.0], seed=11,
+                         two_frames=True, z0=0.5, z1=0.8, override=True,
+                         cols=16)
+    dut._log.info("npw1: peaks %d/%d, max %d LSB, %d bad",
+                  out["peak0"], out["peak1"], out["dmax"], out["nbad"])
+
+
+@cocotb.test()
+async def npw3_compounded_frame(dut):
+    out = await run_case(dut, rows=16, npw=3, angles_deg=[-2.0, 0.0, 2.0],
+                         seed=23, two_frames=False, z0=0.8, z1=1.0,
+                         override=True, cols=16)
+    dut._log.info("npw3: peak %d, max %d LSB, %d bad",
+                  out["peak0"], out["dmax"], out["nbad"])
+
+
+@cocotb.test()
+async def full_256x768_frame(dut):
+    if os.environ.get("CPCW_TOP_SLOW") != "1":
+        return
+    out = await run_case(dut, rows=768, npw=3, angles_deg=[-8.0, 0.0, 8.0],
+                         seed=31, two_frames=False)
+    dut._log.info("full: peak %d, max %d LSB, %d bad",
+                  out["peak0"], out["dmax"], out["nbad"])

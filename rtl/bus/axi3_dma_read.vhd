@@ -92,18 +92,21 @@ architecture rtl of axi3_dma_read is
     type t_state is (IDLE, ISSUE, WM_WAIT, AR, RDATA, FINISH);
     signal state : t_state := IDLE;
 
-    -- 256 B per row: 32 beats, 5 bits of beat index would do but a 6-bit
-    -- counter holds the completed 32 without wrapping.
+    -- One row is 2^c_row_shift bytes of 64-bit beats: 32 for the 256 B RF row
+    -- (c_row_shift = 8), 128 for the 1 KiB int32 accumulator row
+    -- (c_row_shift = 10). The beat indices therefore need 8 bits: a 6-bit
+    -- counter silently truncated 128 to 0 and the engine then consumed R beats
+    -- forever instead of asserting `done`.
     constant C_ROW_BEATS : natural := 2 ** (c_row_shift - 3);
 
     signal base_r    : unsigned(c_addr_bits-1 downto 0) := (others => '0');
     signal n_rows_r  : unsigned(11 downto 0) := (others => '0');
     signal row_idx   : unsigned(11 downto 0) := (others => '0');
-    signal beat_idx  : unsigned(5 downto 0) := (others => '0');
+    signal beat_idx  : unsigned(7 downto 0) := (others => '0');
 
     signal addr_r    : unsigned(c_addr_bits-1 downto 0) := (others => '0');
     signal len_r     : unsigned(3 downto 0) := (others => '0');
-    signal beats_r   : unsigned(5 downto 0) := (others => '0');
+    signal beats_r   : unsigned(7 downto 0) := (others => '0');
     signal arv       : std_logic := '0';
 
     signal dout_r    : std_logic_vector(63 downto 0) := (others => '0');
@@ -148,7 +151,7 @@ begin
     row_ready_i <= '1' when k_valid_r = '1' and write_k_r >= need_k else '0';
 
     process (clk)
-        variable v_beats : unsigned(5 downto 0);
+        variable v_beats : unsigned(7 downto 0);
         variable v_4k    : unsigned(9 downto 0);
         variable v_addr  : unsigned(c_addr_bits-1 downto 0);
     begin
@@ -255,9 +258,9 @@ begin
                             v_addr  := base_r +
                                        shift_left(resize(row_idx, c_addr_bits), c_row_shift) +
                                        shift_left(resize(beat_idx, c_addr_bits), 3);
-                            v_beats := to_unsigned(C_ROW_BEATS, 6) - beat_idx;
+                            v_beats := to_unsigned(C_ROW_BEATS, 8) - beat_idx;
                             if v_beats > 16 then
-                                v_beats := to_unsigned(16, 6);
+                                v_beats := to_unsigned(16, 8);
                             end if;
                             -- Beats to the next 4 KB boundary; a page-aligned
                             -- address yields 512 and is then capped to 16.
@@ -267,8 +270,8 @@ begin
                             if v_4k > 16 then
                                 v_4k := to_unsigned(16, 10);
                             end if;
-                            if resize(v_4k, 6) < v_beats then
-                                v_beats := resize(v_4k, 6);
+                            if resize(v_4k, 8) < v_beats then
+                                v_beats := resize(v_4k, 8);
                             end if;
 
                             addr_r  <= v_addr;

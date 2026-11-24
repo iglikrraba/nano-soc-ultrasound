@@ -316,7 +316,11 @@ begin
                             -- Full beat.
                             wdata_r  <= barrel(63 downto 0);
                             wstrb_r  <= beat_strb(beat_idx, offset_r, total_ext);
-                            wlast_r  <= '1' when beat_in_b = burst_len - 1 else '0';
+                            if beat_in_b = burst_len - 1 then
+                                wlast_r <= '1';
+                            else
+                                wlast_r <= '0';
+                            end if;
                             wvalid_r <= '1';
                             barrel   <= x"0000000000000000" & barrel(127 downto 64);
                             barrel_n <= barrel_n - 64;
@@ -328,7 +332,11 @@ begin
                             -- Final partial beat.
                             wdata_r  <= barrel(63 downto 0);
                             wstrb_r  <= beat_strb(beat_idx, offset_r, total_ext);
-                            wlast_r  <= '1' when beat_in_b = burst_len - 1 else '0';
+                            if beat_in_b = burst_len - 1 then
+                                wlast_r <= '1';
+                            else
+                                wlast_r <= '0';
+                            end if;
                             wvalid_r <= '1';
                             barrel   <= (others => '0');
                             barrel_n <= (others => '0');

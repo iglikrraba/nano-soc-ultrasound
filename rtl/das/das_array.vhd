@@ -35,11 +35,20 @@ use ieee.numeric_std.all;
 
 library work;
 use work.cpcw_pkg.all;
+use work.cpcw_defaults_pkg.all;
 
 entity das_array is
     port (
         clk         : in  std_logic;
         rst_n       : in  std_logic;
+
+        -- `row_start` resets the channel phase.  `ch_cnt` then free-runs, so
+        -- the last C_PIPE_LAT channel groups still produce ch_last pulses and
+        -- the final pixels leave the adder tree even after the last beat.
+        row_start   : in  std_logic;
+        -- '1': use the exact generated 0.300 mm element ROM; '0': use the
+        -- x_first/ch*pitch form (the 0x100+ static override).
+        use_elem_rom: in std_logic;
 
         -- Row / pixel geometry, CSR-programmed per row.
         xp_q6       : in  t_x_q6;      -- Q9.6 pixel lateral position
@@ -70,10 +79,27 @@ architecture rtl of das_array is
 
     signal ch_cnt  : unsigned(C_CH_AW-1 downto 0) := (others => '0');
     signal ch_last : std_logic;
+    signal ch_last_raw : std_logic;
+    signal ch_last_pipe : std_logic_vector(C_PIPE_LAT-1 downto 0) :=
+        (others => '0');
 
     signal z2_q12  : t_radicand;
     signal ch_pitch : signed(18 downto 0);
     signal x_e     : t_x_arr;
+
+    -- Channel pitch table: ch_pitch_tbl(i) = i * pitch_q6 for i = 0..7.
+    -- The multiply is off the critical path because each entry is rewritten
+    -- only once per 8 clocks by a free-running index; `ch_pitch` is then just
+    -- an 8:1 mux.  With the multiply in series (pitch_r -> mult -> add ->
+    -- lane subtract) the dx_0 setup path measured 10.9 ns at 100 MHz
+    -- (WNS -1.183 ns); as a table entry it is a register-to-register path
+    -- with 8 clocks of slack.  pitch_q6 is latched per frame by the
+    -- sequencer, so the table is always settled long before the first pixel.
+    constant C_CP_DEPTH : natural := 8;
+    type t_cp_arr is array (0 to C_CP_DEPTH-1) of signed(18 downto 0);
+    signal ch_pitch_tbl : t_cp_arr := (others => (others => '0'));
+    signal cp_idx   : unsigned(C_CH_AW-1 downto 0) := (others => '0');
+    signal cp_prod  : signed(19 downto 0);
 
     signal lane_acc   : t_acc_arr;
     signal lane_valid : std_logic_vector(C_LANES-1 downto 0);
@@ -82,11 +108,15 @@ begin
 
     ---------------------------------------------------------------------------
     -- Channel counter: 0..7, one channel per lane per clock, then repeat.
+    -- It free-runs (row_start resets the phase); freezing it would strand the
+    -- last C_PIPE_LAT groups inside das_lane without a ch_last marker.
     ---------------------------------------------------------------------------
     process (clk)
     begin
         if rising_edge(clk) then
             if rst_n = '0' then
+                ch_cnt <= (others => '0');
+            elsif row_start = '1' then
                 ch_cnt <= (others => '0');
             else
                 ch_cnt <= ch_cnt + 1;
@@ -94,29 +124,69 @@ begin
         end if;
     end process;
 
-    ch_last <= '1' when ch_cnt = C_CH_PER_LANE-1 else '0';
+    -- ch_last travels with the channel group through das_lane's 28-clock
+    -- pipeline before adder_tree16 consumes it; 0-delay here would pair every
+    -- 8th contribution with data from an entirely different pixel.
+    process (clk)
+    begin
+        if rising_edge(clk) then
+            if rst_n = '0' then
+                ch_last_pipe <= (others => '0');
+            else
+                ch_last_pipe <= ch_last_pipe(C_PIPE_LAT-2 downto 0) &
+                                ch_last_raw;
+            end if;
+        end if;
+    end process;
+
+    -- row_start both zeroes ch_cnt and re-aligns the free-running array on
+    -- channel 7, so it must also pulse ch_last: otherwise the group that was
+    -- in flight never reaches adder_tree16 with a marker and its stale idle
+    -- sum survives into the first pixel of the new row (doubling col 0).
+    ch_last_raw <= '1' when ch_cnt = C_CH_PER_LANE-1 or row_start = '1' else '0';
+    ch_last <= ch_last_pipe(C_PIPE_LAT-1);
 
     ---------------------------------------------------------------------------
-    -- Row constants: z^2 in UQ21.12, and the shared ch*pitch product.
+    -- Row constants: z^2 in UQ21.12, and ch*pitch.  `ch_pitch` is a
+    -- combinational read of the channel-pitch table, so x_e, ch_in and tx_q6
+    -- all describe the same channel in the same cycle (a registered ch_pitch
+    -- would put x_e one channel behind ch_in).
     -- 896^2 * 4096 = 3.29e9 < 2^32, so 33 bits hold it with room to add dx^2.
     ---------------------------------------------------------------------------
     process (clk)
-        variable cp : signed(19 downto 0);
     begin
         if rising_edge(clk) then
             -- z_q6 is already 1/64 sample, so z_q6 * z_q6 is UQ21.12 as is.
             z2_q12 <= resize(z_q6 * z_q6, 33);
-
-            cp := signed('0' & ch_cnt) * pitch_q6;   -- 4 x 16 signed
-            ch_pitch <= resize(cp, 19);
         end if;
     end process;
+
+    -- Channel pitch, one table slot per clock.  The product's setup path is
+    -- index -> multiply -> table register, i.e. eight clocks of slack, and
+    -- the DAS path only sees the mux below.
+    cp_prod <= resize(signed('0' & cp_idx) * pitch_q6, 20);
+
+    process (clk)
+    begin
+        if rising_edge(clk) then
+            if rst_n = '0' then
+                ch_pitch_tbl <= (others => (others => '0'));
+                cp_idx       <= (others => '0');
+            else
+                ch_pitch_tbl(to_integer(cp_idx)) <= resize(cp_prod, 19);
+                cp_idx <= cp_idx + 1;
+            end if;
+        end if;
+    end process;
+
+    ch_pitch <= ch_pitch_tbl(to_integer(ch_cnt));
 
     ---------------------------------------------------------------------------
     -- Per-lane element position. 16 adders, no multiplier.
     ---------------------------------------------------------------------------
     gen_xe : for l in 0 to C_LANES-1 generate
-        x_e(l) <= resize(resize(x_first(l), 19) + ch_pitch, 16);
+        x_e(l) <= C_X_ELEMENT_Q6(8 * l + to_integer(ch_cnt)) when use_elem_rom = '1'
+                  else resize(resize(x_first(l), 19) + ch_pitch, 16);
     end generate gen_xe;
 
     ---------------------------------------------------------------------------

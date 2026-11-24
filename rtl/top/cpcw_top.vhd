@@ -1,32 +1,19 @@
 -- SPDX-License-Identifier: CERN-OHL-S-2.0
 --
--- cpcw_top - the fabrication-fit top level for the CPWC beamformer.
+-- cpcw_top - the HPS wrapper around the autonomous CPWC beamformer.
 --
--- This is the *pre-RTL Quartus fit gate* (Plan 3.5): the full 16-lane datapath
--- skeleton, wired between the HPS lightweight CSR window and the three
--- FPGA-to-SDRAM AXI3 masters, with every arithmetic, memory and delay resource
--- the architecture claims instantiated for real. It is not yet a verified
--- beamformer -- the ring fill, the line-buffer flush and the accumulator
--- read-modify-write are stubs -- but it is the right *shape* and the right
--- *size*, which is what decides whether the A4 can carry it at 100 MHz.
+-- Everything below the HPS hard macro lives in cpcw_core so the full-system
+-- cocotb test can drive the same RTL with AXI BFMs.  This file only places
+-- the Qsys HPS subsystem, the 50->100 MHz PLL, the reset synchroniser and the
+-- status LEDs.
 --
 -- Structure:
 --
 --   hps_subsys        Qsys: 50->100 MHz PLL, HPS with 3 x 64-bit AXI3 F2S,
 --                     LWH2F CSR window, f2h_irq0/1, DDR3 on dedicated pins
---   cpcw_csr          LWH2F register file + W1C interrupt sources
---   tx_steer          two shared 18x25 multipliers (z*cos, dx*sin)
---   das_array         16 lanes, each 5 multipliers + 18-clock sqrt, plus the
---                     16-to-1 tree and the 8-contribution pixel accumulator
---   rf_ring           128 M10K Odd/Even int16 ring, 16 lanes x 8 channels
---   row_apod_lut      16 M10K shadow LUTs, 128 x 16 bit per lane
---   row_geom_table    768 x 80 bit, 6 M10K
---   hilbert_linebuf   16 x 256 x 32 bit, 16 M10K
---   hilbert_fir       4 antisymmetric-pair multipliers (was 8)
---   envelope          I^2 + Q^2 + 37->18 sqrt (1 DSP block)
---   log2_lut          64-segment piecewise-linear compressor
---   axi3_read_engine  x2 (F2S_0 RF, F2S_1 accumulator)
---   axi3_write_engine x1 (F2S_2 accumulator/pixel, BVALID barrier)
+--   cpcw_core         CSR file, cpcw_sequencer, three production AXI3 DMA
+--                     masters, RF ring, 16-lane DAS, row tables and the
+--                     Hilbert/envelope/log2 pixel path
 --
 -- Clocking: one 100 MHz domain (clk_100). The HPS bridge ports and every
 -- datapath register are on it; the only other clock is the 50 MHz board
@@ -252,6 +239,11 @@ architecture rtl of cpcw_top is
     ---------------------------------------------------------------------------
     signal rst_sync : std_logic_vector(2 downto 0) := (others => '0');
     signal rst_n    : std_logic;
+    signal dbg_frame_seq : unsigned(15 downto 0);
+    signal dbg_angle_seq : unsigned(2 downto 0);
+    signal dbg_busy      : std_logic;
+    signal dbg_err       : std_logic;
+
 
     ---------------------------------------------------------------------------
     -- CSR outputs
@@ -585,400 +577,175 @@ begin
     rst_n <= rst_sync(2);
 
     ---------------------------------------------------------------------------
-    -- CSR block.
+    -- The fabric itself.  Everything below the HPS hard macro lives in
+    -- cpcw_core so the cocotb system test drives the same RTL with AXI BFMs.
     ---------------------------------------------------------------------------
-    u_csr : entity work.cpcw_csr
+    u_core : entity work.cpcw_core
         port map (
-            clk => clk_100_clk, rst_n => rst_n,
-            s_awid => lwh2f_awid, s_awaddr => lwh2f_awaddr(19 downto 0),
-            s_awlen => lwh2f_awlen, s_awsize => lwh2f_awsize,
-            s_awburst => lwh2f_awburst, s_awlock => lwh2f_awlock,
-            s_awcache => lwh2f_awcache, s_awprot => lwh2f_awprot,
-            s_awvalid => lwh2f_awvalid, s_awready => lwh2f_awready,
-            s_wid => lwh2f_wid, s_wdata => lwh2f_wdata, s_wstrb => lwh2f_wstrb,
-            s_wlast => lwh2f_wlast, s_wvalid => lwh2f_wvalid,
-            s_wready => lwh2f_wready,
-            s_bid => lwh2f_bid, s_bresp => lwh2f_bresp,
-            s_bvalid => lwh2f_bvalid, s_bready => lwh2f_bready,
-            s_arid => lwh2f_arid, s_araddr => lwh2f_araddr(19 downto 0),
-            s_arlen => lwh2f_arlen, s_arsize => lwh2f_arsize,
-            s_arburst => lwh2f_arburst, s_arlock => lwh2f_arlock,
-            s_arcache => lwh2f_arcache, s_arprot => lwh2f_arprot,
-            s_arvalid => lwh2f_arvalid, s_arready => lwh2f_arready,
-            s_rid => lwh2f_rid, s_rdata => lwh2f_rdata, s_rresp => lwh2f_rresp,
-            s_rlast => lwh2f_rlast, s_rvalid => lwh2f_rvalid,
-            s_rready => lwh2f_rready,
-            enable => csr_enable, start => csr_start, n_pw => csr_npw,
-            gain_shift => gain_shift, debug_x2 => debug_x2,
-            xp_q6 => xp_q6, z_q6 => z_q6, pitch_q6 => pitch_q6,
-            two_fnum => two_fnum, inv_z => inv_z, tx_q6 => tx_csr,
-            cos_q21 => cos_q21, sin_q21 => sin_q21, x_first => x_first,
-            log_ref => log_ref, row_index => row_index, col_index => col_index,
-            apod_we => apod_we, apod_lane => apod_lane,
-            apod_addr => apod_addr, apod_data => apod_wdata,
-            geom_we => geom_we, geom_row => geom_row, geom_sel => geom_sel,
-            geom_data => geom_wdata,
-            f2s0_go => f2s0_go, f2s0_base => f2s0_base, f2s0_beats => f2s0_beats,
-            f2s1_go => f2s1_go, f2s1_base => f2s1_base, f2s1_beats => f2s1_beats,
-            f2s2_go => f2s2_go, f2s2_base => f2s2_base, f2s2_beats => f2s2_beats,
-            f2s0_done => f2s0_done, f2s1_done => f2s1_done,
-            f2s2_done => f2s2_done,
-            any_err => f2s0_err or f2s1_err or f2s2_err or wm_err,
-            f2s0_busy => f2s0_busy, f2s1_busy => f2s1_busy,
-            f2s2_busy => f2s2_busy,
-            f2s0_count => f2s0_count, f2s1_count => f2s1_count,
-            f2s2_count => f2s2_count,
-            frame_peak => frame_peak, frame_done => f2s2_done,
-            frame_seq => frame_seq,
+            clk_100 => clk_100_clk,
+            rst_n   => rst_n,
+            f2s_0_araddr => f2s_0_araddr,
+            f2s_0_arlen => f2s_0_arlen,
+            f2s_0_arid => f2s_0_arid,
+            f2s_0_arsize => f2s_0_arsize,
+            f2s_0_arburst => f2s_0_arburst,
+            f2s_0_arlock => f2s_0_arlock,
+            f2s_0_arcache => f2s_0_arcache,
+            f2s_0_arprot => f2s_0_arprot,
+            f2s_0_arvalid => f2s_0_arvalid,
+            f2s_0_arready => f2s_0_arready,
+            f2s_0_rdata => f2s_0_rdata,
+            f2s_0_rresp => f2s_0_rresp,
+            f2s_0_rlast => f2s_0_rlast,
+            f2s_0_rid => f2s_0_rid,
+            f2s_0_rvalid => f2s_0_rvalid,
+            f2s_0_rready => f2s_0_rready,
+            f2s_0_awaddr => f2s_0_awaddr,
+            f2s_0_awlen => f2s_0_awlen,
+            f2s_0_awid => f2s_0_awid,
+            f2s_0_awsize => f2s_0_awsize,
+            f2s_0_awburst => f2s_0_awburst,
+            f2s_0_awlock => f2s_0_awlock,
+            f2s_0_awcache => f2s_0_awcache,
+            f2s_0_awprot => f2s_0_awprot,
+            f2s_0_awvalid => f2s_0_awvalid,
+            f2s_0_awready => f2s_0_awready,
+            f2s_0_wdata => f2s_0_wdata,
+            f2s_0_wstrb => f2s_0_wstrb,
+            f2s_0_wlast => f2s_0_wlast,
+            f2s_0_wvalid => f2s_0_wvalid,
+            f2s_0_wready => f2s_0_wready,
+            f2s_0_wid => f2s_0_wid,
+            f2s_0_bresp => f2s_0_bresp,
+            f2s_0_bid => f2s_0_bid,
+            f2s_0_bvalid => f2s_0_bvalid,
+            f2s_0_bready => f2s_0_bready,
+            f2s_1_araddr => f2s_1_araddr,
+            f2s_1_arlen => f2s_1_arlen,
+            f2s_1_arid => f2s_1_arid,
+            f2s_1_arsize => f2s_1_arsize,
+            f2s_1_arburst => f2s_1_arburst,
+            f2s_1_arlock => f2s_1_arlock,
+            f2s_1_arcache => f2s_1_arcache,
+            f2s_1_arprot => f2s_1_arprot,
+            f2s_1_arvalid => f2s_1_arvalid,
+            f2s_1_arready => f2s_1_arready,
+            f2s_1_rdata => f2s_1_rdata,
+            f2s_1_rresp => f2s_1_rresp,
+            f2s_1_rlast => f2s_1_rlast,
+            f2s_1_rid => f2s_1_rid,
+            f2s_1_rvalid => f2s_1_rvalid,
+            f2s_1_rready => f2s_1_rready,
+            f2s_1_awaddr => f2s_1_awaddr,
+            f2s_1_awlen => f2s_1_awlen,
+            f2s_1_awid => f2s_1_awid,
+            f2s_1_awsize => f2s_1_awsize,
+            f2s_1_awburst => f2s_1_awburst,
+            f2s_1_awlock => f2s_1_awlock,
+            f2s_1_awcache => f2s_1_awcache,
+            f2s_1_awprot => f2s_1_awprot,
+            f2s_1_awvalid => f2s_1_awvalid,
+            f2s_1_awready => f2s_1_awready,
+            f2s_1_wdata => f2s_1_wdata,
+            f2s_1_wstrb => f2s_1_wstrb,
+            f2s_1_wlast => f2s_1_wlast,
+            f2s_1_wvalid => f2s_1_wvalid,
+            f2s_1_wready => f2s_1_wready,
+            f2s_1_wid => f2s_1_wid,
+            f2s_1_bresp => f2s_1_bresp,
+            f2s_1_bid => f2s_1_bid,
+            f2s_1_bvalid => f2s_1_bvalid,
+            f2s_1_bready => f2s_1_bready,
+            f2s_2_araddr => f2s_2_araddr,
+            f2s_2_arlen => f2s_2_arlen,
+            f2s_2_arid => f2s_2_arid,
+            f2s_2_arsize => f2s_2_arsize,
+            f2s_2_arburst => f2s_2_arburst,
+            f2s_2_arlock => f2s_2_arlock,
+            f2s_2_arcache => f2s_2_arcache,
+            f2s_2_arprot => f2s_2_arprot,
+            f2s_2_arvalid => f2s_2_arvalid,
+            f2s_2_arready => f2s_2_arready,
+            f2s_2_rdata => f2s_2_rdata,
+            f2s_2_rresp => f2s_2_rresp,
+            f2s_2_rlast => f2s_2_rlast,
+            f2s_2_rid => f2s_2_rid,
+            f2s_2_rvalid => f2s_2_rvalid,
+            f2s_2_rready => f2s_2_rready,
+            f2s_2_awaddr => f2s_2_awaddr,
+            f2s_2_awlen => f2s_2_awlen,
+            f2s_2_awid => f2s_2_awid,
+            f2s_2_awsize => f2s_2_awsize,
+            f2s_2_awburst => f2s_2_awburst,
+            f2s_2_awlock => f2s_2_awlock,
+            f2s_2_awcache => f2s_2_awcache,
+            f2s_2_awprot => f2s_2_awprot,
+            f2s_2_awvalid => f2s_2_awvalid,
+            f2s_2_awready => f2s_2_awready,
+            f2s_2_wdata => f2s_2_wdata,
+            f2s_2_wstrb => f2s_2_wstrb,
+            f2s_2_wlast => f2s_2_wlast,
+            f2s_2_wvalid => f2s_2_wvalid,
+            f2s_2_wready => f2s_2_wready,
+            f2s_2_wid => f2s_2_wid,
+            f2s_2_bresp => f2s_2_bresp,
+            f2s_2_bid => f2s_2_bid,
+            f2s_2_bvalid => f2s_2_bvalid,
+            f2s_2_bready => f2s_2_bready,
+            lwh2f_awid => lwh2f_awid,
+            lwh2f_awaddr => lwh2f_awaddr,
+            lwh2f_awlen => lwh2f_awlen,
+            lwh2f_awsize => lwh2f_awsize,
+            lwh2f_awburst => lwh2f_awburst,
+            lwh2f_awlock => lwh2f_awlock,
+            lwh2f_awcache => lwh2f_awcache,
+            lwh2f_awprot => lwh2f_awprot,
+            lwh2f_awvalid => lwh2f_awvalid,
+            lwh2f_awready => lwh2f_awready,
+            lwh2f_wid => lwh2f_wid,
+            lwh2f_wdata => lwh2f_wdata,
+            lwh2f_wstrb => lwh2f_wstrb,
+            lwh2f_wlast => lwh2f_wlast,
+            lwh2f_wvalid => lwh2f_wvalid,
+            lwh2f_wready => lwh2f_wready,
+            lwh2f_bid => lwh2f_bid,
+            lwh2f_bresp => lwh2f_bresp,
+            lwh2f_bvalid => lwh2f_bvalid,
+            lwh2f_bready => lwh2f_bready,
+            lwh2f_arid => lwh2f_arid,
+            lwh2f_araddr => lwh2f_araddr,
+            lwh2f_arlen => lwh2f_arlen,
+            lwh2f_arsize => lwh2f_arsize,
+            lwh2f_arburst => lwh2f_arburst,
+            lwh2f_arlock => lwh2f_arlock,
+            lwh2f_arcache => lwh2f_arcache,
+            lwh2f_arprot => lwh2f_arprot,
+            lwh2f_arvalid => lwh2f_arvalid,
+            lwh2f_arready => lwh2f_arready,
+            lwh2f_rid => lwh2f_rid,
+            lwh2f_rdata => lwh2f_rdata,
+            lwh2f_rresp => lwh2f_rresp,
+            lwh2f_rlast => lwh2f_rlast,
+            lwh2f_rvalid => lwh2f_rvalid,
+            lwh2f_rready => lwh2f_rready,
             irq0 => f2h_irq0_irq(0),
-            irq1 => f2h_irq0_irq(1)
+            irq1 => f2h_irq0_irq(1),
+            dbg_frame_seq => dbg_frame_seq,
+            dbg_angle_seq => dbg_angle_seq,
+            dbg_busy      => dbg_busy,
+            dbg_err       => dbg_err
         );
 
     f2h_irq0_irq(31 downto 2) <= (others => '0');
     f2h_irq1_irq <= (others => '0');
 
     ---------------------------------------------------------------------------
-    -- Row geometry table: read one row ahead of the pixel stream. row_min and
-    -- row_max drive the ring watermark check (Plan 3.1).
-    ---------------------------------------------------------------------------
-    u_geom : entity work.row_geom_table
-        port map (
-            clk => clk_100_clk,
-            wr_en => geom_we, wr_row => geom_row, wr_sel => geom_sel,
-            wr_data => geom_wdata,
-            rd_row => row_index, rd_geom => geom_rd
-        );
-
-    -- Two-sided watermark: floor(row_max)+1 <= write_k <= floor(row_min)+511.
-    -- A violation is sticky in the CSR status so bring-up sees it as an error
-    -- bit rather than a smeared image.
-    process (clk_100_clk)
-    begin
-        if rising_edge(clk_100_clk) then
-            if rst_n = '0' then
-                wm_err <= '0';
-            elsif unsigned(geom_rd(67 downto 51)) /= 0 then
-                if fill_k < unsigned(geom_rd(67 downto 51)) or
-                   fill_k > unsigned(geom_rd(50 downto 34)) + 511 then
-                    wm_err <= '1';
-                end if;
-            end if;
-        end if;
-    end process;
-
-    ---------------------------------------------------------------------------
-    -- Shared transmit leg: two 18x25 multipliers.
-    ---------------------------------------------------------------------------
-    u_steer : entity work.tx_steer
-        port map (
-            clk => clk_100_clk, rst_n => rst_n,
-            z_q6 => z_q6, xp_q6 => xp_q6, xc_q6 => to_signed(0, 16),
-            cos_q21 => cos_q21, sin_q21 => sin_q21,
-            tx_q6 => tx_q6_dp
-        );
-
-    ---------------------------------------------------------------------------
-    -- Apodisation shadow LUTs (16 M10K).
-    ---------------------------------------------------------------------------
-    u_apod : entity work.row_apod_lut
-        port map (
-            clk => clk_100_clk,
-            wr_en => apod_we, wr_lane => apod_lane, wr_addr => apod_addr,
-            wr_data => apod_wdata,
-            rd_addr => apod_ndx_sig, rd_data => apod_rd
-        );
-
-    ---------------------------------------------------------------------------
-    -- 16-lane array.
-    ---------------------------------------------------------------------------
-    u_array : entity work.das_array
-        port map (
-            clk => clk_100_clk, rst_n => rst_n,
-            xp_q6 => xp_q6, z_q6 => z_q6, pitch_q6 => pitch_q6,
-            x_first => x_first, inv_z => inv_z, two_fnum => two_fnum,
-            tx_q6 => tx_q6_dp,
-            rd_tap => rd_tap, rd_ch => rd_ch, rd_a => rd_a, rd_b => rd_b,
-            apod_ndx => apod_ndx_sig, apod_data => apod_rd,
-            pixel_acc => pixel_acc, pixel_valid => pixel_valid
-        );
-
-    ---------------------------------------------------------------------------
-    -- RF ring, 128 M10K.
-    ---------------------------------------------------------------------------
-    u_ring : entity work.rf_ring
-        port map (
-            clk => clk_100_clk,
-            wr_en => ring_wr_en, wr_k => ring_wr_k, wr_ch => ring_wr_ch,
-            wr_data => ring_wr_data,
-            rd_tap => rd_tap, rd_ch => rd_ch, rd_a => rd_a, rd_b => rd_b
-        );
-
-    ---------------------------------------------------------------------------
-    -- F2S_0: RF read. Each 64-bit beat is four int16 samples of one depth row.
-    ---------------------------------------------------------------------------
-    u_f2s0 : entity work.axi3_read_engine
-        port map (
-            clk => clk_100_clk, rst_n => rst_n,
-            start => f2s0_go, base_addr => f2s0_base, beats => f2s0_beats,
-            m_araddr => f2s_0_araddr, m_arlen => f2s_0_arlen,
-            m_arid => f2s_0_arid, m_arsize => f2s_0_arsize,
-            m_arburst => f2s_0_arburst, m_arlock => f2s_0_arlock,
-            m_arcache => f2s_0_arcache, m_arprot => f2s_0_arprot,
-            m_arvalid => f2s_0_arvalid, m_arready => f2s_0_arready,
-            m_rdata => f2s_0_rdata, m_rresp => f2s_0_rresp,
-            m_rlast => f2s_0_rlast, m_rid => f2s_0_rid,
-            m_rvalid => f2s_0_rvalid, m_rready => f2s_0_rready,
-            dout => f2s0_dout, dout_valid => f2s0_dout_valid,
-            busy => f2s0_busy, done => f2s0_done, err => f2s0_err
-        );
-
-    -- Write channels of the two read ports are unused: drive them idle rather
-    -- than leaving them floating into the HPS hard macro.
-    f2s_0_awaddr  <= (others => '0');
-    f2s_0_awlen   <= (others => '0');
-    f2s_0_awid    <= (others => '0');
-    f2s_0_awsize  <= "011";
-    f2s_0_awburst <= "01";
-    f2s_0_awlock  <= "00";
-    f2s_0_awcache <= (others => '0');
-    f2s_0_awprot  <= (others => '0');
-    f2s_0_awvalid <= '0';
-    f2s_0_wdata   <= (others => '0');
-    f2s_0_wstrb   <= (others => '0');
-    f2s_0_wlast   <= '0';
-    f2s_0_wvalid  <= '0';
-    f2s_0_wid     <= (others => '0');
-    f2s_0_bready  <= '1';
-
-    ---------------------------------------------------------------------------
-    -- F2S_1: accumulator read. The beats are folded into FRAME_PEAK_ENV so the
-    -- path is observable and cannot be optimised away.
-    ---------------------------------------------------------------------------
-    u_f2s1 : entity work.axi3_read_engine
-        port map (
-            clk => clk_100_clk, rst_n => rst_n,
-            start => f2s1_go, base_addr => f2s1_base, beats => f2s1_beats,
-            m_araddr => f2s_1_araddr, m_arlen => f2s_1_arlen,
-            m_arid => f2s_1_arid, m_arsize => f2s_1_arsize,
-            m_arburst => f2s_1_arburst, m_arlock => f2s_1_arlock,
-            m_arcache => f2s_1_arcache, m_arprot => f2s_1_arprot,
-            m_arvalid => f2s_1_arvalid, m_arready => f2s_1_arready,
-            m_rdata => f2s_1_rdata, m_rresp => f2s_1_rresp,
-            m_rlast => f2s_1_rlast, m_rid => f2s_1_rid,
-            m_rvalid => f2s_1_rvalid, m_rready => f2s_1_rready,
-            dout => f2s1_dout, dout_valid => f2s1_dout_valid,
-            busy => f2s1_busy, done => f2s1_done, err => f2s1_err
-        );
-
-    f2s_1_awaddr  <= (others => '0');
-    f2s_1_awlen   <= (others => '0');
-    f2s_1_awid    <= (others => '0');
-    f2s_1_awsize  <= "011";
-    f2s_1_awburst <= "01";
-    f2s_1_awlock  <= "00";
-    f2s_1_awcache <= (others => '0');
-    f2s_1_awprot  <= (others => '0');
-    f2s_1_awvalid <= '0';
-    f2s_1_wdata   <= (others => '0');
-    f2s_1_wstrb   <= (others => '0');
-    f2s_1_wlast   <= '0';
-    f2s_1_wvalid  <= '0';
-    f2s_1_wid     <= (others => '0');
-    f2s_1_bready  <= '1';
-
-    ---------------------------------------------------------------------------
-    -- F2S_2: accumulator / pixel write with the BVALID barrier.
-    ---------------------------------------------------------------------------
-    u_f2s2 : entity work.axi3_write_engine
-        port map (
-            clk => clk_100_clk, rst_n => rst_n,
-            start => f2s2_go, base_addr => f2s2_base, beats => f2s2_beats,
-            m_awaddr => f2s_2_awaddr, m_awlen => f2s_2_awlen,
-            m_awid => f2s_2_awid, m_awsize => f2s_2_awsize,
-            m_awburst => f2s_2_awburst, m_awlock => f2s_2_awlock,
-            m_awcache => f2s_2_awcache, m_awprot => f2s_2_awprot,
-            m_awvalid => f2s_2_awvalid, m_awready => f2s_2_awready,
-            m_wdata => f2s_2_wdata, m_wstrb => f2s_2_wstrb,
-            m_wlast => f2s_2_wlast, m_wvalid => f2s_2_wvalid,
-            m_wready => f2s_2_wready, m_wid => f2s_2_wid,
-            m_bresp => f2s_2_bresp, m_bvalid => f2s_2_bvalid,
-            m_bready => f2s_2_bready,
-            din => f2s2_din, din_valid => f2s2_din_valid,
-            din_ready => f2s2_din_ready,
-            busy => f2s2_busy, done => f2s2_done, err => f2s2_err
-        );
-
-    f2s_2_araddr  <= (others => '0');
-    f2s_2_arlen   <= (others => '0');
-    f2s_2_arid    <= (others => '0');
-    f2s_2_arsize  <= "011";
-    f2s_2_arburst <= "01";
-    f2s_2_arlock  <= "00";
-    f2s_2_arcache <= (others => '0');
-    f2s_2_arprot  <= (others => '0');
-    f2s_2_arvalid <= '0';
-    f2s_2_rready  <= '1';
-
-    ---------------------------------------------------------------------------
-    -- Ring fill: drain 4 int16 samples from each 64-bit beat, one per clock.
-    ---------------------------------------------------------------------------
-    process (clk_100_clk)
-    begin
-        if rising_edge(clk_100_clk) then
-            if rst_n = '0' then
-                fill_act    <= '0';
-                fill_cnt    <= (others => '0');
-                fill_ch     <= (others => '0');
-                fill_k      <= (others => '0');
-                ring_wr_en  <= '0';
-            else
-                if f2s0_dout_valid = '1' then
-                    fill_buf  <= f2s0_dout;
-                    fill_cnt  <= (others => '0');
-                    fill_act  <= '1';
-                    ring_wr_en <= '0';
-                elsif fill_act = '1' then
-                    ring_wr_en <= '1';
-                    case fill_cnt is
-                        when "00"   => ring_wr_data <= signed(fill_buf(15 downto 0));
-                        when "01"   => ring_wr_data <= signed(fill_buf(31 downto 16));
-                        when "10"   => ring_wr_data <= signed(fill_buf(47 downto 32));
-                        when others => ring_wr_data <= signed(fill_buf(63 downto 48));
-                    end case;
-                    ring_wr_ch <= fill_ch + resize(fill_cnt, C_CHANNELS_AW);
-
-                    if fill_cnt = 3 then
-                        fill_cnt   <= (others => '0');
-                        fill_act   <= '0';
-                        ring_wr_en <= '0';
-                        fill_ch    <= fill_ch + 4;
-                        fill_k     <= fill_k + 1;
-                    else
-                        fill_cnt <= fill_cnt + 1;
-                    end if;
-                else
-                    ring_wr_en <= '0';
-                end if;
-            end if;
-        end if;
-    end process;
-
-    ring_wr_k <= fill_k;
-
-    ---------------------------------------------------------------------------
-    -- Post-DAS: line buffer -> Hilbert -> envelope -> log2 -> pixel packer.
-    -- Only the final angle runs this path (AGENTS.md invariant 6); the
-    -- enable/N_pw decode that decides when is part of the sequencer, which this
-    -- skeleton does not yet have.
-    ---------------------------------------------------------------------------
-    lbuf_wr_row <= row_index(3 downto 0);
-
-    u_lbuf : entity work.hilbert_linebuf
-        port map (
-            clk => clk_100_clk,
-            wr_en => pixel_valid, wr_row => lbuf_wr_row,
-            wr_col => col_index, wr_data => pixel_acc,
-            rd_col => col_index, rd_data => lbuf_rd, bypass => lbuf_bypass
-        );
-
-    u_fir : entity work.hilbert_fir
-        port map (
-            clk => clk_100_clk, rst_n => rst_n,
-            din => lbuf_rd, valid => pixel_valid,
-            i_out => fir_i, q_out => fir_q, q_valid => fir_valid
-        );
-
-    u_env : entity work.envelope
-        port map (
-            clk => clk_100_clk, rst_n => rst_n,
-            i_in => fir_i, q_in => fir_q, valid_in => fir_valid,
-            gain_shift => gain_shift,
-            mag => env_mag, mag_valid => env_valid
-        );
-
-    u_log : entity work.log2_lut
-        port map (
-            clk => clk_100_clk, rst_n => rst_n,
-            mag => env_mag, valid_in => env_valid,
-            ref_log2 => log_ref, debug_x2 => debug_x2,
-            pixel => pix_code, pix_valid => pix_valid
-        );
-
-    ---------------------------------------------------------------------------
-    -- Pixel packer: eight uint8 pixels per 64-bit beat.
-    ---------------------------------------------------------------------------
-    process (clk_100_clk)
-    begin
-        if rising_edge(clk_100_clk) then
-            if rst_n = '0' then
-                pix_buf    <= (others => '0');
-                pix_cnt    <= (others => '0');
-                beat_buf   <= (others => '0');
-                beat_valid <= '0';
-            else
-                beat_valid <= '0';
-                if pix_valid = '1' then
-                    pix_buf <= std_logic_vector(pix_code) & pix_buf(63 downto 8);
-                    if pix_cnt = 7 then
-                        pix_cnt    <= (others => '0');
-                        beat_buf   <= std_logic_vector(pix_code) & pix_buf(63 downto 8);
-                        beat_valid <= '1';
-                    else
-                        pix_cnt <= pix_cnt + 1;
-                    end if;
-                end if;
-            end if;
-        end if;
-    end process;
-
-    ---------------------------------------------------------------------------
-    -- Frame sequence: the frame in PIXEL_POOL (us_csr_map.h FRAME_SEQ).
-    -- Until the pixel sequencer exists the only frame-level event the skeleton
-    -- has is the F2S_2 completion, so that is what advances it; the sequencer
-    -- owns this counter in Milestone B.
-    ---------------------------------------------------------------------------
-    process (clk_100_clk)
-    begin
-        if rising_edge(clk_100_clk) then
-            if rst_n = '0' then
-                frame_seq <= (others => '0');
-            elsif f2s2_done = '1' then
-                frame_seq <= frame_seq + 1;
-            end if;
-        end if;
-    end process;
-
-    f2s2_din       <= beat_buf;
-    f2s2_din_valid <= beat_valid and f2s2_din_ready;
-
-    ---------------------------------------------------------------------------
-    -- Status counters.
-    ---------------------------------------------------------------------------
-    process (clk_100_clk)
-    begin
-        if rising_edge(clk_100_clk) then
-            if f2s0_dout_valid = '1' then
-                f2s0_count <= f2s0_count + 1;
-            end if;
-            if f2s1_dout_valid = '1' then
-                f2s1_count <= f2s1_count + 1;
-                if unsigned(f2s1_dout(17 downto 0)) > frame_peak then
-                    frame_peak <= unsigned(f2s1_dout(17 downto 0));
-                end if;
-            end if;
-            if f2s2_done = '1' then
-                f2s2_count <= f2s2_count + 1;
-            end if;
-        end if;
-    end process;
-
-    ---------------------------------------------------------------------------
-    -- Status LEDs: lock, frame completion, pixel activity, watermark error.
+    -- Status LEDs: lock, sequencer busy, error, and the low frame counter bits.
     ---------------------------------------------------------------------------
     LED(0) <= pll_locked_export;
-    LED(1) <= f2s2_done;
-    LED(2) <= pix_valid;
-    LED(3) <= wm_err;
-    LED(7 downto 4) <= std_logic_vector(frame_seq(3 downto 0));
+    LED(1) <= dbg_busy;
+    LED(2) <= dbg_err;
+    LED(3) <= '0';
+    LED(7 downto 4) <= std_logic_vector(dbg_frame_seq(3 downto 0));
 
 end architecture rtl;

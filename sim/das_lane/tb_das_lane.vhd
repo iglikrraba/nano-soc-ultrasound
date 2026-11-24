@@ -163,6 +163,7 @@ begin
         port map (
             clk     => clk,
             wr_en   => lut_we,
+            wr_all  => '0',
             wr_lane => unsigned(lut_lane),
             wr_addr => unsigned(lut_addr),
             wr_data => unsigned(lut_data),

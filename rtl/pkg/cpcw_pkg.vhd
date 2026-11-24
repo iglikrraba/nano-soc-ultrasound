@@ -106,8 +106,9 @@ package cpcw_pkg is
     --   [50:34] row_min    UQ12.6 first active tap
     --   [67:51] row_max    UQ12.6 last active tap
     --   [79:68] reserved / tx_delay_offset low 12 bits
+    --   [95:80] row_gain   Q1.15 aperture normaliser (Milestone B)
     ---------------------------------------------------------------------------
-    constant C_GEOM_BITS : natural := 80;
+    constant C_GEOM_BITS : natural := 96;
     subtype t_geom is std_logic_vector(C_GEOM_BITS-1 downto 0);
 
     ---------------------------------------------------------------------------

@@ -8,11 +8,16 @@
  * interface, so Core 1 arming it cannot disturb Core 0, and Core 0's own use of
  * its private timer is completely independent.
  *
- * The private timer counts at the MPCore peripheral clock. On Cyclone V that is
- * the MPU clock divided by two, which is why US_MPU_TIMER_HZ is not
- * configCPU_CLOCK_HZ. VERIFY at bring-up: read the boot log's CPU frequency
- * and check a 1 s tick count against the global timer before trusting frame
- * timing measurements.
+ * The private timer counts at the MPCore peripheral clock, not the MPU core
+ * clock. Measured on the DE0-Nano-SoC at bring-up (`clk_summary`):
+ *
+ *     mpuclk         = 925,000,000 Hz
+ *     mpu_periph_clk = 231,250,000 Hz   (mpuclk / 4, timer@fffec600)
+ *
+ * The old 800/400 MHz pair was the nominal Altera SDRAM-controller PLL
+ * frequency, not the clock the A9 MPCore actually runs from. Using it made
+ * every microsecond measurement (tick reload, scan_us, frame jitter) 15.6 %
+ * short. These are the measured values.
  */
 #ifndef CORE1_TICK_H
 #define CORE1_TICK_H
@@ -30,9 +35,15 @@
 #define US_MPU_TIMER_IRQ_EN     (1u << 2)
 #define US_MPU_TIMER_PRESCALER  (1u << 8)   /* divide by 256, 0 = divide by 1 */
 
-/* A9 MPCore peripheral clock = MPU clock / 2. */
-#define US_CORE1_CPU_HZ         800000000u
-#define US_MPU_TIMER_HZ         (US_CORE1_CPU_HZ / 2u)
+/* Measured `mpuclk`; FreeRTOS scheduling constant and nothing else. */
+#define US_CORE1_CPU_HZ         925000000u
+
+/* Measured `mpu_periph_clk`, the Cortex-A9 MPCore peripheral clock that
+ * drives timer@fffec600 (private timer, global timer) and the GIC. It is
+ * mpuclk / 4, not / 2. This is the frequency of `core1_tick_counter()` and
+ * therefore of every microsecond jitter/scan measurement. */
+#define US_CORE1_PERIPH_HZ      231250000u
+#define US_MPU_TIMER_HZ         US_CORE1_PERIPH_HZ
 
 void core1_tick_init(uintptr_t timer_base, uint32_t timer_hz, uint32_t tick_hz);
 

@@ -46,7 +46,7 @@ PREFIXLEN=${PREFIXLEN:-24}
 GATEWAY=${GATEWAY:-192.168.10.1}
 ROOT_PASSWORD=${ROOT_PASSWORD:-usbeamformer}
 
-PKGS="systemd,udev,ifupdown,openssh-server,kmod,iproute2,ethtool,net-tools,procps,libstdc++6,iputils-ping,ca-certificates"
+PKGS="systemd,systemd-sysv,udev,ifupdown,openssh-server,kmod,iproute2,ethtool,net-tools,procps,libstdc++6,iputils-ping,ca-certificates"
 
 TARBALL=$ROOTFS_DIR/debian-$SUITE-$ARCH.tar
 
@@ -297,6 +297,7 @@ for p in boot/us_beamformer.ko boot/us_beamformer.dtbo boot/core1.bin \
 	 usr/local/bin/us_daemon \
 	 usr/local/bin/cpwc_neon.arm usr/local/bin/setup_rt_ingest.sh \
 	 etc/network/interfaces etc/sysctl.d/90-us-ingest.conf \
+	 sbin/init sbin/reboot \
 	 usr/sbin/sshd usr/sbin/ethtool usr/sbin/insmod; do
 	if grep -qx "$p" "$TARBALL.list"; then
 		printf '  ok   %s\n' "$p"
