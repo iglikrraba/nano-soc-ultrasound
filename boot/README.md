@@ -422,6 +422,212 @@ sysctl net.core.rmem_max          # 4194304
 If step 1 shows `0x000400F9`, the preloader on the card is older than this
 commit: rebuild `u-boot-with-spl.sfp`, re-`dd` it, and re-check.
 
+## Milestone C — software bring-up and live capture runbook
+
+Milestone B ended with a bit-exact full-system simulation and a signed-off
+bitstream; Milestone C is the first live frame. Nothing here programs hardware:
+the card steps are yours to run, and every command below is read-only on the
+device except the three `cp`/`install` lines that replace artefacts.
+
+### What changed since the last boot
+
+| Artefact | Where it lives on the card | Re-copy when |
+| --- | --- | --- |
+| `nano_soc_us.rbf` | FAT **p2** (U-Boot `mmc 0:2`) | the fabric RTL changed |
+| `core1_stub.bin` | FAT **p2** (`fatload … 0xFFFFFE00`) | `sw/core1/boot_stub.S` changed |
+| `core1.bin` | ext4 **p3**, `/boot/core1.bin` | `sw/core1/` changed (loaded by Linux) |
+| `us_beamformer.ko` | ext4 **p3**, `/boot/us_beamformer.ko` | `sw/hps/driver/` or the kernel tree changed |
+| `us_daemon` | ext4 **p3**, `/usr/local/bin/us_daemon` | `sw/hps/app/` changed |
+| `boot.scr` | FAT **p2** | `boot/boot.cmd` changed |
+| `zImage`, `.dtb`, `.dtbo` | FAT **p2** | kernel or overlay changed |
+
+Build/refresh them first (nothing lands in the work tree):
+
+```sh
+boot/build_boot_stack.sh rbf        # .sof -> nano_soc_us.rbf (+ uncompressed)
+boot/build_boot_stack.sh core1      # core1.bin + core1_stub.bin
+boot/build_boot_stack.sh driver     # us_beamformer.ko against $SOCK_BUILD/linux
+boot/build_boot_stack.sh daemon     # us_daemon, static armhf
+```
+
+Everything lands in `${SOCK_BUILD:-/media/igli/externaldrive/soc-build}/boot/`.
+
+### 1. Update the card
+
+**Fabric / boot files (FAT p2).** This is the usual iteration: the RBF is 1.9 MB
+and U-Boot reads it from partition 2 (`boot.cmd` hardcodes `mmc 0:2`).
+
+```sh
+lsblk -o NAME,SIZE,TYPE,MODEL,TRAN       # confirm /dev/sdX is the card
+sudo mount /dev/sdX2 /mnt
+sudo cp /media/igli/externaldrive/soc-build/boot/nano_soc_us.rbf /mnt/
+# only if they changed:
+sudo cp /media/igli/externaldrive/soc-build/boot/core1_stub.bin \
+        /media/igli/externaldrive/soc-build/boot/boot.scr /mnt/
+sync && sudo umount /mnt
+```
+
+**Core 1 image and user space (ext4 p3).** Use this when only the ARM side
+moved; it avoids rebuilding the whole rootfs.
+
+```sh
+sudo mount /dev/sdX3 /mnt
+sudo install -m 0644 /media/igli/externaldrive/soc-build/boot/core1.bin        /mnt/boot/core1.bin
+sudo install -m 0644 /media/igli/externaldrive/soc-build/boot/us_beamformer.ko /mnt/boot/us_beamformer.ko
+sudo install -m 0755 /media/igli/externaldrive/soc-build/boot/us_daemon        /mnt/usr/local/bin/us_daemon
+sync && sudo umount /mnt
+```
+
+**Whole rootfs (container, no root on this host).** `mmdebstrap` needs
+`uidmap`/`newuidmap`, which this host does not have, so the filesystem half runs
+in a throwaway Debian container that reuses the host-staged binaries:
+
+```sh
+STAGE_ONLY=1 boot/mk_rootfs.sh                       # cross-build + stage only
+docker run --rm --privileged -e MMD_MODE=root -e REUSE_STAGE=1 \
+  -v "$PWD:$PWD" \
+  -v /media/igli/externaldrive/soc-build:/media/igli/externaldrive/soc-build \
+  -w "$PWD" debian:trixie sh -c '
+    mount -t binfmt_misc none /proc/sys/binfmt_misc
+    apt-get update -qq && apt-get install -y -qq mmdebstrap
+    ./boot/mk_rootfs.sh'
+
+# then extract onto a *fresh* p3 (extracting over an old rootfs leaves stale
+# files behind):
+sudo mount /dev/sdX3 /mnt
+sudo tar -xpf /media/igli/externaldrive/soc-build/rootfs/debian-trixie-armhf.tar -C /mnt
+sync && sudo umount /mnt
+```
+
+`STAGE_ONLY=1` re-cross-builds `udp_ingest`, `core1_loader`, `cpwc_neon.arm`
+and `us_daemon` into `$SOCK_BUILD/rootfs-stage/` and prints `file(1)` for each,
+so a wrong architecture or a dynamic link is visible before the container runs.
+
+### 2. Boot checks (UART, before anything is started)
+
+```sh
+# Preloader accepted the SDR PLL: 400 MHz, not the old 80 MHz solution.
+md.l 0xFFD040C0 1                  # 0x000000F9
+md.l 0xFFD040C8 1                  # ddrdqsclk 1
+
+# The bitstream is configured and the bridges are up.
+cat /sys/class/fpga_manager/fpga0/state              # operating
+dmesg | grep -iE 'fpga|bridge|sdram'                 # no "configuration error"
+
+# CSR identity + geometry, the four values the driver probe refuses to guess.
+devmem 0xFF200000 32               # 0x00020000  VERSION (major 2)
+devmem 0xFF200040 32               # 0x00000100  LATERAL 256
+devmem 0xFF200044 32               # 0x00000300  DEPTH   768
+devmem 0xFF20004C 32               # 0x00000700  SAMPLES 1792
+devmem 0xFF200018 32               # 0x00000000  FRAME_SEQ, nothing armed yet
+
+# Driver: probe gates on major version + geometry and maps the five arenas.
+insmod /boot/us_beamformer.ko
+dmesg | tail -5                    # "ready: irq 49, csr @0xff200000, pools …"
+ls -l /dev/us_beamformer
+
+# Core 1 comes up in 64 KiB of OCRAM and publishes the shared block at
+# 0x3F585000 (US_POOL_PHYS_BASE + US_CORE1_SHARED_OFFSET); the tracker
+# telemetry sits at +0x40, the ROI mailbox at +0x400 (us_display_proto.h).
+core1_loader /boot/core1.bin
+devmem 0x3F585000 32               # 0x55534246  'USBF' magic
+devmem 0x3F58501C 32               # 0x00000000  halt_reason = NONE
+```
+
+`halt_reason` is at offset 28 and is the one field that tells you Core 1 died:
+`1` = shared block unreachable, `2` = `configASSERT`. `frames_done` (offset 8)
+and `irq_count` (offset 12) stay 0 until the fabric raises GIC 72.
+
+### 3. Live capture
+
+Board side, on the bench link (`eth0` = `192.168.10.2/24`):
+
+```sh
+sysctl net.core.rmem_max                          # 4194304 (from /etc/sysctl.d)
+us_daemon --rf-port 5000 --listen 0.0.0.0:7000 --verbose --frames 0
+#   --no-shared   if /dev/mem is restricted; frames still stream, telemetry off
+#   --frames N    stop after N exported frames
+```
+
+Host side: `host/probe.py` has no remote-stream subcommand yet, so the sender is
+`probe.send_frame()` — the same function the loopback self-test uses, pointed at
+the board. A synthetic chirp is enough to move every counter:
+
+```sh
+uv run python - <<'PY'
+import socket, time
+import numpy as np
+from host import probe
+
+n_ax, n_el = probe.N_AX, probe.N_EL
+t = np.arange(n_ax, dtype=np.float64)
+s = np.sin(2 * np.pi * (0.02 * t + 1e-5 * t * t))           # chirp along depth
+apod = np.hanning(n_el)
+frame = np.empty((1, n_ax, n_el), np.int16)                  # N_pw = 1
+frame[0] = (9000.0 * np.outer(s, apod)).astype(np.int16)
+
+sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+sock.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 1 << 22)
+for seq in range(1, 401):                                    # ~6 s at 63.6 FPS
+    probe.send_frame(sock, ("192.168.10.2", 5000), frame, frame_seq=seq)
+    time.sleep(0.0157)                                       # 15.73 ms/angle
+PY
+```
+
+Watch the fabric move while it runs (a second shell on the board):
+
+```sh
+while :; do
+  printf 'seq=%d peak=%d status=0x%x\n' \
+    $(( $(devmem 0xFF200018 32) )) $(( $(devmem 0xFF20009C 32) )) \
+    $(( $(devmem 0xFF200008 32) ))
+  sleep 1
+done
+cat /sys/class/us_beamformer/us_beamformer/{frames,irq_count,spurious_irq,fifo_overrun}
+```
+
+### 4. Pass criteria
+
+| Signal | Where | Pass |
+| --- | --- | --- |
+| `FRAME_SEQ` | `0xFF200018` | increments once per angle set, wraps at 65,536 |
+| Frame rate | `ΔFRAME_SEQ / Δt` | **63.6 / 21.2 / 12.7 FPS** for `N_pw` 1/3/5 → 15.73 / 47.2 / 78.7 ms; a *derived* number, not a target |
+| `FRAME_COUNT` | `0xFF20005C` | equals sysfs `frames` equals `irq_count` (one IRQ per frame) |
+| `FRAME_PEAK_ENV` | `0xFF20009C` | **non-zero** and within a few percent of the previous frame; 18-bit |
+| `LOG_REF_PEAK` | `0xFF200098` | equals the *previous* frame's `FRAME_PEAK_ENV` once `auto_peak=1` is re-arming |
+| `STATUS` | `0xFF200008` | bit1 IDLE between frames, bit2 `TABLE_LOADED`, bit3 `ACC_IN_DDR`, **bit4 `ERR_BVALID` clear** |
+| sysfs | `/sys/class/us_beamformer/us_beamformer/` | `spurious_irq 0`, `fifo_overrun 0`, `started 1` |
+| Core 1 | `0x3F585000` | magic `0x55534246`, `halt_reason 0`, `frames_done` tracks `irq_count` |
+| `us_daemon` | stdout | `N frames, N × 196,704 B, telemetry valid > 0, 0 ingest drops` |
+| Ingest | `udp_ingest` stats | `bad 0`, `seq_gaps 0`; `angles_complete` = `N_pw` per frame. One `bad` per oversize datagram is a `payload_len` mismatch, not a loss |
+
+### 5. Two contract findings to read the numbers with
+
+1. **Frame 0 is a calibration frame.** `LOG_REF_PEAK` is 0 until the first
+   `FRAME_DONE`, and the fabric has no in-frame fallback: with a zero reference
+   `log2(m) − log2(0)` is the absolute log2, so every pixel of frame 0 saturates
+   to 255. Discard it, and do not judge the image on the first frame after
+   `START` or a module reload.
+2. **`FRAME_SEQ` counts completed frames, not the frame index in the pool.** The
+   sequencer increments it in `FRAME_END`, so the first frame's pixels sit in
+   bank A while `FRAME_SEQ` reads 1 — i.e. the bank of record is
+   `(FRAME_SEQ − 1) & 1`, while `us_csr_map.h`, ADR-0003 §3 and the daemon use
+   `FRAME_SEQ & 1`. Consequences on the current bitstream: a consumer that
+   selects the bank from `FRAME_SEQ` reads one frame behind the reported
+   sequence, and the very first export can read an unwritten bank. The images
+   are still valid frames; fixing the phase is an ADR decision (publish
+   `seq_cnt` at arm time, or change the UAPI), so it is deliberately not
+   patched here. See `docs/journal/2026-11-24.md`.
+3. **The arm is not phase-locked to ingest completion.** `US_IOCTL_START` arms
+   immediately and every `FRAME_DONE` re-arms with `next_bank ^= 1`; nothing
+   waits for "the sender has finished filling bank *b*". While the sender
+   outruns the fabric (the bench case above, 63.6 FPS of ingest against
+   63.6 FPS of fabric) the bank is complete by the time the fabric reads it, and
+   `DROP_COUNT` stays 0. If the sender is *slower*, the fabric re-reads a
+   partially written bank and the image is torn or stale with no counter
+   showing it. Handing the completed RF frame to the driver as the arm trigger
+   is the follow-up; until then, pace the sender at or above the frame rate.
+
 ## Verification performed on the built artifacts
 
 ```sh
