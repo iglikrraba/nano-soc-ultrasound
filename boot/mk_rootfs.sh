@@ -297,9 +297,20 @@ for p in boot/us_beamformer.ko boot/us_beamformer.dtbo boot/core1.bin \
 	 usr/local/bin/us_daemon \
 	 usr/local/bin/cpwc_neon.arm usr/local/bin/setup_rt_ingest.sh \
 	 etc/network/interfaces etc/sysctl.d/90-us-ingest.conf \
-	 sbin/init sbin/reboot \
 	 usr/sbin/sshd usr/sbin/ethtool usr/sbin/insmod; do
 	if grep -qx "$p" "$TARBALL.list"; then
+		printf '  ok   %s\n' "$p"
+	else
+		printf '  MISS %s\n' "$p" >&2
+		missing=1
+	fi
+done
+# systemd-sysv entry points. trixie is merged-/usr: /sbin is a symlink to
+# usr/sbin, so the tar carries usr/sbin/init, not sbin/init. Accept either
+# layout rather than pinning the tarball to one package version.
+for p in init reboot; do
+	if grep -qx "sbin/$p" "$TARBALL.list" || \
+	   grep -qx "usr/sbin/$p" "$TARBALL.list"; then
 		printf '  ok   %s\n' "$p"
 	else
 		printf '  MISS %s\n' "$p" >&2
