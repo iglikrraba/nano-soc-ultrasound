@@ -52,6 +52,7 @@
 #include <string>
 #include <vector>
 
+#include "core1_boot.h"		/* struct core1_shared: 'USBF' + halt_reason */
 #include "udp_ingest.hpp"
 #include "us_beamformer_uapi.h"
 #include "us_csr_map.h"
@@ -187,7 +188,9 @@ public:
 	bool attached() const { return block_ != nullptr; }
 
 	/* Seqlock read. Returns false when the writer was mid-update in every
-	 * attempt or the magic/version are not final. */
+	 * attempt, the magic/version are not final, or Core 1 reported a halt.
+	 * 'USTK' on its own is not proof of life: Core 1 publishes it before the
+	 * scheduler starts, and a core that asserts later leaves it set. */
 	bool read(us_tracker_telemetry *out) const;
 
 	/* Publish a ROI to the Core 1 mailbox. The sequence is bumped last, after
@@ -197,6 +200,11 @@ public:
 
 	uint32_t applied_seq() const;
 	uint32_t status() const;
+
+	/* True when Core 1 owns the block but reported a halt. `reason` is
+	 * optional. read() already refuses to publish telemetry in that state;
+	 * this exists so the daemon can say why telemetry is invalid. */
+	bool attached_halted(uint32_t *reason) const;
 
 private:
 	volatile uint8_t *block_ = nullptr;

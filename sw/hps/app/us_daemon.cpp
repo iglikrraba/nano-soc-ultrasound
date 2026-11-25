@@ -427,13 +427,17 @@ void SharedTelemetry::attach(volatile uint8_t *block, size_t bytes)
 bool SharedTelemetry::read(us_tracker_telemetry *out) const
 {
 	const volatile struct us_tracker_telemetry *t;
+	const volatile struct core1_shared *sh;
 
 	if (block_ == nullptr || out == nullptr || bytes_ <
-	    US_TRACKER_SHARED_OFFSET + sizeof(struct us_tracker_telemetry))
+	    US_TRACKER_SHARED_OFFSET + sizeof(struct us_tracker_telemetry) ||
+	    bytes_ < offsetof(struct core1_shared, halt_reason) +
+			     sizeof(sh->halt_reason))
 		return false;
 
 	t = reinterpret_cast<const volatile struct us_tracker_telemetry *>(
 		block_ + US_TRACKER_SHARED_OFFSET);
+	sh = reinterpret_cast<const volatile struct core1_shared *>(block_);
 
 	for (int attempt = 0; attempt < 4; ++attempt) {
 		uint16_t s1;
@@ -477,11 +481,31 @@ bool SharedTelemetry::read(us_tracker_telemetry *out) const
 		if (snap.magic != US_TRACKER_SHARED_MAGIC ||
 		    snap.version != US_TRACKER_SHARED_VERSION)
 			continue;
+		/* Core 1 halted (assert, bad ROI config, stack overflow): whatever
+		 * it last published is stale. This is what made a halted core look
+		 * healthy with telemetry_valid > 0 (journal 2026-11-25, G4). */
+		if (sh->halt_reason != CORE1_HALT_NONE)
+			continue;
 
 		*out = snap;
 		return true;
 	}
 	return false;
+}
+
+bool SharedTelemetry::attached_halted(uint32_t *reason) const
+{
+	const volatile struct core1_shared *sh;
+
+	if (block_ == nullptr ||
+	    bytes_ < offsetof(struct core1_shared, halt_reason) +
+			     sizeof(sh->halt_reason))
+		return false;
+
+	sh = reinterpret_cast<const volatile struct core1_shared *>(block_);
+	if (reason != nullptr)
+		*reason = sh->halt_reason;
+	return sh->halt_reason != CORE1_HALT_NONE;
 }
 
 uint32_t SharedTelemetry::applied_seq() const
@@ -1474,6 +1498,19 @@ int main(int argc, char **argv)
 			"us_daemon: Core 1 telemetry unavailable (%s); "
 			"frames still stream, ROI mailbox disabled\n",
 			e.c_str());
+
+	/* A mapped block whose Core 1 has halted still streams frames, but every
+	 * telemetry field in the header is zeros and the ROI mailbox is dead.
+	 * Say which of the two it is instead of leaving the operator to guess. */
+	if (shm.attached() && !quiet) {
+		uint32_t why = 0;
+
+		if (shm.attached_halted(&why))
+			fprintf(stderr,
+				"us_daemon: Core 1 halted (halt_reason %u); "
+				"telemetry reported invalid, ROI mailbox dead\n",
+				why);
+	}
 
 	if (!link.open(link_cfg, &e)) {
 		fprintf(stderr, "us_daemon: display link: %s\n", e.c_str());

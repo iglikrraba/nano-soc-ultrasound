@@ -9,7 +9,10 @@
 #   make clean
 CXX      ?= g++
 CXXFLAGS ?= -std=c++20 -O2 -g -Wall -Wextra -Wpedantic -Werror
-CPPFLAGS += -I. -I../../include
+# -I../../core1 puts core1_boot.h (struct core1_shared) on the path for every
+# target: the daemon reads halt_reason out of the same frozen block, and the
+# loader already needs the OCRAM layout from it.
+CPPFLAGS += -I. -I../../include -I../../core1
 LDFLAGS  +=
 LDLIBS   += -pthread
 
@@ -83,13 +86,13 @@ check-cross:
 	@file us_daemon.arm us_daemon_test.arm
 
 # Core 1 image loader. The header constants come from sw/core1/core1_boot.h;
-# -I../../core1 keeps one definition of the OCRAM layout.
+# -I../../core1 comes from CPPFLAGS so the OCRAM layout has one definition.
 core1_load: core1_loader.cpp core1_loader.hpp ../../core1/core1_boot.h
-	$(CXX) $(CXXFLAGS) $(CPPFLAGS) -I../../core1 -o $@ core1_loader.cpp $(LDFLAGS)
+	$(CXX) $(CXXFLAGS) $(CPPFLAGS) -o $@ core1_loader.cpp $(LDFLAGS)
 
 core1_load_test: core1_load_test.cpp core1_loader.cpp core1_loader.hpp \
 		../../core1/core1_boot.h
-	$(CXX) $(CXXFLAGS) $(CPPFLAGS) -I../../core1 -DUS_CORE1_LOADER_NO_MAIN \
+	$(CXX) $(CXXFLAGS) $(CPPFLAGS) -DUS_CORE1_LOADER_NO_MAIN \
 		-o $@ core1_load_test.cpp core1_loader.cpp $(LDFLAGS)
 
 clean:

@@ -386,12 +386,6 @@ void core1_main(void)
 			__asm volatile("wfe");
 	}
 
-	CORE1_TELEMETRY->magic = US_TRACKER_SHARED_MAGIC;
-	CORE1_TELEMETRY->version = US_TRACKER_SHARED_VERSION;
-	CORE1_TELEMETRY->seq = 0u;
-	CORE1_TELEMETRY->timer_hz = US_MPU_TIMER_HZ;
-	CORE1_TELEMETRY->flags = 0u;
-
 	/* Do not acknowledge a mailbox command we have not validated; Core 1
 	 * writes only applied_seq and status, Core 0 owns everything else. */
 	s_ctrl_seq = 0u;
@@ -444,6 +438,22 @@ void core1_main(void)
 	configASSERT(xTaskCreateStatic(tracking_task, "track", CORE1_TASK_STACK_WORDS,
 				       NULL, CORE1_TASK_PRIORITY, s_task_stack,
 				       &s_task_tcb) != NULL);
+
+	/*
+	 * Publish the telemetry block last, and magic last of all. 'USTK' is
+	 * Core 0's "Core 1 is alive and tracking" signal, so it must not appear
+	 * before the interrupt path is actually ready: SPI 40 level-configured
+	 * and enabled, IRQ_ENABLE[0] set, tracking task created. Writing it
+	 * earlier made a Core 1 that had already halted with halt_reason = 2
+	 * look healthy to us_daemon (journal 2026-11-25, G4). The payload goes
+	 * first so a reader that sees the magic also sees the fields.
+	 */
+	CORE1_TELEMETRY->version = US_TRACKER_SHARED_VERSION;
+	CORE1_TELEMETRY->seq = 0u;
+	CORE1_TELEMETRY->timer_hz = US_MPU_TIMER_HZ;
+	CORE1_TELEMETRY->flags = 0u;
+	core1_dmb();
+	CORE1_TELEMETRY->magic = US_TRACKER_SHARED_MAGIC;
 
 	vTaskStartScheduler();
 

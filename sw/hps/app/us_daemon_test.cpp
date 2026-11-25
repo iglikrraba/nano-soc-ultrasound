@@ -648,6 +648,61 @@ void test_seqlock_and_mailbox(void)
 	CHECK_EQ(shm.status(), US_TRACK_CFG_OK);
 }
 
+/*
+ * G4: 'USTK' alone is not proof of life. core1_main() publishes the telemetry
+ * magic, so a core that asserts afterwards (halt_reason = 2) leaves the magic
+ * set with stale fields. Before this check existed, a halted Core 1 reported
+ * telemetry_valid > 0 with peak_env = 0 and tel_frame_seq = 0 (journal
+ * 2026-11-25).
+ */
+void test_halted_core_is_not_telemetry(void)
+{
+	std::vector<uint8_t> block(US_CORE1_SHARED_SIZE, 0);
+	us::SharedTelemetry shm;
+	us::SharedTelemetry tiny;
+	struct us_tracker_telemetry tel;
+	struct us_tracker_telemetry got;
+	volatile struct core1_shared *sh =
+		reinterpret_cast<volatile struct core1_shared *>(block.data());
+	uint32_t why = 0;
+
+	printf("== halted Core 1 is not telemetry\n");
+
+	shm.attach(block.data(), block.size());
+
+	memset(&tel, 0, sizeof(tel));
+	tel.magic = US_TRACKER_SHARED_MAGIC;
+	tel.version = US_TRACKER_SHARED_VERSION;
+	tel.frame_seq = 12;
+	tel.peak_env = 4096;
+
+	/* Healthy: magic set, halt_reason none. */
+	sh->magic = CORE1_SHARED_BLOCK_MAGIC;
+	sh->halt_reason = CORE1_HALT_NONE;
+	publish_telemetry(block, tel);
+	CHECK(shm.read(&got));
+	CHECK_EQ(got.frame_seq, 12u);
+	CHECK_EQ(got.peak_env, 4096u);
+	CHECK(!shm.attached_halted(&why));
+
+	/* core1_main() asserted after the magic was published. */
+	sh->halt_reason = CORE1_HALT_ASSERT;
+	CHECK(!shm.read(&got));
+	CHECK(shm.attached_halted(&why));
+	CHECK_EQ(why, CORE1_HALT_ASSERT);
+
+	/* A mapping too small to hold halt_reason cannot claim to be valid. */
+	tiny.attach(block.data(), offsetof(struct core1_shared, halt_reason));
+	CHECK(!tiny.read(&got));
+
+	/* Reloaded and healthy again: readable, and the reason is reported as
+	 * none rather than as a stale halt. */
+	sh->halt_reason = CORE1_HALT_NONE;
+	CHECK(shm.read(&got));
+	CHECK_EQ(got.peak_env, 4096u);
+	CHECK(!shm.attached_halted(nullptr));
+}
+
 void test_control_without_shared(void)
 {
 	MockBeamformer bf;
@@ -1308,6 +1363,7 @@ int main(void)
 
 	test_header_contract();
 	test_seqlock_and_mailbox();
+	test_halted_core_is_not_telemetry();
 	test_control_without_shared();
 	test_calibration_frame_discarded();
 	test_completed_bank_phase();

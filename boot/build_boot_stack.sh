@@ -184,6 +184,11 @@ build_daemon() {
 	mkdir -p "$DAEMON_SRC/sw/hps"
 	cp -a "$REPO/sw/hps/app" "$DAEMON_SRC/sw/hps/app"
 	cp -a "$REPO/sw/include" "$DAEMON_SRC/sw/include"
+	# us_daemon includes core1_boot.h for struct core1_shared (halt_reason), so
+	# the mirror has to carry sw/core1 as well: -I../../core1 resolves inside
+	# $DAEMON_SRC, never back into the work tree.
+	mkdir -p "$DAEMON_SRC/sw/core1"
+	cp "$REPO"/sw/core1/*.h "$DAEMON_SRC/sw/core1/"
 	(cd "$DAEMON_SRC/sw/hps/app" && rm -f us_daemon us_daemon_test \
 		udp_ingest udp_ingest_test uapi_abi_test core1_load core1_load_test \
 		us_daemon.arm us_daemon_test.arm)

@@ -12,8 +12,18 @@
  * W1C status register, AGENTS.md #8). We do not program ICFGR for SPIs: the
  * register packs 16 IDs per word, so a read-modify-write would race Core 0
  * configuring a neighbouring SPI. Instead we read it back and refuse to
- * continue if it is not level-sensitive, which turns a silent edge-triggered
+ * continue if it is edge-triggered, which turns a silent edge-triggered
  * misconfiguration into a boot-time error.
+ *
+ * Careful with the encoding. This is a Cortex-A9 (PL390), which implements the
+ * **1-N model** for SPIs: bit 0 of every ICDICFR bit-pair is read-only 1. A
+ * level-sensitive SPI therefore reads back 0b01 and an edge-triggered one
+ * 0b11 - 0b00 never appears on real silicon, even though Linux writes 0 to
+ * the whole word (drivers/irqchip/irq-gic-common.c, GICD_INT_ACTLOW_LVLTRIG).
+ * The edge/level selector is bit 1 only, which is also the bit Linux's
+ * gic_configure_irq() masks. Testing the whole pair against zero rejects a
+ * correctly configured level-sensitive interrupt and deadlocks Core 1's boot
+ * (journal 2026-11-25, G4).
  */
 #include "core1_gic.h"
 
@@ -43,6 +53,10 @@ static inline uint32_t gicd_icfgr_bits(uintptr_t gicd, uint32_t id)
 
 	return (word >> (2u * (id % 16u))) & 0x3u;
 }
+
+/* Bit 1 of an ICDICFR bit-pair: 1 = edge-triggered. Bit 0 is read-only 1 for
+ * an SPI on the Cortex-A9 1-N model, so it must not take part in the test. */
+#define GICD_ICFGR_EDGE 0x2u
 
 void core1_gic_init_bases(struct core1_gic *gic, uintptr_t gicd, uintptr_t gicc)
 {
@@ -78,7 +92,7 @@ int core1_gic_enable_spi(const struct core1_gic *gic, uint32_t id,
 	if (id < 32u || id > 1019u)
 		return -2;              /* not an SPI */
 
-	if (gicd_icfgr_bits(gic->gicd, id) != 0u)
+	if ((gicd_icfgr_bits(gic->gicd, id) & GICD_ICFGR_EDGE) != 0u)
 		return -1;              /* edge-triggered: wrong for f2h_irq0 */
 
 	mmio_w8(gic->gicd + 0x400u + id, priority);      /* IPRIORITYR[id]       */
