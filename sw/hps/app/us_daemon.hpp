@@ -2,11 +2,11 @@
 /*
  * us_daemon.hpp - Core 0 orchestrator for the CPWC pipeline.
  *
- * The daemon ties the three pieces together without copying a frame:
+ * The daemon ties the three pieces together with one bounded pixel copy:
  *
  *   RF UDP (UdpRfReceiver)  ->  RF_A/RF_B mmap  (the fabric reads them)
  *   /dev/us_beamformer      ->  FRAME_DONE       (ioctl / poll)
- *   PIX_A/PIX_B mmap        ->  display protocol (TCP stream or UDP chunks)
+ *   PIX_A/PIX_B mmap        ->  cached snapshot  ->  display protocol
  *   core1_shared (/dev/mem) <-  Core 1 telemetry and ROI mailbox
  *
  * Design points that matter:
@@ -17,8 +17,13 @@
  *     *completed* frames, so the frame of record is FRAME_SEQ - 1 and the bank
  *     to read is (FRAME_SEQ - 1) & 1 (ADR-0003 amendment 2026-11-24, C2);
  *     FRAME_SEQ == 0 means no frame has completed. The fabric is writing the
- *     other bank, which is what makes the read safe. The send path never
- *     allocates.
+ *     other bank, which is what makes the read safe.
+ *   - The pixel bank is `pgprot_writecombine` (uncached), and a byte-wise CRC
+ *     pass costs tens of milliseconds. The fabric recycles the bank every
+ *     frame period, so computing the CRC over the mapping and then sending
+ *     from it again can straddle a bank rewrite. `export_frame()` therefore
+ *     snapshots the bank exactly once into a reused cached buffer and derives
+ *     both the CRC and the wire payload from that snapshot.
  *   - The first completed frame (FRAME_SEQ == 1) is discarded: the fabric
  *     latched LOG_REF_PEAK = 0 at its start, has no in-frame fallback, and
  *     saturates every pixel to 255. It is a calibration frame, not an image
@@ -45,6 +50,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <string>
+#include <vector>
 
 #include "udp_ingest.hpp"
 #include "us_beamformer_uapi.h"
@@ -332,6 +338,10 @@ private:
 	Stats stats_{};
 	uint32_t last_seq_ = 0;
 	bool have_last_seq_ = false;
+
+	/* Reused cached snapshot of the completed pixel bank. Sized once in the
+	 * constructor, so the export path never allocates. */
+	std::vector<uint8_t> pix_snapshot_;
 
 	/* Display state mirrored from the last accepted control packet. */
 	uint32_t n_pw_ = 1;

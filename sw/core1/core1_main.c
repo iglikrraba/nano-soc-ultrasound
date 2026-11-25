@@ -421,6 +421,26 @@ void core1_main(void)
 			__asm volatile("wfe");
 	}
 
+	/*
+	 * Enable IRQ_STATUS[0]. This is the other half of the interrupt
+	 * contract: the fabric gates irq0 with `IRQ_ENABLE(0)` and
+	 * `CONTROL.IRQ_GLOBAL_EN`, and the driver deliberately enables only
+	 * bits 1 and 2 (Core 0's frame-done and the error line) while
+	 * preserving bit 0 across probe/remove. Nobody but Core 1 can set
+	 * this bit, so without it the F2H line never asserts and the tracker
+	 * only ever sees its 200 ms timeout -- the whole GIC 72 path is dead.
+	 *
+	 * Acknowledge any latch left over from a previous boot first: the GIC
+	 * is level-sensitive and the source is W1C, so a stale bit would
+	 * deliver one phantom frame. The read-modify-write keeps Core 0's bits
+	 * intact (Core 1 boots before Linux reaches the driver probe, and the
+	 * driver preserves bit 0 from its side).
+	 */
+	us_csr_irq_ack(CORE1_CSR_BASE, US_IRQ_FRAME_DONE_CORE1);
+	us_csr_write(CORE1_CSR_BASE, US_CSR_IRQ_ENABLE,
+		     us_csr_read(CORE1_CSR_BASE, US_CSR_IRQ_ENABLE) |
+		     US_IRQ_FRAME_DONE_CORE1);
+
 	configASSERT(xTaskCreateStatic(tracking_task, "track", CORE1_TASK_STACK_WORDS,
 				       NULL, CORE1_TASK_PRIORITY, s_task_stack,
 				       &s_task_tcb) != NULL);

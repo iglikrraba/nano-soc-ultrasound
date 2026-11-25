@@ -200,6 +200,11 @@ build_daemon() {
 
 build_core1() {
 	say "Core 1: FreeRTOS image + release stub"
+	# From scratch every time: us_csr_map.h and us_display_proto.h carry the
+	# interrupt/pool contract, and a build directory from before -MMD -MP has
+	# no .d files, so an incremental build can silently link an object built
+	# against the old register layout. The image is small; correctness wins.
+	rm -rf "$CORE1_OUT"
 	mkdir -p "$CORE1_OUT"
 	make -C "$REPO/sw/core1" FREERTOS_KERNEL="$FREERTOS" BUILD="$CORE1_OUT"
 	cp "$CORE1_OUT/core1_stub.bin" "$CORE1_OUT/core1.bin" "$BOOT_OUT/"

@@ -33,11 +33,12 @@ us_daemon_test: us_daemon_test.cpp us_daemon.cpp us_daemon.hpp \
 		-DUS_DAEMON_NO_MAIN -o $@ us_daemon_test.cpp us_daemon.cpp \
 		udp_ingest.cpp $(LDFLAGS) $(LDLIBS)
 
-udp_ingest: udp_ingest.cpp udp_ingest.hpp
+udp_ingest: udp_ingest.cpp udp_ingest.hpp $(US_DAEMON_INC)
 	$(CXX) $(CXXFLAGS) $(CPPFLAGS) -o $@ udp_ingest.cpp $(LDFLAGS) $(LDLIBS)
 
 # The test links the implementation without its main().
-udp_ingest_test: udp_ingest_test.cpp udp_ingest.cpp udp_ingest.hpp
+udp_ingest_test: udp_ingest_test.cpp udp_ingest.cpp udp_ingest.hpp \
+		$(US_DAEMON_INC)
 	$(CXX) $(CXXFLAGS) $(CPPFLAGS) -DUS_UDP_INGEST_NO_MAIN \
 		-o $@ udp_ingest_test.cpp udp_ingest.cpp $(LDFLAGS) $(LDLIBS)
 

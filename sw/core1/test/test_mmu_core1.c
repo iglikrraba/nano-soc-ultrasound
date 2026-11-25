@@ -34,6 +34,7 @@ static unsigned sec_b(uint32_t d) { return (d >> 2) & 0x1u; }
 static unsigned sec_xn(uint32_t d) { return (d >> 4) & 0x1u; }
 static unsigned sec_s(uint32_t d) { return (d >> 16) & 0x1u; }
 static unsigned sec_ap(uint32_t d) { return (d >> 10) & 0x3u; }
+static unsigned sec_ap2(uint32_t d) { return (d >> 15) & 0x1u; }
 static unsigned sec_domain(uint32_t d) { return (d >> 5) & 0xFu; }
 static uint32_t sec_base(uint32_t d) { return d & 0xFFF00000u; }
 
@@ -56,7 +57,9 @@ static void check_normal_nc_section(const char *what, uint32_t d)
 	CHECK(sec_b(d) == 0u);
 	CHECK(sec_s(d) == 1u);             /* shareable: two cores + fabric */
 	CHECK(sec_xn(d) == 1u);            /* never execute from a fabric buffer */
-	CHECK(sec_ap(d) == 0x3u);          /* full access */
+	CHECK(sec_ap(d) == 0x3u);          /* AP[1:0] = 11 ... */
+	CHECK(sec_ap2(d) == 0u);           /* ... AP[2] = 0 -> read/write */
+	CHECK((d & 0x8C00u) == 0x0C00u);   /* literal: APX AP1 AP0 = 0 1 1 = r/w */
 	CHECK(sec_domain(d) == 0u);
 	if (failures != before)
 		printf("  (while checking %s)\n", what);
@@ -141,6 +144,11 @@ int main(void)
 	CHECK(pg_base(l2[237]) == 0xFFFED000u);
 	CHECK(pg_b(l2[236]) == 1u);
 	CHECK(pg_base(l2[236]) == 0xFFFEC000u);
+	/* Device pages are written by Core 1 (ICCEOIR, the timer ISR/matches
+	 * registers), so they must be read/write, not AP[2]=1 read-only. */
+	CHECK(pg_ap2(l2[236]) == 0u);
+	CHECK(pg_ap10(l2[236]) == 0x3u);
+	CHECK((l2[236] & 0x230u) == 0x030u);
 	/* Private timer 0xFFFEC600 is in page 236 as well. */
 	CHECK(((0xFFFEC600u >> 12) & 0xFFu) == 236u);
 	/* CSR block 0xFF200000 is in the section-mapped device range. */
@@ -152,8 +160,13 @@ int main(void)
 	CHECK(pg_c(l2[240]) == 0u);
 	CHECK(pg_b(l2[240]) == 0u);
 	CHECK(pg_s(l2[240]) == 1u);
-	CHECK(pg_ap2(l2[240]) == 1u);
+	/* AP[2] (bit 9) is the read-only bit in the short-descriptor format:
+	 * 1 = read-only. A read-only OCRAM makes Core 1's first stack push
+	 * data-abort the moment the MMU comes on (journal 2026-11-25), and a
+	 * read-only GIC page breaks ICCEOIR. Both must be AP[2]=0, AP[1:0]=11. */
+	CHECK(pg_ap2(l2[240]) == 0u);
 	CHECK(pg_ap10(l2[240]) == 0x3u);
+	CHECK((l2[240] & 0x230u) == 0x030u);   /* literal: APX AP1 AP0 = 0 1 1 */
 	CHECK(pg_base(l2[240]) == 0xFFFF0000u);
 	CHECK(pg_xn(l2[255]) == 0u);
 	CHECK(pg_base(l2[255]) == 0xFFFFF000u);
@@ -162,6 +175,26 @@ int main(void)
 	 * between "device" and "OCRAM" must sit exactly at 0xFFFF0000. */
 	CHECK(pg_b(l2[239]) == 1u);
 	CHECK(pg_xn(l2[239]) == 1u);
+
+	/* No descriptor anywhere may be read-only. Everything mapped here is
+	 * written by Core 1: OCRAM (stack/.bss/.data), the device pages
+	 * (ICCEOIR, timer), and the DDR sections it publishes telemetry
+	 * through. This sweep is the regression guard for the AP[2] defect
+	 * that cost the Milestone C bring-up (journal 2026-11-25). */
+	{
+		int ro = 0;
+
+		for (i = 0; i < (int)CORE1_L2_ENTRIES; i++)
+			if (pg_ap2(l2[i]) != 0u)
+				ro++;
+		for (i = 0; i < (int)CORE1_L1_ENTRIES; i++) {
+			/* l1[0xFFF] is a page-table descriptor: bit 15 is part
+			 * of the table address, not AP[2]. 0 = fault entry. */
+			if (l1[i] != 0u && i != 0xFFF && sec_ap2(l1[i]) != 0u)
+				ro++;
+		}
+		CHECK(ro == 0);
+	}
 
 	/* Every entry written: no stale 0xAA left anywhere. */
 	{
@@ -197,7 +230,7 @@ int main(void)
 	free(l2);
 
 	if (failures == 0) {
-		printf("PASS mmu_core1: L1 16 KiB + L2 1 KiB, DDR/OCRAM NC, GIC device\n");
+		printf("PASS mmu_core1: L1 16 KiB + L2 1 KiB, DDR/OCRAM NC RW, GIC device RW\n");
 		return 0;
 	}
 	printf("FAILED mmu_core1: %d assertion(s)\n", failures);

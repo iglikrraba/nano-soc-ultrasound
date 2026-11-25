@@ -92,6 +92,7 @@ struct us_bf {
 	u64 irq_count;
 	u64 spurious_irq;
 	u64 overrun;
+	u64 fabric_errors;
 	u64 busy_ns;
 
 	wait_queue_head_t wait;
@@ -202,13 +203,19 @@ static void us_bf_arm_frame(struct us_bf *bf)
 /* Interrupt                                                                 */
 /* ------------------------------------------------------------------------- */
 /*
- * level-sensitive, W1C source. Two things must be true for this handler to be
- * correct on real silicon:
+ * level-sensitive, W1C source. Three things must be true for this handler to
+ * be correct on real silicon:
  *   - the status read and the W1C write happen before the GIC EOI, which the
  *     GIC does for us after we return IRQ_HANDLED;
  *   - a status word with no enabled bit is treated as spurious, not as a
  *     reason to clear everything, so a mis-routed interrupt from Core 1's
- *     side is visible in the counters instead of silently masked.
+ *     side is visible in the counters instead of silently masked;
+ *   - the error bit is masked after it is reported. `cpcw_sequencer.err_r`
+ *     latches a bus/watermark error until the fabric is reset, so clearing
+ *     IRQ_STATUS alone re-latches it on the next clock and the level line
+ *     would storm GIC 73 forever with a hard IRQ handler that cannot make
+ *     progress. Masking IRQ_ENABLE[2] drops the line; the event stays
+ *     visible in `fabric_errors` and the kernel log.
  */
 static irqreturn_t us_bf_irq(int irq, void *data)
 {
@@ -240,9 +247,19 @@ static irqreturn_t us_bf_irq(int irq, void *data)
 	if (frame_done)
 		us_bf_wr(bf, US_CSR_IRQ_STATUS, US_IRQ_FRAME_DONE_CORE0);
 	if ((status & enabled & US_IRQ_ERROR) != 0u) {
+		/* Mask first, then W1C: err_r is sticky in the fabric, so the
+		 * order is what guarantees the line drops even though the
+		 * status bit re-latches. `enabled` is the read of the whole
+		 * register, so writing it back with bit 2 cleared preserves
+		 * bit 0 (Core 1) and bit 1. */
+		us_bf_wr(bf, US_CSR_IRQ_ENABLE, enabled & ~US_IRQ_ERROR);
 		us_bf_wr(bf, US_CSR_IRQ_STATUS, US_IRQ_ERROR);
-		dev_warn_ratelimited(bf->dev,
-				     "fabric reported an error (BVALID barrier?)\n");
+		spin_lock_irqsave(&bf->lock, flags);
+		bf->fabric_errors++;
+		spin_unlock_irqrestore(&bf->lock, flags);
+		dev_err_ratelimited(bf->dev,
+				    "fabric error (sticky: DMA/ring watermark); "
+				    "error IRQ masked, restart needed\n");
 	}
 
 	now = ktime_get_mono_fast_ns();
@@ -468,6 +485,7 @@ static long us_bf_ioctl(struct file *filp, unsigned int cmd, unsigned long arg)
 		bf->irq_count = 0;
 		bf->spurious_irq = 0;
 		bf->overrun = 0;
+		bf->fabric_errors = 0;
 		bf->busy_ns = 0;
 		spin_unlock_irq(&bf->lock);
 		break;
@@ -656,6 +674,7 @@ static const struct file_operations us_bf_fops = {
 US_ATTR_RO(irq_count, bf->irq_count);
 US_ATTR_RO(spurious_irq, bf->spurious_irq);
 US_ATTR_RO(fifo_overrun, bf->overrun);
+US_ATTR_RO(fabric_errors, bf->fabric_errors);
 US_ATTR_RO(busy_ns, bf->busy_ns);
 US_ATTR_RO(frames, us_bf_rd(bf, US_CSR_FRAME_COUNT));
 US_ATTR_RO(frame_seq, bf->frame.frame_seq);
@@ -699,6 +718,7 @@ static struct attribute *us_bf_attrs[] = {
 	&dev_attr_irq_count.attr,
 	&dev_attr_spurious_irq.attr,
 	&dev_attr_fifo_overrun.attr,
+	&dev_attr_fabric_errors.attr,
 	&dev_attr_busy_ns.attr,
 	&dev_attr_frames.attr,
 	&dev_attr_frame_seq.attr,
@@ -865,10 +885,17 @@ static int us_bf_probe(struct platform_device *pdev)
 		return ret;
 	}
 
-	/* Enable only our bit. Bit 0 belongs to Core 1 (GIC 72) and must stay
-	 * untouched in this register. */
-	us_bf_wr(bf, US_CSR_IRQ_ENABLE, US_IRQ_FRAME_DONE_CORE0 | US_IRQ_ERROR);
-	us_bf_wr(bf, US_CSR_IRQ_STATUS, US_IRQ_ALL);	/* clear stale latches */
+	/* Enable only our bits, preserving bit 0. Bit 0 belongs to Core 1
+	 * (GIC 72): Core 1 sets it at boot and the level line is its frame
+	 * interrupt, so a blind write here would silently kill the tracker.
+	 * Bit 2 (ERROR) is enabled because a fabric error is worth a line;
+	 * the handler masks it on the first occurrence because the fabric's
+	 * `err_r` is sticky until a reset (see us_bf_irq()). */
+	us_bf_wr(bf, US_CSR_IRQ_ENABLE,
+		 (us_bf_rd(bf, US_CSR_IRQ_ENABLE) & US_IRQ_FRAME_DONE_CORE1) |
+		 US_IRQ_FRAME_DONE_CORE0 | US_IRQ_ERROR);
+	us_bf_wr(bf, US_CSR_IRQ_STATUS,
+		 US_IRQ_FRAME_DONE_CORE0 | US_IRQ_ERROR);	/* own stale latches only */
 
 	platform_set_drvdata(pdev, bf);
 
@@ -912,7 +939,10 @@ static void us_bf_remove(struct platform_device *pdev)
 	struct us_bf *bf = platform_get_drvdata(pdev);
 
 	mutex_lock(&bf->ioctl_lock);
-	us_bf_wr(bf, US_CSR_IRQ_ENABLE, 0);
+	/* Preserve Core 1's bit: unloading the module must not disarm the
+	 * tracker's GIC 72 source. */
+	us_bf_wr(bf, US_CSR_IRQ_ENABLE,
+		 us_bf_rd(bf, US_CSR_IRQ_ENABLE) & US_IRQ_FRAME_DONE_CORE1);
 	us_bf_wr(bf, US_CSR_CONTROL, 0);
 	mutex_unlock(&bf->ioctl_lock);
 

@@ -4,17 +4,18 @@
  *
  *    ./us_daemon --rf-port 5000 --listen 0.0.0.0:7000 [--udp] [--frames N]
  *
- * The data path is deliberately zero-copy:
+ * The data path copies a pixel frame exactly once:
  *
  *   UdpRfReceiver --(datagram payload)--> RF_A/RF_B mmap (fabric source)
- *   fabric PIX_A/PIX_B mmap ------------> send()/sendto() to the host
+ *   fabric PIX_A/PIX_B mmap --(one snapshot)--> cached buffer -> send()
  *
- * There is no staging buffer for a pixel frame. The daemon reads the bank of
- * the frame of record - FRAME_SEQ counts completed frames, so that bank is
- * (FRAME_SEQ - 1) & 1 - which the fabric is not writing (double buffering,
- * ADR-0003 2.1 / amendment 2026-11-24), and hands the mapping straight to
- * writev()/sendto(). FRAME_SEQ == 1 is the calibration frame and is never sent
- * (C1).
+ * The pixel bank is `pgprot_writecombine`, so every load is a bus transaction.
+ * A frame is exported by copying the bank once into a reused cached buffer and
+ * then computing the CRC and writing the socket from that buffer. Deriving
+ * both from the mapping (as an earlier version did) took long enough that the
+ * fabric could recycle the bank between the CRC pass and the send, which is
+ * exactly the header/payload CRC mismatch seen on live silicon. FRAME_SEQ == 1
+ * is the calibration frame and is never sent (C1).
  *
  * Arm cadence (C3): the driver re-arms one SINGLE_SHOT frame from the
  * FRAME_DONE handler with no RF-ready gate from user space, so the RF bank the
@@ -938,6 +939,10 @@ Daemon::Daemon(Config cfg, Beamformer &bf, UdpRfReceiver &rf,
 	       SharedTelemetry &shm, FrameLink &link)
 	: cfg_(cfg), bf_(bf), rf_(rf), shm_(shm), link_(link)
 {
+	/* Allocate the export snapshot once. The vector is never resized in the
+	 * frame path, so exporting cannot fault in pages while the fabric is
+	 * counting down the other bank's write. */
+	pix_snapshot_.resize(US_DISP_PIX_BYTES);
 }
 
 void Daemon::log(const char *fmt, ...) const
@@ -1086,6 +1091,7 @@ bool Daemon::handle_control(const struct us_disp_ctrl &in)
 bool Daemon::export_frame(const us_frame_info &fi)
 {
 	const uint8_t *pix;
+	const uint8_t *snap;
 	struct us_tracker_telemetry tel;
 	bool tel_valid;
 	struct us_disp_frame_hdr h;
@@ -1104,6 +1110,16 @@ bool Daemon::export_frame(const us_frame_info &fi)
 	pix = bf_.pixel_bank(fi.frame_seq);
 	if (pix == nullptr)
 		return false;
+
+	if (pix_snapshot_.size() != US_DISP_PIX_BYTES)
+		return false;
+
+	/* Snapshot the uncached bank once, immediately after selecting it.
+	 * Both the CRC and the socket write below read this cached copy, so the
+	 * header always describes the bytes that are actually sent even if the
+	 * fabric starts rewriting the bank while send() is still draining. */
+	std::memcpy(pix_snapshot_.data(), pix, US_DISP_PIX_BYTES);
+	snap = pix_snapshot_.data();
 
 	memset(&tel, 0, sizeof(tel));
 	tel_valid = shm_.read(&tel);
@@ -1140,9 +1156,9 @@ bool Daemon::export_frame(const us_frame_info &fi)
 	h.telemetry_frame_seq = tel_valid ? tel.frame_seq : 0u;
 	h.scan_us = tel_valid ? tel.scan_us : 0u;
 	h.flags = us_disp_frame_status(&h, tel_valid ? 1 : 0);
-	h.payload_crc32 = us_disp_crc32(pix, US_DISP_PIX_BYTES);
+	h.payload_crc32 = us_disp_crc32(snap, US_DISP_PIX_BYTES);
 
-	if (!link_.send_frame(h, pix, US_DISP_PIX_BYTES, &e)) {
+	if (!link_.send_frame(h, snap, US_DISP_PIX_BYTES, &e)) {
 		stats_.link_errors++;
 		log("frame send failed: %s\n", e.c_str());
 		link_.close_client();

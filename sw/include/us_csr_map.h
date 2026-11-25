@@ -230,7 +230,12 @@
 #define US_STATUS_ACC_IN_DDR    (1u << 3)   /* BVALID barrier satisfied        */
 #define US_STATUS_ERR_BVALID    (1u << 4)   /* barrier timeout, fatal          */
 
-/* IRQ_STATUS / IRQ_ENABLE bits (W1C on STATUS) */
+/* IRQ_STATUS / IRQ_ENABLE bits (W1C on STATUS)
+ *
+ * Enable ownership, so no writer clobbers another: Core 1 sets bit 0 in its
+ * boot path (read-modify-write), the driver sets bits 1-2 preserving bit 0 on
+ * probe and unload, and the driver's handler clears bit 2 after the first
+ * ERROR because `cpcw_sequencer.err_r` is sticky until a fabric reset. */
 #define US_IRQ_FRAME_DONE_CORE1 (1u << 0)   /* f2h_irq0[0] -> GIC 72           */
 #define US_IRQ_FRAME_DONE_CORE0 (1u << 1)   /* f2h_irq0[1] -> GIC 73           */
 #define US_IRQ_ERROR            (1u << 2)

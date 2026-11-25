@@ -27,7 +27,7 @@ ARCH_FLAGS := -mcpu=cortex-a9 -marm -mfloat-abi=softfp -mfpu=neon \
 
 CFLAGS := $(ARCH_FLAGS) -std=gnu11 -O2 -g3 -ffreestanding -fno-common \
 	  -ffunction-sections -fdata-sections \
-	  -Wall -Wextra -Werror \
+	  -Wall -Wextra -Werror -MMD -MP \
 	  -I. -I../include \
 	  -I$(FREERTOS_KERNEL)/include \
 	  -I$(FREERTOS_KERNEL)/portable/GCC/ARM_CA9
@@ -150,5 +150,11 @@ $(BUILD)/core1_stub.bin: $(BUILD)/core1_stub.elf
 
 clean:
 	rm -rf $(BUILD)
+
+# Header dependencies: -MMD -MP emits one .d per object (application and kernel
+# alike, since both pattern rules use $(CFLAGS)). Without this include, editing
+# us_csr_map.h or FreeRTOSConfig.h leaves a stale object and `make` links a
+# binary built against the old contract.
+-include $(OBJS:.o=.d)
 
 .PHONY: all clean check-fpu

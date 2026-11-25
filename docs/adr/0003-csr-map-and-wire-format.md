@@ -102,6 +102,18 @@ software drops the line by writing 1 to the bit. Configuring them edge-triggered
 loses every frame that completes while a handler runs, and neither consumer may
 acknowledge the other's bit.
 
+`IRQ_ENABLE` has the same bit assignment and is owned the same way: Core 1 sets
+bit 0 in `core1_main()` as part of its boot (a read-modify-write, so Core 0's
+bits survive), and the kernel driver sets bits 1–2 preserving bit 0 on probe and
+on unload. Nobody else writes the register — in particular the kernel must never
+write a literal `0x6`, because that would clear bit 0 and silently disarm the
+tracker's GIC 72 line. Bit 2 (`ERROR`) is masked by the driver's handler the
+first time it fires: `cpcw_sequencer.err_r` is sticky until the fabric is reset,
+so a W1C alone re-latches it on the next clock and a level line would storm
+GIC 73. The error is reported once in the log and stays visible as the
+`fabric_errors` sysfs counter; recovery needs a fabric reset and a module
+reload.
+
 ### 2. Geometry and pools
 
 The fabric slice is `n_ax = 1,792` samples per channel per angle
