@@ -24,22 +24,24 @@
 -- log2_q12 over every 18-bit magnitude (262,143 values, checked in Python when
 -- the sim was written and again through the RTL by sim/hilbert_log).
 --
--- Reference port (two generics, defaults keep cpcw_top.vhd unchanged):
+-- Reference port (two generics). cpcw_core instantiates the production values
+-- C_REF_BITS => 18, C_REF_IS_RAW => true; the defaults are the legacy port
+-- shape for older harnesses.
 --
---   C_REF_BITS    port width. The CSR map carries 16 bits today.
---   C_REF_IS_RAW  false: ref_log2 is UQ4.12 of log2(peak) (the 16-bit CSR
---                        comment). true: the port is the raw envelope peak in
---                        Q0 and this entity runs the log2 front-end on it,
---                        which is what ADR-0003 §6 and the driver specify: the
---                        driver copies FRAME_PEAK_ENV (an 18-bit envelope
---                        magnitude) into LOG_REF_PEAK, and the host model takes
---                        `peak`, not log2(peak).
+--   C_REF_BITS    port width. The CSR map carries 18 bits today
+--                        (US_PEAK_ENV_BITS / US_PEAK_ENV_MASK 0x3FFFF).
+--   C_REF_IS_RAW  false: ref_log2 is UQ4.12 of log2(peak). true: the port is
+--                        the raw envelope peak in Q0 and this entity runs the
+--                        log2 front-end on it, which is what ADR-0003 §6 and
+--                        the driver specify: the driver copies FRAME_PEAK_ENV
+--                        (an 18-bit envelope magnitude) into LOG_REF_PEAK, and
+--                        the host model takes `peak`, not log2(peak).
 --
--- A raw peak of 70,313 needs C_REF_BITS >= 17, and the full env_mag range
--- needs 18; a UQ4.12 reference does not fit 16 bits above 2**16 either
--- (log2(70313) = 65,951). sim/hilbert_log instantiates C_REF_BITS => 18,
--- C_REF_IS_RAW => true and proves the golden uint8 frame bit-exact; widening
--- the CSR and cpcw_top is tracked separately because it changes the CSR map.
+-- An 18-bit raw peak needs C_REF_BITS >= 18 (a UQ4.12 reference does not fit
+-- 16 bits above 2**16 either: log2(70,313) = 65,951). The CSR, cpcw_core and
+-- cpcw_top were widened to 18 bits in Milestone B (journal 2026-11-24 §2);
+-- sim/hilbert_log still instantiates the same 18-bit raw port and proves the
+-- golden uint8 frame bit-exact.
 --
 -- Latency: 6 registers, LAG = 5 clocks (the first stage captures `valid_in`).
 -- The reference is sampled with the magnitude and carried to stage 4, so a
@@ -60,7 +62,7 @@ use work.cpcw_pkg.all;
 
 entity log2_lut is
     generic (
-        C_REF_BITS   : positive := 16;   -- width of the reference port
+        C_REF_BITS   : positive := 16;   -- reference port width; cpcw_core uses 18
         C_REF_IS_RAW : boolean  := false -- true: raw Q0 peak, log2 computed here
     );
     port (

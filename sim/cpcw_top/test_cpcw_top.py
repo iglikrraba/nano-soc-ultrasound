@@ -26,6 +26,8 @@ from __future__ import annotations
 
 import os
 import random
+import re
+from pathlib import Path
 
 import cocotb
 import numpy as np
@@ -38,6 +40,12 @@ from host.dataset import Dataset
 from host import ref_fp64 as fp
 
 CLK_PERIOD_NS = 10
+
+# True once any test has called program_geom(). C_DEFAULT_GEOM is the M10K
+# power-up image of row_geom_table, and a CSR write replaces an entry in place:
+# there is no reset path back to the aggregate, so a ROM test that runs after a
+# programmed test would silently compare against another test's geometry.
+_geom_programmed = False
 
 # CSR offsets (sw/include/us_csr_map.h, ADR-0003)
 CSR_VERSION = 0x000
@@ -578,6 +586,47 @@ def cos_sin(deg: float) -> tuple[int, int]:
     return int(round(np.cos(th) * q)), int(round(np.sin(th) * q))
 
 
+def default_geometry(rows: int = 768):
+    """The 256 x `rows` geometry C_DEFAULT_GEOM is generated from.
+
+    Same probe, fs, pitch and grid origin as `build_case`, but only the first
+    `rows` depth samples (z = 5 mm + i*30/767 mm), so a scaled simulation reads
+    ROM rows 0..rows-1 and the model sees their real depths.
+    """
+    fs, c, fc = 31.25e6, 1540.0, 5.0e6
+    pitch = 0.3e-3
+    n_el = 128
+    element_x = (np.arange(n_el) - (n_el - 1) / 2.0) * pitch
+    x = np.linspace(element_x.min(), element_x.max(), 256)
+    z = 5e-3 + np.arange(rows) * (30e-3 / 767.0)
+    grid = fp.Grid(x=x, z=z)
+    ds = Dataset(
+        name="cpcw-defaults", probe="verasonics_l11_5v", fs=fs, fc=fc, c=c,
+        element_x=element_x, angles=np.zeros(1),
+        t0_delays=np.zeros((1, n_el)), initial_times=np.zeros(1),
+        samples=np.zeros((1, 1792, n_el), np.int16),
+    )
+    cfg = fx.FixedConfig(gain_shift=6, ref_peak=None, require_lambda_4=True,
+                         slab_rows=128)
+    return fx.prepare_geometry(ds, grid, cfg)
+
+
+def read_default_geom() -> np.ndarray:
+    """Parse C_DEFAULT_GEOM out of the VHDL package (96-bit words, 768 rows)."""
+    path = Path(__file__).resolve().parents[2] / "rtl/pkg/cpcw_defaults_pkg.vhd"
+    text = path.read_text()
+    body = text.split("constant C_DEFAULT_GEOM : t_geom_mem := (", 1)[1]
+    body = body.split(");", 1)[0]
+    words = [int(h, 16) for h in re.findall(r'x"([0-9A-Fa-f]{24})"', body)]
+    assert len(words) == 768, f"C_DEFAULT_GEOM has {len(words)} rows"
+    return np.array(words, dtype=object)
+
+
+def geom_field(words: np.ndarray, hi: int, lo: int) -> np.ndarray:
+    return np.array([(int(w) >> lo) & ((1 << (hi - lo + 1)) - 1)
+                     for w in words], dtype=np.int64)
+
+
 def load_rf(mem: dict[int, int], base: int, samples: np.ndarray,
             n_ang: int, n_ax: int | None = None) -> None:
     n = samples.shape[1] if n_ax is None else min(n_ax, samples.shape[1])
@@ -589,6 +638,8 @@ def load_rf(mem: dict[int, int], base: int, samples: np.ndarray,
 
 async def program_geom(csr, geo, angles_deg: list[float], rows: int) -> int:
     """Write the 96-bit row_geom entries for a custom (shallow) smoke grid."""
+    global _geom_programmed
+    _geom_programmed = True
     q = 1 << 21
     ang = [np.radians(d) for d in angles_deg]
     cs = [int(round(np.cos(t) * q)) for t in ang]
@@ -673,25 +724,42 @@ def compare(rtl: np.ndarray, display: np.ndarray, cols: int) -> tuple[int, int]:
 async def run_case(dut, rows: int, npw: int, angles_deg: list[float],
                    seed: int, two_frames: bool, z0: float = 5.0,
                    z1: float = 35.0, override: bool = False,
-                   cols: int = 256) -> dict:
+                   cols: int = 256, cycles: int | None = None) -> dict:
     rig = Rig(dut, seed=seed)
     dut.cfg_rows.value = rows
     dut.cfg_cols.value = cols
     await rig.start()
+    # The ROM's row gain is normalised at the grid column nearest the array
+    # centre (host/ref_fixed.prepare_geometry), so a model grid truncated to
+    # `cols` is *not* the geometry the ROM holds: with cols < 256 there is no
+    # centre column, the aperture sum is taken off-axis and every row gain is
+    # slightly different. Programmed geometry (`override=True`) uses exactly
+    # the truncated grid, so it keeps `cols`; the reset ROM must be modelled on
+    # full width and compared only where the fabric writes pixels.
+    model_cols = cols if override else 256
     ds, grid, geo, res, cfg = build_case(
         rows, angles_deg, seed=seed, z0_mm=z0, z1_mm=z1,
-        require_lambda4=(rows == 768), cols=cols)
+        require_lambda4=(rows == 768), cols=model_cols)
     n_ang = len(angles_deg)
     if override:
         n_ax = await program_geom(rig.csr, geo, angles_deg, rows)
     else:
-        n_ax = ds.samples.shape[1]
+        assert not _geom_programmed, (
+            "default_geom test ran after program_geom(): C_DEFAULT_GEOM has "
+            "already been overwritten and cannot be restored by rst_n")
+        # The reader fetches exactly floor(row_max)+2 samples of the last row
+        # (cpcw_sequencer ANGLE_PRE). Nothing past that can be read, so load
+        # only that prefix: the emulator would otherwise stage 1,792 unused
+        # samples per channel per angle.
+        rmax_last = int(geom_field(read_default_geom(), 67, 51)[rows - 1])
+        n_ax = min(ds.samples.shape[1], (rmax_last >> 6) + 4)
     load_rf(rig.mem, RF_A, ds.samples, n_ang, n_ax)
-    peak0_model = int(res.stats["env_peak_mag"])
+    peak0_model = int(res.env_mag[:cols].max())
     assert peak0_model > 0
-    cycles = 20_000 + rows * npw * 3_000
-    if rows > 64:
-        cycles = 3_000_000 * npw
+    if cycles is None:
+        cycles = 20_000 + rows * npw * 3_000
+        if rows > 64:
+            cycles = 3_000_000 * npw
 
     # Frame 0 is the calibration frame: the driver's first acquisition has no
     # previous peak, so its pixels are not used.  What it produces is the
@@ -729,7 +797,7 @@ async def run_case(dut, rows: int, npw: int, angles_deg: list[float],
         # peak (the 1-frame-lagged LOG_REF_PEAK contract).
         ds1, grid1, geo1, res1, cfg1 = build_case(
             rows, angles_deg, seed=seed + 1, z0_mm=z0, z1_mm=z1,
-            require_lambda4=(rows == 768), cols=cols)
+            require_lambda4=(rows == 768), cols=model_cols)
         load_rf(rig.mem, RF_B, ds1.samples, n_ang, n_ax)
         display1 = fx.log_compress_u8(res1.env_mag, peak=rtl_peak0,
                                       db_per_lsb=fx.DB_PER_LSB)
@@ -740,7 +808,7 @@ async def run_case(dut, rows: int, npw: int, angles_deg: list[float],
         assert seq1 == 2, f"FRAME_SEQ {seq1} != 2"
         assert PIX_BANKS[completed_bank(seq1)] == PIX_B, (
             f"FRAME_SEQ {seq1} names bank {completed_bank(seq1)}, not PIX_B")
-        model_peak1 = int(res1.stats["env_peak_mag"])
+        model_peak1 = int(res1.env_mag[:cols].max())
         expect1 = int(round(model_peak1 * scale))
         dut._log.info("frame1: rtl_peak=%d expect=%d dmax=%d nbad=%d",
                       got_peak1, expect1, dmax1, nbad1)
@@ -768,6 +836,28 @@ async def run_case(dut, rows: int, npw: int, angles_deg: list[float],
 
 # ------------------------------------------------------------------- tests
 @cocotb.test()
+async def default_geom_multi_angle(dut):
+    """The reset ROM, not `program_geom()`: three real steering angles.
+
+    Rows 0..15 are the fabric's own C_DEFAULT_GEOM entries at 5.000 mm and a
+    full-width 256-point lateral grid, of which the fabric writes 64 columns.
+    Before the table became steering-aware, row_max at these rows was ~208
+    samples while the +/-8 deg active taps reach ~270, so row_ready fired
+    before the interpolation partner was resident and the pixels diverged.
+
+    This must run before any `program_geom()` test: the table is an M10K
+    power-up image, and a CSR write replaces an entry with no reset path back
+    (see `_geom_programmed`).
+    """
+    z1 = 5.0 + 15.0 * 30.0 / 767.0
+    out = await run_case(dut, rows=16, npw=3, angles_deg=[-8.0, 0.0, 8.0],
+                         seed=41, two_frames=False, z0=5.0, z1=z1,
+                         override=False, cols=64, cycles=600_000)
+    dut._log.info("default_geom: peak %d, max %d LSB, %d bad",
+                  out["peak0"], out["dmax"], out["nbad"])
+
+
+@cocotb.test()
 async def npw1_two_frame_lagged_peak(dut):
     out = await run_case(dut, rows=16, npw=1, angles_deg=[0.0], seed=11,
                          two_frames=True, z0=0.5, z1=0.8, override=True,
@@ -783,6 +873,65 @@ async def npw3_compounded_frame(dut):
                          override=True, cols=16)
     dut._log.info("npw3: peak %d, max %d LSB, %d bad",
                   out["peak0"], out["dmax"], out["nbad"])
+
+
+@cocotb.test()
+async def default_geom_steering_bounds(dut):
+    """Static audit of all 768 ROM rows against the +/-21 deg tap extremes.
+
+    The runtime test above only reaches the first rows; the near and far ends
+    of the table are checked here against the same integer geometry the model
+    uses, so a theta = 0 table (or a hand edit) cannot pass.
+    """
+    words = read_default_geom()
+    row_min = geom_field(words, 50, 34)
+    row_max = geom_field(words, 67, 51)
+    z_q6 = geom_field(words, 15, 0)
+    inv_z = geom_field(words, 33, 16)
+    gain = geom_field(words, 95, 80)
+
+    geo = default_geometry(768)
+    assert np.array_equal(z_q6, geo.z_q6.astype(np.int64)), "z_q6 drift"
+    assert np.array_equal(gain, geo.gain_q15.astype(np.int64)), "row gain drift"
+    assert np.array_equal(inv_z, ((1 << 22) // geo.z_q6).astype(np.int64)), \
+        "inv_z drift"
+
+    act = geo.active
+    r = geo.r_q6.astype(np.int64)
+    big = 1 << 40
+    rmin_x = np.where(act, r, big).min(axis=2)
+    rmax_x = np.where(act, r, -big).max(axis=2)
+    q = 1 << 21
+    degs = np.concatenate([[-21.0], np.arange(-21.0, 21.0 + 0.5, 0.5), [21.0]])
+    cs = [int(round(np.cos(np.radians(t)) * q)) for t in degs]
+    sn = [int(round(np.sin(np.radians(t)) * q)) for t in degs]
+    xq = (geo.x_q6.astype(np.int64) - int(geo.xc_q6)).astype(np.int64)
+
+    worst_lo = 0
+    worst_hi = 0
+    for i in range(768):
+        zq = int(geo.z_q6[i])
+        tx = np.array([(zq * c + xq * s + (1 << 20)) >> 21
+                       for c, s in zip(cs, sn)]).T         # (nx, na)
+        tmin = int((rmin_x[:, i][:, None] + tx[None, :]).min())
+        tmax = int((rmax_x[:, i][:, None] + tx[None, :]).max())
+        # row_min must be at or below the first tap, row_max at or above the
+        # last tap (the reader adds the +1 interpolation partner itself).
+        assert int(row_min[i]) <= tmin, (
+            f"row {i}: row_min {int(row_min[i])} > true {tmin} (Q6)")
+        assert int(row_max[i]) >= tmax, (
+            f"row {i}: row_max {int(row_max[i])} < true {tmax} (Q6)")
+        worst_lo = max(worst_lo, tmin - int(row_min[i]))
+        worst_hi = max(worst_hi, int(row_max[i]) - tmax)
+
+    span = row_max - row_min
+    assert np.all(np.diff(row_min) > 0), "row_min not strictly monotonic"
+    assert np.all(np.diff(row_max) > 0), "row_max not strictly monotonic"
+    assert int(span.max()) <= 510 * 64, f"row span {int(span.max())} > 510*64"
+    f2s0_rows = (int(row_max[-1]) >> 6) + 2
+    assert f2s0_rows <= 1792, f"row 767 needs {f2s0_rows} samples > 1792"
+    dut._log.info("bounds ok: span %d Q6, slack -%d/+%d Q6, row767 rows %d",
+                  int(span.max()), worst_lo, worst_hi, f2s0_rows)
 
 
 @cocotb.test()
