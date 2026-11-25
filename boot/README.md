@@ -54,13 +54,19 @@ consumes.
 | `zImage` | 6,576,848 | linux-socfpga 6.12.43 | release `6.12.43-g611cc4c36039` |
 | `socfpga_cyclone5_de0_nano_soc.dtb` | 26,496 | same tree, built with `-@` | needs `__symbols__` for `fdt apply` |
 | `us_beamformer.dtbo` | 1,603 | `sw/hps/driver/us_beamformer.dts` | overlay, compiled `-@` |
-| `nano_soc_us.rbf` | 1,905,624 | `quartus_cpf -c … bitstream_compression=on` | compressed |
+| `nano_soc_us.rbf` | 1,992,336 | `quartus_cpf -c … bitstream_compression=on` | compressed; 2026-11-25 fit with the steering-aware `C_DEFAULT_GEOM` |
 | `nano_soc_us_uncompressed.rbf` | 4,244,820 | `quartus_cpf -c` | for comparison/fallback |
 | `core1.bin` | 20,816 | `sw/core1` (wall/lumen tracker) | loaded by Linux (`core1_loader`), not by U-Boot |
 | `core1_stub.bin` | 68 | `sw/core1` | linked at `0xFFFFFE00`, placed by U-Boot |
-| `us_beamformer.ko` | 242,668 | `sw/hps/driver` | vermagic `6.12.43-g611cc4c36039 SMP preempt mod_unload ARMv7 p2v8` |
-| `us_daemon` | 1,552,288 | `sw/hps/app` (`build_boot_stack.sh daemon`) | static armhf; display/control daemon |
+| `us_beamformer.ko` | 246,792 | `sw/hps/driver` | vermagic `6.12.43-g611cc4c36039 SMP preempt mod_unload ARMv7 p2v8` |
+| `us_daemon` | 1,567,252 | `sw/hps/app` (`build_boot_stack.sh daemon`) | static armhf; display/control daemon |
 | `boot.scr` | 4,805 | `boot.cmd` via `mkimage` | 4,741 B data, data CRC `0x45682FF0` |
+
+> `debian-trixie-armhf.tar` below is still the **2026-11-23** build: it contains
+> the pre-F2 driver/daemon/Core 1 binaries. The staged tree
+> (`${SOCK_BUILD}/rootfs-stage/`) is refreshed (`STAGE_ONLY=1 boot/mk_rootfs.sh`,
+> verify with the hashes in `docs/journal/2026-11-25.md`), but the tarball must
+> be rebuilt in the container before it is flashed. Do not copy the 11-23 tar.
 
 `boot/mk_rootfs.sh` adds, in `${SOCK_BUILD}/rootfs/`:
 
@@ -78,7 +84,7 @@ outlives a suite change):
 | `/usr/local/bin/cpwc_neon.arm` | 641,472 |
 | `/usr/local/bin/core1_loader` | 538,504 |
 | `/usr/local/bin/setup_rt_ingest.sh` | 1,724 |
-| `/usr/local/bin/us_daemon` | 1,552,288 |
+| `/usr/local/bin/us_daemon` | 1,567,252 |
 
 ## SD card layout
 

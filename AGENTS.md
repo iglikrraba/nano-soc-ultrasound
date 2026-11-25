@@ -87,13 +87,16 @@ Interfaces are frozen. Changing any of these is an ADR first (see ADR-0002).
    is **one multiplier per block** for these shapes (broadcast `inv_z`/`two_fnum`
    operands; narrow `17×17`, `16×14`, `19×17` forms), so the array is **64 lane DSPs
    + 2 row constants = 66**. The two shared `18×25` steering multiplies (2), the
-   15-tap Hilbert (8) and the envelope (1) bring the measured total to **77 of 84
-   DSPs**. Full fit (Quartus 25.1std, `5CSEMA4U23C6`): **9,280 ALMs (58 %), 18,761 FFs
-   (31 %), 165 M10Ks, 17,920 MLAB bits, 77/84 DSP, `clk_100` WNS +0.990 ns,
-   Fmax 110.99 MHz**; `log2_lut` is 0 DSP. Each lane has a **17-stage pipelined
-   `sqrt`** with `LATENCY = ROOT_BITS + 1 = 18` clocks (`LAG = 17`), one result per
-   clock, no stalls. `tx_steer` is 4 clocks deep, so the Phase-1 pixel sequencer
-   must launch `xp/z` **4 clocks before** the `ch=0..7` group.
+   15-tap Hilbert (8) and the envelope (1) are the rest; Quartus reports **79 of
+   84 DSP blocks** in the current fit (the fit report, not the block arithmetic,
+   is the sign-off number). `log2_lut` is 0 DSP. Full fit (Quartus 25.1std,
+   `5CSEMA4U23C6`): **11,926 ALMs (75 %), 21,524 FFs (36 %), 177 M10Ks, 79/84
+   DSP**, `clk_100` **WNS +0.223 ns (85 °C) / +0.185 ns (0 °C), WHS +0.209 ns
+   (85 °C) / +0.152 ns (0 °C), Fmax 102.28 MHz** (101.88 MHz at 0 °C). Each
+   lane has a **17-stage pipelined `sqrt`** with `LATENCY = ROOT_BITS + 1 = 18`
+   clocks (`LAG = 17`), one result per clock, no stalls. `tx_steer` is 4 clocks
+   deep, so the Phase-1 pixel sequencer must launch `xp/z` **4 clocks before**
+   the `ch=0..7` group.
 5. **RF ring is 128 M10K, int16, Odd/Even interleaved**: `512` samples × `128` channels
    (8 channels per lane), no truncation and no duplication. Even-indexed samples sit in
    the Even blocks, odd in the Odd, so an interpolation pair is always in two different
