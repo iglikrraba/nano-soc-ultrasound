@@ -34,6 +34,7 @@
 
 #include <algorithm>
 #include <array>
+#include <mutex>
 #include <atomic>
 #include <chrono>
 #include <cstring>
@@ -142,6 +143,7 @@ public:
 		if (n != 1)
 			return false;
 		std::atomic_thread_fence(std::memory_order_acquire);
+		std::lock_guard<std::mutex> g(mu_);
 		*fi = pending_;
 		return true;
 	}
@@ -174,11 +176,18 @@ public:
 		drops_ = drops;
 		return true;
 	}
-	bool set_n_pw(uint32_t n_pw, std::string *) override
+	bool set_n_pw(uint32_t n_pw, std::string *err) override
 	{
+		if (fail_n_pw_) {
+			if (err)
+				*err = "injected SET_NPW failure";
+			return false;
+		}
 		n_pw_ = n_pw;
 		return true;
 	}
+
+	void fail_next_n_pw(bool fail) { fail_n_pw_ = fail; }
 	bool set_gain(uint32_t gain, std::string *) override
 	{
 		gain_ = gain;
@@ -212,9 +221,72 @@ public:
 		return true;
 	}
 
+	bool peek_frame(us_frame_info *fi, std::string *) override
+	{
+		std::lock_guard<std::mutex> g(mu_);
+
+		if (!have_current_)
+			return false;
+		*fi = current_;
+		return true;
+	}
+
+	Beamformer::ArmResult arm(const struct us_arm &req, std::string *) override
+	{
+		std::lock_guard<std::mutex> g(mu_);
+
+		arms_.push_back(req);
+		if (!arm_supported_)
+			return ArmResult::Unsupported;
+		/* The driver owns the frame index and the now/next decision; the
+		 * only thing this seam can check is the caller's own parity and
+		 * an injected refusal. */
+		if (arm_error_ || req.bank != (req.frame_seq & 1u) ||
+		    req.write_bank != ((req.frame_seq + 1u) & 1u) ||
+		    req.bank == req.write_bank)
+			return ArmResult::Error;
+		return ArmResult::Armed;
+	}
+
+	void set_current(const us_frame_info &fi)
+	{
+		std::lock_guard<std::mutex> g(mu_);
+
+		current_ = fi;
+		have_current_ = true;
+	}
+
+	void support_arm(bool on) { std::lock_guard<std::mutex> g(mu_); arm_supported_ = on; }
+	void fail_arm(bool on) { std::lock_guard<std::mutex> g(mu_); arm_error_ = on; }
+	size_t arm_calls() { std::lock_guard<std::mutex> g(mu_); return arms_.size(); }
+	bool arm_at(size_t i, struct us_arm *out)
+	{
+		std::lock_guard<std::mutex> g(mu_);
+
+		if (i >= arms_.size())
+			return false;
+		*out = arms_[i];
+		return true;
+	}
+	bool last_arm(struct us_arm *out)
+	{
+		std::lock_guard<std::mutex> g(mu_);
+
+		if (arms_.empty())
+			return false;
+		*out = arms_.back();
+		return true;
+	}
+
 	void signal_frame(const us_frame_info &fi)
 	{
-		pending_ = fi;
+		{
+			std::lock_guard<std::mutex> g(mu_);
+
+			pending_ = fi;
+			current_ = fi;
+			have_current_ = true;
+		}
 		std::atomic_thread_fence(std::memory_order_release);
 		uint8_t b = 1;
 		ssize_t n = write(pipe_w_, &b, 1);
@@ -247,9 +319,20 @@ public:
 	uint32_t gain_ = 0;
 	uint32_t log_ref_ = 0;
 	uint32_t log_mode_ = 0;
+	bool fail_n_pw_ = false;
 	size_t n_angles_ = 0;
 	std::array<int32_t, US_ANGLES_MAX> angles_{};
 	bool started_ = false;
+
+	/* ADR-0004 arm-gate model. By default the mock behaves like a
+	 * pre-ADR-0004 driver (ENOTTY) so every legacy test keeps the old
+	 * cadence; a gated test opts in with support_arm(true). */
+	std::mutex mu_;
+	us_frame_info current_{};
+	bool have_current_ = false;
+	bool arm_supported_ = false;
+	bool arm_error_ = false;
+	std::vector<struct us_arm> arms_;
 
 private:
 	int pipe_r_ = -1;
@@ -294,6 +377,18 @@ void publish_telemetry(std::vector<uint8_t> &block,
 	t->control_seq = tel.control_seq;
 	t->ant_z = tel.ant_z;
 	t->post_z = tel.post_z;
+	t->total_us = tel.total_us;
+	t->period_us = tel.period_us;
+	t->word_ns = tel.word_ns;
+	t->line_ns = tel.line_ns;
+	t->roi_cost = tel.roi_cost;
+	t->roi_x0 = tel.roi_x0;
+	t->roi_x1 = tel.roi_x1;
+	t->roi_z0 = tel.roi_z0;
+	t->roi_z1 = tel.roi_z1;
+	t->roi_xstep = tel.roi_xstep;
+	t->roi_smooth = tel.roi_smooth;
+	t->use_lines = tel.use_lines;
 	__sync_synchronize();
 	t->seq = 2u;	/* even: snapshot is complete */
 }
@@ -549,9 +644,9 @@ void test_header_contract(void)
 	CHECK_EQ(US_DISP_PIX_BYTES, 196608u);
 	CHECK_EQ(US_DISP_RECORD_BYTES, 196704u);
 	CHECK_EQ(US_DISP_UDP_CHUNKS, 137u);
-	CHECK_EQ(sizeof(struct us_tracker_telemetry), 96u);
+	CHECK_EQ(sizeof(struct us_tracker_telemetry), 128u);
 	CHECK_EQ(sizeof(struct us_tracker_control), 64u);
-	CHECK_EQ(US_TRACKER_SHARED_OFFSET + 96u <= US_CORE1_SHARED_SIZE, 1);
+	CHECK_EQ(US_TRACKER_SHARED_OFFSET + 128u <= US_CORE1_SHARED_SIZE, 1);
 	CHECK_EQ(US_TRACKER_CTRL_OFFSET + 64u <= US_CORE1_SHARED_SIZE, 1);
 
 	memset(&h, 0, sizeof(h));
@@ -612,12 +707,33 @@ void test_seqlock_and_mailbox(void)
 	tel.frame_seq = 77;
 	tel.diameter_q6 = 400;
 	tel.flags = US_TRACK_FLAG_ANT_FOUND | US_TRACK_FLAG_POST_FOUND;
+	tel.scan_us = 47000;
+	tel.total_us = 47123;
+	tel.period_us = 17200;
+	tel.word_ns = 1100;
+	tel.line_ns = 1100;
+	tel.roi_cost = 4880;
+	tel.roi_x0 = 112;
+	tel.roi_x1 = 143;
+	tel.roi_z0 = 320;
+	tel.roi_z1 = 620;
+	tel.roi_xstep = 2;
+	tel.roi_smooth = 7;
+	tel.use_lines = 1;
 	publish_telemetry(block, tel);
 
 	CHECK(shm.read(&got));
 	CHECK_EQ(got.frame_seq, 77u);
 	CHECK_EQ(got.diameter_q6, 400);
 	CHECK_EQ(got.flags, 3u);
+	/* Version 2 diagnostics survive the seqlock copy; a reader that only
+	 * copied the v1 fields would publish zeros for the ROI/cost. */
+	CHECK_EQ(got.scan_us, 47000u);
+	CHECK_EQ(got.period_us, 17200u);
+	CHECK_EQ(got.roi_cost, 4880u);
+	CHECK_EQ(got.roi_z0, 320u);
+	CHECK_EQ(got.roi_z1, 620u);
+	CHECK_EQ(got.use_lines, 1u);
 
 	/* Odd seq: a writer is mid-update and the reader must refuse. */
 	reinterpret_cast<volatile struct us_tracker_telemetry *>(
@@ -982,6 +1098,26 @@ void test_tcp_loopback(void)
 	CHECK_EQ(bf.log_mode_, 0u);
 	CHECK_EQ(bf.n_angles_, 1u);
 	CHECK_EQ(bf.angles_[0], 1000);
+
+	/* A failed ioctl must not be committed to the daemon's cached state:
+	 * the ACK reports the old n_pw plus BAD_FIELD, so a client cannot
+	 * believe a compounding depth the fabric never took, and a later
+	 * failure does not overwrite gain/log fields either. */
+	bf.fail_next_n_pw(true);
+	{
+		struct us_disp_ctrl c2 = make_control(8, 3);
+		struct us_disp_ctrl a2;
+
+		CHECK(send_control_tcp(cli, c2, false));
+		CHECK(read_exact(cli, &a2, sizeof(a2)));
+		us_disp_ctrl_ntoh(&a2);
+		CHECK_EQ(a2.seq, 8u);
+		CHECK((a2.flags & US_DISP_ACK_BAD_FIELD) != 0u);
+		CHECK_EQ(a2.n_pw, 1u);
+		CHECK_EQ(bf.n_pw_, 1u);
+		CHECK_EQ(bf.gain_, 3u);
+	}
+	bf.fail_next_n_pw(false);
 
 	bf.fill_pixels(2, 0x11);
 
@@ -1355,6 +1491,388 @@ void test_udp_loopback(void)
 	close(rf_sock);
 }
 
+/*
+ * STALE_RF: the wire flag that distinguishes "the fabric computed this frame
+ * from the RF I just sent" from "the fabric recomputed the previous bank".
+ *
+ * The C3 defect is structural: the driver re-arms on every FRAME_DONE without
+ * asking whether new RF arrived, so a dropped sender produces a perfectly
+ * valid CRC over old DDR. This test drives the daemon through exactly that:
+ * one RF frame completes, two frames are exported. The first export is fresh;
+ * the second has no new ingest completion and must carry STALE_RF and bump
+ * `frames_stale`. Without the gate the second header is byte-identical in
+ * every other way, which is the point.
+ */
+void test_stale_rf_flag(void)
+{
+	const uint32_t frame = 2;
+	const uint32_t frame2 = 4;
+	MockBeamformer bf;
+	std::string e;
+	std::vector<uint8_t> shared(US_CORE1_SHARED_SIZE, 0);
+	us::SharedTelemetry shm;
+	us::UdpRfReceiver rx;
+	us::FrameLink link;
+	us::FrameLink::Config lcfg;
+	std::atomic<int> rc(-99);
+	struct us_disp_ctrl ctrl;
+	struct us_disp_ctrl ack;
+	struct us_disp_frame_hdr h;
+
+	printf("== STALE_RF: zero new RF completions sets the flag\n");
+
+	CHECK(bf.open(&e));
+	shm.attach(shared.data(), shared.size());
+
+	lcfg.transport = us::FrameLink::Transport::Tcp;
+	lcfg.bind_addr = "127.0.0.1";
+	lcfg.port = 0;
+	CHECK(link.open(lcfg, &e));
+
+	us::UdpRfReceiver::Config rcfg;
+
+	rcfg.bind_addr = "127.0.0.1";
+	rcfg.port = 0;
+	rcfg.rcvbuf = us::kRcvbufFloor;
+	rcfg.realtime_priority = 0;
+	CHECK(rx.open(rcfg, &e));
+	rx.attach_arena(bf.rf_bank(0), bf.rf_bank(1));
+
+	us::Daemon::Config cfg = one_frame_cfg();
+
+	cfg.frames = 2;
+	us::Daemon daemon(cfg, bf, rx, shm, link);
+	std::thread runner([&] { rc = daemon.run(); });
+
+	int cli = connect_tcp(link.port());
+	CHECK(cli >= 0);
+
+	ctrl = make_control(11, 1);
+	CHECK(send_control_tcp(cli, ctrl, false));
+	CHECK(read_exact(cli, &ack, sizeof(ack)));
+	us_disp_ctrl_ntoh(&ack);
+	CHECK((ack.flags & US_DISP_ACK_OK) != 0u);
+
+	/* Exactly one RX completion: RF frame 1 lands in the arena. */
+	uint16_t local_port = 0;
+	int rf_sock = udp_client(&local_port);
+	CHECK(rf_sock >= 0);
+	send_rf_angle(rf_sock, rx.port(), 0, 1, 0);
+	kick_next_frame(rf_sock, rx.port(), 2);
+	CHECK(wait_for([&] { return rx.stats().frames_complete >= 1; }, 10000));
+
+	us_frame_info fi;
+
+	memset(&fi, 0, sizeof(fi));
+	fi.frame_seq = frame;
+	fi.n_pw = 1;
+	fi.angle_mask = 1;
+	fi.drops = 0;
+	bf.fill_pixels(frame, 0x21);
+	bf.signal_frame(fi);
+
+	std::vector<uint8_t> pix(US_DISP_PIX_BYTES);
+	CHECK(read_exact(cli, &h, sizeof(h)));
+	us_disp_frame_hdr_ntoh(&h);
+	CHECK_EQ(h.frame_seq, frame);
+	CHECK((h.flags & US_DISP_FLAG_STALE_RF) == 0u);
+	CHECK_EQ(daemon.stats().frames_stale, 0u);
+	CHECK(read_exact(cli, pix.data(), pix.size()));
+
+	/* No RF in between: export the next completed frame from old DDR. */
+	memset(&fi, 0, sizeof(fi));
+	fi.frame_seq = frame2;
+	fi.n_pw = 1;
+	fi.angle_mask = 1;
+	fi.drops = 0;
+	bf.fill_pixels(frame2, 0x42);
+	bf.signal_frame(fi);
+
+	CHECK(read_exact(cli, &h, sizeof(h)));
+	us_disp_frame_hdr_ntoh(&h);
+	CHECK_EQ(h.frame_seq, frame2);
+	CHECK((h.flags & US_DISP_FLAG_STALE_RF) != 0u);
+	CHECK_EQ(daemon.stats().frames_stale, 1u);
+	/* The pixels are still valid and CRC-correct: stale is the only signal. */
+	CHECK(read_exact(cli, pix.data(), pix.size()));
+	CHECK_EQ(us_disp_crc32(pix.data(), pix.size()), h.payload_crc32);
+
+	close(cli);
+	runner.join();
+	CHECK_EQ(rc.load(), 0);
+	CHECK_EQ(daemon.stats().frames_exported, 2u);
+	close(rf_sock);
+}
+
+/*
+ * ADR-0004: with the arm gate on, a daemon that receives no RF must export
+ * nothing at all. This is the C3 fix stated as a test: the legacy daemon
+ * exports a new frame every FRAME_DONE no matter what the sender did, so a
+ * dead sender still produces valid-CRC images of old DDR.
+ */
+void test_arm_gate_no_export_without_rf(void)
+{
+	MockBeamformer bf;
+	std::string e;
+	std::vector<uint8_t> shared(US_CORE1_SHARED_SIZE, 0);
+	us::SharedTelemetry shm;
+	us::UdpRfReceiver rx;
+	us::FrameLink link;
+	us::FrameLink::Config lcfg;
+	std::atomic<int> rc(-99);
+	us_frame_info cur;
+
+	printf("== ADR-0004: gated daemon exports nothing without RF\n");
+
+	bf.support_arm(true);
+	memset(&cur, 0, sizeof(cur));
+	cur.frame_seq = 0;
+	cur.n_pw = 1;
+	bf.set_current(cur);
+
+	CHECK(bf.open(&e));
+	shm.attach(shared.data(), shared.size());
+
+	lcfg.transport = us::FrameLink::Transport::Tcp;
+	lcfg.bind_addr = "127.0.0.1";
+	lcfg.port = 0;
+	CHECK(link.open(lcfg, &e));
+
+	us::UdpRfReceiver::Config rcfg;
+
+	rcfg.bind_addr = "127.0.0.1";
+	rcfg.port = 0;
+	rcfg.rcvbuf = us::kRcvbufFloor;
+	rcfg.realtime_priority = 0;
+	CHECK(rx.open(rcfg, &e));
+	rx.attach_arena(bf.rf_bank(0), bf.rf_bank(1));
+
+	us::Daemon::Config cfg = one_frame_cfg();
+
+	cfg.frames = 0;
+	us::Daemon daemon(cfg, bf, rx, shm, link);
+	std::thread runner([&] { rc = daemon.run(); });
+
+	int cli = connect_tcp(link.port());
+	CHECK(cli >= 0);
+
+	/* 250 ms with no sender and no fabric completions. */
+	std::this_thread::sleep_for(std::chrono::milliseconds(250));
+	CHECK_EQ(daemon.stats().frames_exported, 0u);
+	CHECK(daemon.stats().arm_gate);
+	/* START armed the calibration frame, so exactly one ARM so far. */
+	CHECK_EQ(bf.arm_calls(), 1u);
+
+	us::daemon_request_stop();
+	runner.join();
+	us::daemon_clear_stop();
+	CHECK_EQ(rc.load(), 0);
+	close(cli);
+}
+
+/*
+ * One ARM per completed RF frame, with the parity the driver checks
+ * (bank == frame_seq & 1, write_bank == !bank). The daemon must not arm a
+ * frame it has not ingested: with back-to-back RF frames and no fabric
+ * completion, two ARMs are outstanding and zero frames are exported.
+ */
+void test_arm_gate_one_arm_per_rf_frame(void)
+{
+	MockBeamformer bf;
+	std::string e;
+	std::vector<uint8_t> shared(US_CORE1_SHARED_SIZE, 0);
+	us::SharedTelemetry shm;
+	us::UdpRfReceiver rx;
+	us::FrameLink link;
+	us::FrameLink::Config lcfg;
+	std::atomic<int> rc(-99);
+	struct us_disp_ctrl ctrl;
+	struct us_disp_ctrl ack;
+	struct us_disp_frame_hdr h;
+	us_frame_info cur;
+	us_frame_info fi;
+	struct us_arm req;
+
+	printf("== ADR-0004: one ARM per completed RF frame, correct parity\n");
+
+	bf.support_arm(true);
+	memset(&cur, 0, sizeof(cur));
+	cur.frame_seq = 0;
+	cur.n_pw = 1;
+	bf.set_current(cur);
+
+	CHECK(bf.open(&e));
+	shm.attach(shared.data(), shared.size());
+
+	lcfg.transport = us::FrameLink::Transport::Tcp;
+	lcfg.bind_addr = "127.0.0.1";
+	lcfg.port = 0;
+	CHECK(link.open(lcfg, &e));
+
+	us::UdpRfReceiver::Config rcfg;
+
+	rcfg.bind_addr = "127.0.0.1";
+	rcfg.port = 0;
+	rcfg.rcvbuf = us::kRcvbufFloor;
+	rcfg.realtime_priority = 0;
+	CHECK(rx.open(rcfg, &e));
+	rx.attach_arena(bf.rf_bank(0), bf.rf_bank(1));
+
+	us::Daemon::Config cfg = one_frame_cfg();
+
+	cfg.frames = 2;
+	us::Daemon daemon(cfg, bf, rx, shm, link);
+	std::thread runner([&] { rc = daemon.run(); });
+
+	int cli = connect_tcp(link.port());
+	CHECK(cli >= 0);
+
+	ctrl = make_control(21, 1);
+	CHECK(send_control_tcp(cli, ctrl, false));
+	CHECK(read_exact(cli, &ack, sizeof(ack)));
+	us_disp_ctrl_ntoh(&ack);
+	CHECK((ack.flags & US_DISP_ACK_OK) != 0u);
+	CHECK((ack.flags & US_DISP_ACK_ARM_GATE) != 0u);
+
+	uint16_t local_port = 0;
+	int rf_sock = udp_client(&local_port);
+	CHECK(rf_sock >= 0);
+
+	/* RF frame 1 completes when frame 2's kick lands. The daemon arms it
+	 * while the fabric is still on the calibration frame: the driver's
+	 * "busy" path, which queues the arm until FRAME_DONE. */
+	send_rf_angle(rf_sock, rx.port(), 1, 1, 0);
+	kick_next_frame(rf_sock, rx.port(), 2);
+	CHECK(wait_for([&] { return rx.stats().frames_complete >= 1; }, 10000));
+	CHECK(wait_for([&] { return bf.arm_calls() >= 2; }, 10000));
+
+	/* The calibration frame completes (FRAME_SEQ 1): discarded. This also
+	 * advances the mock's fabric sequence past the queued arm. */
+	memset(&fi, 0, sizeof(fi));
+	fi.frame_seq = 1;
+	fi.n_pw = 1;
+	fi.angle_mask = 1;
+	bf.signal_frame(fi);
+
+	/* RF frame 2 completes: armed against FRAME_SEQ 1. */
+	send_rf_angle(rf_sock, rx.port(), 2, 1, 0);
+	kick_next_frame(rf_sock, rx.port(), 3);
+	CHECK(wait_for([&] { return rx.stats().frames_complete >= 2; }, 10000));
+	CHECK(wait_for([&] { return bf.arm_calls() >= 3; }, 10000));
+
+	/* No fabric completion yet: nothing may be exported. */
+	CHECK_EQ(daemon.stats().frames_exported, 0u);
+
+	/* START armed frame 0, then ingest armed frames 1 and 2. */
+	CHECK(bf.arm_at(0, &req));
+	CHECK_EQ(req.frame_seq, 0u);
+	CHECK(bf.arm_at(1, &req));
+	CHECK_EQ(req.frame_seq, 1u);
+	CHECK_EQ(req.bank, 1u);
+	CHECK_EQ(req.write_bank, 0u);
+	CHECK(bf.arm_at(2, &req));
+	CHECK_EQ(req.frame_seq, 2u);
+	CHECK_EQ(req.bank, 0u);
+	CHECK_EQ(req.write_bank, 1u);
+
+	/* Fabric completes frame 2: the pixels of RF frame 1, gated. */
+	memset(&fi, 0, sizeof(fi));
+	fi.frame_seq = 2;
+	fi.n_pw = 1;
+	fi.angle_mask = 1;
+	bf.fill_pixels(2, 0x11);
+	bf.signal_frame(fi);
+	CHECK(read_exact(cli, &h, sizeof(h)));
+	us_disp_frame_hdr_ntoh(&h);
+	CHECK_EQ(h.frame_seq, 2u);
+	CHECK((h.flags & US_DISP_FLAG_ARM_GATE) != 0u);
+	CHECK((h.flags & US_DISP_FLAG_STALE_RF) == 0u);
+	std::vector<uint8_t> pix(US_DISP_PIX_BYTES);
+	CHECK(read_exact(cli, pix.data(), pix.size()));
+	CHECK_EQ(daemon.stats().frames_stale, 0u);
+
+	/* RF frame 3 completes: one more arm, so the next export has fresh RF. */
+	send_rf_angle(rf_sock, rx.port(), 3, 1, 0);
+	kick_next_frame(rf_sock, rx.port(), 4);
+	CHECK(wait_for([&] { return rx.stats().frames_complete >= 3; }, 10000));
+	CHECK(wait_for([&] { return bf.arm_calls() >= 4; }, 10000));
+
+	/* Fabric completes frame 3: the pixels of RF frame 2. */
+	memset(&fi, 0, sizeof(fi));
+	fi.frame_seq = 3;
+	fi.n_pw = 1;
+	fi.angle_mask = 1;
+	bf.fill_pixels(3, 0x22);
+	bf.signal_frame(fi);
+	CHECK(read_exact(cli, &h, sizeof(h)));
+	us_disp_frame_hdr_ntoh(&h);
+	CHECK_EQ(h.frame_seq, 3u);
+	CHECK((h.flags & US_DISP_FLAG_ARM_GATE) != 0u);
+	CHECK((h.flags & US_DISP_FLAG_STALE_RF) == 0u);
+	CHECK(read_exact(cli, pix.data(), pix.size()));
+
+	close(cli);
+	runner.join();
+	CHECK_EQ(rc.load(), 0);
+	CHECK_EQ(daemon.stats().frames_exported, 2u);
+	CHECK_EQ(daemon.stats().arms, 4u);
+	CHECK_EQ(daemon.stats().frames_stale, 0u);
+	close(rf_sock);
+}
+
+/*
+ * A parity disagreement is a sender bug, not a condition to arm through
+ * (ADR-0004 §4): the daemon stops instead of falling back to the legacy
+ * cadence, and it exports nothing after the refusal.
+ */
+void test_arm_gate_refusal_is_fatal(void)
+{
+	MockBeamformer bf;
+	std::string e;
+	std::vector<uint8_t> shared(US_CORE1_SHARED_SIZE, 0);
+	us::SharedTelemetry shm;
+	us::UdpRfReceiver rx;
+	us::FrameLink link;
+	us::FrameLink::Config lcfg;
+	std::atomic<int> rc(-99);
+	us_frame_info cur;
+
+	printf("== ADR-0004: parity refusal stops the run\n");
+
+	bf.support_arm(true);
+	bf.fail_arm(true);
+	memset(&cur, 0, sizeof(cur));
+	cur.frame_seq = 0;
+	cur.n_pw = 1;
+	bf.set_current(cur);
+
+	CHECK(bf.open(&e));
+	shm.attach(shared.data(), shared.size());
+
+	lcfg.transport = us::FrameLink::Transport::Tcp;
+	lcfg.bind_addr = "127.0.0.1";
+	lcfg.port = 0;
+	CHECK(link.open(lcfg, &e));
+
+	us::UdpRfReceiver::Config rcfg;
+
+	rcfg.bind_addr = "127.0.0.1";
+	rcfg.port = 0;
+	rcfg.rcvbuf = us::kRcvbufFloor;
+	rcfg.realtime_priority = 0;
+	CHECK(rx.open(rcfg, &e));
+
+	us::Daemon::Config cfg = one_frame_cfg();
+
+	us::Daemon daemon(cfg, bf, rx, shm, link);
+	rc = daemon.run();
+
+	CHECK_EQ(rc.load(), 1);
+	CHECK_EQ(daemon.stats().frames_exported, 0u);
+	CHECK(daemon.stats().frames_arm_refused >= 1u);
+	CHECK(!daemon.stats().arm_gate);
+}
+
 }  // namespace
 
 int main(void)
@@ -1370,6 +1888,10 @@ int main(void)
 	test_tcp_loopback();
 	test_multi_angle_npw3();
 	test_udp_loopback();
+	test_stale_rf_flag();
+	test_arm_gate_no_export_without_rf();
+	test_arm_gate_one_arm_per_rf_frame();
+	test_arm_gate_refusal_is_fatal();
 
 	if (failures != 0) {
 		printf("FAILED us_daemon: %d failure(s) in %d checks\n", failures,

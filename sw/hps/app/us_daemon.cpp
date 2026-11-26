@@ -17,11 +17,14 @@
  * exactly the header/payload CRC mismatch seen on live silicon. FRAME_SEQ == 1
  * is the calibration frame and is never sent (C1).
  *
- * Arm cadence (C3): the driver re-arms one SINGLE_SHOT frame from the
- * FRAME_DONE handler with no RF-ready gate from user space, so the RF bank the
- * fabric reads next must already be complete when that interrupt lands. Section
- * "Arm cadence" in ADR-0003 (amendment 2026-11-24) states the contract the
- * sender has to keep; `boot/README.md` shows the pacing that satisfies it.
+ * Arm cadence (C3): ADR-0004 closes it with US_IOCTL_ARM. The daemon arms one
+ * frame for every completed RF frame (the ingest callback names the frame it
+ * just finished), and the driver's FRAME_DONE publishes without re-arming.
+ * A sender that stops therefore produces no new frames instead of a valid-CRC
+ * image of old DDR. If the driver predates the ioctl (-ENOTTY) the daemon logs
+ * "C3 unmitigated", keeps the legacy re-arm cadence and keeps raising
+ * US_DISP_FLAG_STALE_RF. A parity refusal (-EINVAL) is fatal: it means the
+ * sender and the fabric have drifted, which is exactly the C3 failure.
  *
  * The only optional piece is the Core 1 shared block: it lives in the same
  * reserved-memory carve-out as the pools but is not exposed through an mmap
@@ -243,6 +246,23 @@ bool DevBeamformer::get_frame(us_frame_info *fi, std::string *err)
 	return fi->frame_seq != 0u;
 }
 
+bool DevBeamformer::peek_frame(us_frame_info *fi, std::string *err)
+{
+	if (fd_ < 0 || fi == nullptr) {
+		if (err)
+			*err = "device is not open";
+		return false;
+	}
+	if (ioctl(fd_, US_IOCTL_GET_FRAME, fi) != 0) {
+		if (err)
+			*err = "GET_FRAME: " + std::string(errno_text(errno));
+		return false;
+	}
+	/* Unlike get_frame(), a sequence of 0 is a valid answer: it is the
+	 * calibration frame a fresh START has just armed (ADR-0004). */
+	return true;
+}
+
 uint8_t *DevBeamformer::rf_bank(int bank)
 {
 	return (bank & 1) != 0 ? rf_b_ : rf_a_;
@@ -356,6 +376,26 @@ bool DevBeamformer::start(std::string *err)
 bool DevBeamformer::stop()
 {
 	return fd_ >= 0 && ioctl(fd_, US_IOCTL_STOP, 0) == 0;
+}
+
+Beamformer::ArmResult DevBeamformer::arm(const struct us_arm &req,
+					 std::string *err)
+{
+	struct us_arm copy = req;
+
+	if (fd_ < 0) {
+		if (err)
+			*err = "ARM: device not open";
+		return ArmResult::Error;
+	}
+	if (ioctl(fd_, US_IOCTL_ARM, &copy) == 0)
+		return ArmResult::Armed;
+	if (errno == ENOTTY)
+		return ArmResult::Unsupported;
+	if (err)
+		*err = "ARM(" + std::to_string(req.frame_seq) + ", bank " +
+		       std::to_string(req.bank) + "): " + errno_text(errno);
+	return ArmResult::Error;
 }
 
 /* --------------------------------------------------------------------- */
@@ -474,6 +514,19 @@ bool SharedTelemetry::read(us_tracker_telemetry *out) const
 		snap.control_seq = t->control_seq;
 		snap.ant_z = t->ant_z;
 		snap.post_z = t->post_z;
+		/* v2 diagnostics (ROI, per-scan cost, measured read cost). */
+		snap.total_us = t->total_us;
+		snap.period_us = t->period_us;
+		snap.word_ns = t->word_ns;
+		snap.line_ns = t->line_ns;
+		snap.roi_cost = t->roi_cost;
+		snap.roi_x0 = t->roi_x0;
+		snap.roi_x1 = t->roi_x1;
+		snap.roi_z0 = t->roi_z0;
+		snap.roi_z1 = t->roi_z1;
+		snap.roi_xstep = t->roi_xstep;
+		snap.roi_smooth = t->roi_smooth;
+		snap.use_lines = t->use_lines;
 		__sync_synchronize();
 
 		if (t->seq != s1 || (s1 & 1u) != 0u)
@@ -993,7 +1046,109 @@ void Daemon::install_rf_callback()
 		stats_.ingest_drops += drops;
 		if (!bf_.set_drops(drops, &e))
 			log("SET_DROPS failed: %s\n", e.c_str());
+
+		/* ADR-0004: this is the only place that releases the fabric.
+		 * The frame is complete in the arena, so the bank the fabric
+		 * may now read is `frame_seq & 1` and ingest is filling the
+		 * other one. Under the gate a missing ARM means no new frame
+		 * instead of a re-beamformed stale bank (C3). */
+		arm_for_ingest(f.frame_seq);
 	});
+}
+
+void Daemon::gate_unsupported(const std::string &why)
+{
+	arm_gate_probed_ = true;
+	arm_gate_ok_ = false;
+	stats_.arm_gate = false;
+	log("C3 unmitigated: arm ioctl absent (%s); keeping the legacy "
+	    "re-arm cadence and US_DISP_FLAG_STALE_RF\n", why.c_str());
+}
+
+void Daemon::gate_error(const std::string &why)
+{
+	stats_.frames_arm_refused++;
+	arm_fatal_ = true;
+	fprintf(stderr, "us_daemon: ARM refused: %s: C3 parity disagreement, "
+		"stopping (ADR-0004)\n", why.c_str());
+}
+
+/*
+ * Enable the gate before the first frame can complete. START has just armed
+ * the calibration frame (index FRAME_SEQ); arming the same frame again is
+ * idempotent in the driver and is what flips it into armed-on-demand mode.
+ */
+bool Daemon::arm_at_start()
+{
+	us_frame_info fi;
+	struct us_arm req;
+	std::string e;
+
+	memset(&fi, 0, sizeof(fi));
+	if (!bf_.peek_frame(&fi, &e)) {
+		log("arm gate: GET_FRAME failed: %s\n", e.c_str());
+		return true;		/* legacy path, retried per ingest */
+	}
+
+	memset(&req, 0, sizeof(req));
+	req.frame_seq = fi.frame_seq;
+	req.bank = fi.frame_seq & 1u;
+	req.write_bank = (fi.frame_seq + 1u) & 1u;
+
+	switch (bf_.arm(req, &e)) {
+	case Beamformer::ArmResult::Armed:
+		arm_gate_probed_ = true;
+		arm_gate_ok_ = true;
+		stats_.arm_gate = true;
+		stats_.arms++;
+		log("ADR-0004 arm gate on: started with frame %u armed\n",
+		    fi.frame_seq);
+		return true;
+	case Beamformer::ArmResult::Unsupported:
+		gate_unsupported("ENOTTY");
+		return true;
+	case Beamformer::ArmResult::Error:
+		/* A fresh START always names FRAME_SEQ, so a refusal here is
+		 * a broken driver/daemon pair, not a sender race. */
+		gate_error(e);
+		return false;
+	}
+	return false;
+}
+
+void Daemon::arm_for_ingest(uint32_t frame_seq)
+{
+	struct us_arm req;
+	std::string e;
+
+	if (arm_fatal_)
+		return;
+	if (arm_gate_probed_ && !arm_gate_ok_)
+		return;			/* legacy driver, already reported */
+
+	memset(&req, 0, sizeof(req));
+	req.frame_seq = frame_seq;
+	req.bank = frame_seq & 1u;
+	req.write_bank = (frame_seq + 1u) & 1u;
+
+	switch (bf_.arm(req, &e)) {
+	case Beamformer::ArmResult::Armed:
+		if (!arm_gate_probed_) {
+			arm_gate_probed_ = true;
+			arm_gate_ok_ = true;
+			stats_.arm_gate = true;
+			log("ADR-0004 arm gate on (driver accepted ARM on frame "
+			    "%u)\n", frame_seq);
+		}
+		stats_.arms++;
+		break;
+	case Beamformer::ArmResult::Unsupported:
+		gate_unsupported("ENOTTY");
+		break;
+	case Beamformer::ArmResult::Error:
+		gate_error(e);
+		break;
+	}
 }
 
 bool Daemon::apply_control(const struct us_disp_ctrl &in,
@@ -1022,28 +1177,43 @@ bool Daemon::apply_control(const struct us_disp_ctrl &in,
 		flags |= US_DISP_ACK_BAD_FIELD;
 
 	if (flags == US_DISP_ACK_OK) {
+		/* Stage the whole command and commit only if every ioctl
+		 * succeeded. An overwritten cache after a failed SET_NPW would
+		 * make the daemon believe n_pw = 3 while the fabric still runs
+		 * one angle, and the frame header would then advertise a
+		 * compounding depth that is not in the image. */
+		struct us_angle staged[US_ANGLES_MAX];
+		bool ok = true;
+
+		for (uint32_t i = 0; i < US_ANGLES_MAX; ++i)
+			staged[i] = angles_[i];
+		for (uint32_t i = 0; i < in.n_pw; ++i)
+			staged[i].theta_q21 = in.theta_q21[i];
+
 		if (!bf_.set_n_pw(in.n_pw, &e) ||
 		    !bf_.set_gain(in.gain_shift, &e) ||
 		    !bf_.set_log_mode(in.debug_x2, &e) ||
 		    !bf_.set_log_ref(in.log_ref_peak, &e)) {
-			flags |= US_DISP_ACK_BAD_FIELD;
+			ok = false;
 			log("control ioctl failed: %s\n", e.c_str());
 		}
-
-		for (uint32_t i = 0; i < in.n_pw; ++i)
-			angles_[i].theta_q21 = in.theta_q21[i];
-		n_angles_ = in.n_pw;
-		if (n_angles_ != 0 &&
-		    !bf_.set_angles(angles_, n_angles_, &e)) {
-			flags |= US_DISP_ACK_BAD_FIELD;
+		if (ok && !bf_.set_angles(staged, in.n_pw, &e)) {
+			ok = false;
 			log("SET_ANGLES failed: %s\n", e.c_str());
 		}
 
-		n_pw_ = in.n_pw;
-		gain_shift_ = in.gain_shift;
-		debug_x2_ = in.debug_x2;
-		log_ref_peak_ = in.log_ref_peak;
-		ctrl_seq_ = in.seq;
+		if (ok) {
+			for (uint32_t i = 0; i < US_ANGLES_MAX; ++i)
+				angles_[i] = staged[i];
+			n_angles_ = in.n_pw;
+			n_pw_ = in.n_pw;
+			gain_shift_ = in.gain_shift;
+			debug_x2_ = in.debug_x2;
+			log_ref_peak_ = in.log_ref_peak;
+			ctrl_seq_ = in.seq;
+		} else {
+			flags |= US_DISP_ACK_BAD_FIELD;
+		}
 	}
 
 	/* The ROI goes through the shared mailbox, never through the driver:
@@ -1071,6 +1241,8 @@ bool Daemon::apply_control(const struct us_disp_ctrl &in,
 	}
 
 	out.flags = static_cast<uint16_t>(flags);
+	if (arm_gate_ok_)
+		out.flags |= US_DISP_ACK_ARM_GATE;
 	out.n_pw = static_cast<uint8_t>(n_pw_);
 	out.gain_shift = static_cast<uint8_t>(gain_shift_);
 	out.debug_x2 = static_cast<uint8_t>(debug_x2_);
@@ -1182,6 +1354,38 @@ bool Daemon::export_frame(const us_frame_info &fi)
 	h.flags = us_disp_frame_status(&h, tel_valid ? 1 : 0);
 	h.payload_crc32 = us_disp_crc32(snap, US_DISP_PIX_BYTES);
 
+	/* Stale-DDR gate, and with the arm gate it is a breach detector.
+	 * ADR-0004: a frame only runs after the daemon named a completed RF
+	 * frame, so a frame that arrives here while no ingest completion
+	 * happened is a bug, not normal operation. Without the gate the driver
+	 * re-arms on every FRAME_DONE (ADR-0003 §8, C3), and a sender that is
+	 * dropped leaves the fabric re-beamforming the previous bank: valid
+	 * pixels, wrong acquisition. Label that on the wire. */
+	if (rf_.socket_fd() >= 0) {
+		const uint64_t rf_done = rf_.stats().frames_complete;
+
+		if (rf_done <= rf_complete_at_export_) {
+			stats_.frames_stale++;
+			h.flags |= US_DISP_FLAG_STALE_RF;
+			if (stale_logs_++ < 5u) {
+				if (arm_gate_ok_)
+					fprintf(stderr,
+						"us_daemon: C3 GATE BREACH: frame "
+						"%u exported with no new RF "
+						"completion\n", fi.frame_seq);
+				else
+					log("frame %u exported on stale RF: no "
+					    "ingest completion since the previous "
+					    "export\n", fi.frame_seq);
+			}
+		} else {
+			rf_complete_at_export_ = rf_done;
+		}
+	}
+
+	if (arm_gate_ok_)
+		h.flags |= US_DISP_FLAG_ARM_GATE;
+
 	if (!link_.send_frame(h, snap, US_DISP_PIX_BYTES, &e)) {
 		stats_.link_errors++;
 		log("frame send failed: %s\n", e.c_str());
@@ -1197,6 +1401,30 @@ bool Daemon::export_frame(const us_frame_info &fi)
 	return true;
 }
 
+/*
+ * The export is a 196 KiB uncached snapshot plus CRC plus a blocking TCP
+ * write, so the RF socket has to be empty before it starts: otherwise the next
+ * frame's datagrams queue behind the export and overflow a clamped SO_RCVBUF.
+ * Draining here is non-blocking and bounded.
+ */
+bool Daemon::did_drain_before_export()
+{
+	if (rf_.socket_fd() >= 0 && rf_.drain(kRfDrainBatches) < 0)
+		log("pre-export drain: %s\n", errno_text(errno));
+
+	/* Liveness: a sender that is ahead of the export is normal for one
+	 * frame (double buffering); being several frames ahead means the
+	 * export cannot keep up and frames are being overwritten. */
+	if (rf_.stats().frames_complete > stats_.frames_exported + kRfLagWarn &&
+	    stats_.rf_lag_warnings++ < 10u)
+		log("RF ingest is %llu frames ahead of export (%llu exported): "
+		    "export is slower than the sender\n",
+		    static_cast<unsigned long long>(rf_.stats().frames_complete -
+						    stats_.frames_exported),
+		    static_cast<unsigned long long>(stats_.frames_exported));
+	return true;
+}
+
 int Daemon::run_once(int timeout_ms)
 {
 	struct pollfd pfd[3];
@@ -1208,6 +1436,9 @@ int Daemon::run_once(int timeout_ms)
 	bool link_ready = false;
 	bool exported = false;
 	std::string e;
+
+	if (arm_fatal_)
+		return -1;
 
 	link_ready = false;
 
@@ -1272,13 +1503,19 @@ int Daemon::run_once(int timeout_ms)
 	if (rf_slot >= 0 &&
 	    (pfd[rf_slot].revents & (POLLIN | POLLERR)) != 0) {
 		rf_ready = true;
-		int r = rf_.poll_once();
+		/* Drain to EAGAIN, not one batch per poll: a 32-datagram
+		 * batch is 44 KiB, and a single 5-angle frame is 2.3 MB.
+		 * One batch per loop iteration cannot keep up with the
+		 * sender, and the overflow shows up as ingest drops that
+		 * the fabric then papers over with stale DDR. */
+		int r = rf_.drain(kRfDrainBatches);
 
 		if (r < 0) {
 			log("recvmmsg: %s\n", errno_text(errno));
 			stats_.link_errors++;
 		} else {
 			stats_.rf_packets = rf_.stats().packets;
+			stats_.rf_frames_complete = rf_.stats().frames_complete;
 		}
 	}
 
@@ -1302,7 +1539,7 @@ int Daemon::run_once(int timeout_ms)
 				log("frame %u is the LOG_REF_PEAK=0 calibration "
 				    "frame; discarded\n",
 				    fi.frame_seq);
-			} else if (export_frame(fi)) {
+			} else if (did_drain_before_export() && export_frame(fi)) {
 				exported = true;
 			} else {
 				stats_.frames_skipped++;
@@ -1326,13 +1563,17 @@ int Daemon::run()
 
 		/* START arms frame 0 straight away. That frame is the C1
 		 * calibration frame whatever the RF arena holds, so an unfilled
-		 * bank 0 costs one discarded frame, not a torn export. The
-		 * cadence from here on is the sender's: one compounded frame per
-		 * RF frame ingested, never slower (ADR-0003, "Arm cadence"). */
+		 * bank 0 costs one discarded frame, not a torn export. */
 		if (!bf_.start(&e)) {
 			fprintf(stderr, "us_daemon: START failed: %s\n", e.c_str());
 			return 1;
 		}
+		/* ADR-0004: arm the same frame again to switch the driver to
+		 * armed-on-demand before the calibration frame can complete.
+		 * From here the cadence is the ingest's: one compounded frame
+		 * per completed RF frame, and nothing at all if RF stops. */
+		if (!arm_at_start())
+			return 1;
 	}
 
 	install_rf_callback();
@@ -1490,6 +1731,20 @@ int main(int argc, char **argv)
 		return 1;
 	}
 	rx.attach_arena(bf.rf_bank(0), bf.rf_bank(1));
+
+	/* A clamped receive buffer is the difference between "one frame of
+	 * slack" and "drop the next frame's datagrams": at N_pw = 5 one frame
+	 * burst is ~2.3 MB. The kernel caps SO_RCVBUF at net.core.rmem_max, so
+	 * report the achieved value rather than the requested one. */
+	if (rx.rcvbuf_achieved() < us::kRcvbufFloor) {
+		fprintf(stderr,
+			"us_daemon: SO_RCVBUF %d B, below the %d B floor "
+			"(net.core.rmem_max=%d?); runs of five angles can drop "
+			"datagrams. Run 'sysctl -w net.core.rmem_max=8388608' "
+			"(or sw/hps/app/setup_rt_ingest.sh) before capture.\n",
+			rx.rcvbuf_achieved(), us::kRcvbufFloor,
+			rx.rcvbuf_achieved() * 2);
+	}
 
 	if (use_shared && shm.open_devmem(shared, &e))
 		;	/* attached */

@@ -149,7 +149,7 @@ int main()
 				US_IOCTL_SET_LOG_MODE,	US_IOCTL_GET_FRAME,
 				US_IOCTL_WAIT_FRAME,	US_IOCTL_START,
 				US_IOCTL_STOP,		US_IOCTL_SET_DROPS,
-				US_IOCTL_SET_LOG_REF };
+				US_IOCTL_SET_LOG_REF,	US_IOCTL_ARM };
 	int bad = 0;
 
 	for (unsigned int c : cmds) {
@@ -158,6 +158,13 @@ int main()
 		if (_IOC_NR(c) == 0 || _IOC_NR(c) > US_IOCTL_LAST)
 			bad++;
 	}
+
+	/* ADR-0004: command 14 is the only addition, the struct is 16 B and
+	 * 4-byte aligned (no compat packing issue), and LAST moved with it. */
+	if (_IOC_NR(US_IOCTL_ARM) != 14u || US_IOCTL_LAST != US_IOCTL_ARM)
+		bad++;
+	if (sizeof(struct us_arm) != 16u || alignof(struct us_arm) != 4u)
+		bad++;
 
 	/* GIC wiring: ID = 32 + SPI number, and the two cores own adjacent
 	 * SPIs. If this drifts, one core silently steals the other's frame. */

@@ -103,6 +103,22 @@ struct us_angle {
 	uint32_t reserved0;
 };
 
+/* Arm gate (ADR-0004): "stream frame `frame_seq` is complete in `bank`, and
+ * the fabric may start exactly one frame from it". This is the only call that
+ * releases the fabric after START when the gate is on; FRAME_DONE publishes
+ * and never re-arms. `write_bank` names the bank ingest fills next, so the
+ * driver can reject a sender that names the bank it is still writing.
+ *
+ * Parity checks, all required: bank == frame_seq & 1, bank != write_bank, and
+ * bank == US_BANK_FROM_FRAME_SEQ(FRAME_SEQ). Any disagreement returns -EINVAL:
+ * that is the C3 failure, not a condition to arm through. */
+struct us_arm {
+	uint32_t frame_seq;	/* completed ingest stream frame s            */
+	uint32_t bank;		/* s & 1: the bank the fabric may read        */
+	uint32_t write_bank;	/* (s + 1) & 1: the bank ingest fills next    */
+	uint32_t reserved;	/* 0                                          */
+};
+
 #define US_IOC_MAGIC            'B'
 
 #define US_IOCTL_GET_INFO       _IOR(US_IOC_MAGIC, 1, struct us_info)
@@ -118,6 +134,7 @@ struct us_angle {
 #define US_IOCTL_STOP           _IO(US_IOC_MAGIC, 11)
 #define US_IOCTL_SET_DROPS      _IOW(US_IOC_MAGIC, 12, uint32_t)
 #define US_IOCTL_SET_LOG_REF    _IOW(US_IOC_MAGIC, 13, uint32_t)  /* 0 = in-frame */
-#define US_IOCTL_LAST           US_IOCTL_SET_LOG_REF
+#define US_IOCTL_ARM            _IOW(US_IOC_MAGIC, 14, struct us_arm)
+#define US_IOCTL_LAST           US_IOCTL_ARM
 
 #endif /* US_BEAMFORMER_UAPI_H */

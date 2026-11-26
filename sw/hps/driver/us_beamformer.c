@@ -58,6 +58,20 @@ module_param(auto_peak, bool, 0644);
 MODULE_PARM_DESC(auto_peak,
 		 "write FRAME_PEAK_ENV into LOG_REF_PEAK on every frame (default 1)");
 
+/*
+ * ADR-0004 arm gate. `arm_gate=0` keeps the historical cadence (re-arm from
+ * FRAME_DONE) so a daemon from before ADR-0004 still streams; a daemon that
+ * calls US_IOCTL_ARM switches the device to armed-on-demand for the rest of
+ * the open, whether or not this parameter was set. `arm_gate=1` starts in
+ * armed-on-demand mode: START still arms the calibration frame (index 0), and
+ * every later frame needs an explicit ARM. A standalone driver test that just
+ * wants frames can set arm_gate=0, which is the default.
+ */
+static bool arm_gate;
+module_param(arm_gate, bool, 0644);
+MODULE_PARM_DESC(arm_gate,
+		 "start in ADR-0004 armed-on-demand mode (default 0: legacy cadence until US_IOCTL_ARM is used)");
+
 #define US_DRV_NAME		"us_beamformer"
 #define US_N_PW_MIN		1u
 #define US_N_PW_MAX		5u
@@ -104,6 +118,23 @@ struct us_bf {
 	bool started;
 	u32 n_pw;
 	u32 drops;
+
+	/* Arm gate (ADR-0004). `arm_on_demand` becomes true on the first
+	 * successful US_IOCTL_ARM and then FRAME_DONE never re-arms on its own:
+	 * the daemon names the frame it has finished ingesting, and a missing
+	 * ARM means no new frame instead of a stale-DDR image. `arm_pending`
+	 * holds the one ARM that arrived while the fabric was still busy; two
+	 * banks mean at most one frame can be waiting. */
+	bool arm_on_demand;
+	bool arm_pending;
+	bool have_last_arm;
+	u32 pending_bank;
+	u32 last_arm_seq;
+	u32 last_arm_bank;
+	u64 arm_count;
+	u64 arm_deferred;
+	u64 arm_skipped;
+	u64 arm_refused;
 };
 
 /* ------------------------------------------------------------------------- */
@@ -164,17 +195,14 @@ static void us_bf_program_pools(struct us_bf *bf, u32 bank)
  * in phase across a missed interrupt and across STOP/START.
  *
  * Note what this does *not* do: it does not wait for user space to finish
- * filling the RF bank for the frame it is about to start. Nothing in the UAPI
- * can express that gate yet, so the cadence is a contract on the sender - it
- * must be at least one frame ahead of the bank parity the fabric reads - and the
- * reasoning is written down in ADR-0003 (amendment 2026-11-24, defect C3).
+ * filling the RF bank for the frame it is about to start. That gate is
+ * US_IOCTL_ARM (ADR-0004): in armed-on-demand mode the daemon calls it after
+ * the last datagram of a frame lands, and FRAME_DONE never re-arms on its own.
+ * The legacy cadence - re-arm on every completion, trusting the sender to stay
+ * a frame ahead - is what ADR-0003 (amendment 2026-11-24) described as defect
+ * C3 and is only kept for a daemon that never calls ARM.
  *
- * Before this was explicit, a free-running sequencer could sample the previous
- * RF_POOL/PIXEL_POOL (and the previous LOG_REF_PEAK) while the handler was still
- * writing them, which is a torn bank pair on the very first frame after the
- * flip.
- *
- * Caller holds bf->lock (hard IRQ) or bf->ioctl_lock (START).
+ * Caller holds bf->lock (hard IRQ or the ARM/START ioctl path).
  */
 static void us_bf_arm_frame(struct us_bf *bf)
 {
@@ -281,19 +309,42 @@ static irqreturn_t us_bf_irq(int irq, void *data)
 	bf->frame.timestamp_ns = now;
 	/* FRAME_SEQ is the completed-frame count, so the pixels just published are
 	 * the frame FRAME_SEQ - 1 in bank US_BANK_OF_COMPLETED_FRAME(FRAME_SEQ),
-	 * and the *next* frame - the one this re-arm starts - is
+	 * and the *next* frame - the one a re-arm starts - is
 	 * US_BANK_FROM_FRAME_SEQ(FRAME_SEQ). Both come from the register, so the
 	 * pair cannot drift from the sequence a consumer is told about
 	 * (ADR-0003 amendment 2026-11-24). The pool/peak writes and the CONTROL
 	 * write that starts frame N+1 are one ordered sequence, so a free-running
 	 * sequencer can never sample a stale bank (ADR-0003 2.1).
 	 *
-	 * Armed even when FRAME_SEQ wrapped to 0 (the counter is 16 bits): the
-	 * next frame index is 0 and bank 0 is the right pair, so the fabric must
-	 * not stall. What the wrap costs is one unpublished frame, because a
-	 * consumer cannot tell "0" from "nothing completed yet". */
-	if (frame_done)
-		us_bf_arm_frame(bf);
+	 * ADR-0004: this is the whole C3 fix. In armed-on-demand mode the
+	 * completion publishes and does *not* re-arm. The only thing that may
+	 * start the next frame is a queued US_IOCTL_ARM, and only if it names
+	 * the frame FRAME_SEQ now names - otherwise the sender and the fabric
+	 * have drifted and arming through it would read a bank ingest is still
+	 * writing. Legacy mode (no ARM ever seen) keeps the old cadence. */
+	if (frame_done) {
+		if (!bf->arm_on_demand) {
+			us_bf_arm_frame(bf);
+		} else if (bf->arm_pending) {
+			u32 next = bf->frame.frame_seq;
+
+			bf->arm_pending = false;
+			if (bf->pending_bank == US_BANK_FROM_FRAME_SEQ(next)) {
+				bf->have_last_arm = true;
+				bf->last_arm_seq = next;
+				bf->last_arm_bank = bf->pending_bank;
+				bf->arm_count++;
+				us_bf_arm_frame(bf);
+			} else {
+				/* The queued bank is not the one FRAME_SEQ now
+				 * names: a missed interrupt or a counter
+				 * mismatch. Drop it; the daemon re-arms on its
+				 * next completed ingest, and `arm_refused`
+				 * makes the event visible. */
+				bf->arm_refused++;
+			}
+		}
+	}
 	bf->last_irq_ns = now;
 	bf->irq_count++;
 	bf->busy_ns += ktime_get_mono_fast_ns() - t0;
@@ -600,23 +651,139 @@ static long us_bf_ioctl(struct file *filp, unsigned int cmd, unsigned long arg)
 		mutex_unlock(&bf->ioctl_lock);
 		break;
 
+	case US_IOCTL_ARM: {
+		/*
+		 * ADR-0004. "Stream frame `frame_seq` is complete in `bank`;
+		 * the fabric may start one frame from it." The ingest only
+		 * vouches for the *bank* it just finished; the driver owns the
+		 * frame index and decides now-or-next from STATUS.IDLE. That
+		 * keeps the sender's absolute numbering out of the fabric's
+		 * counter: a sender that restarts at frame 1 while the fabric
+		 * is at frame 40 stays safe, because only parity matters and
+		 * the driver skips the frame that does not match.
+		 *
+		 * Checks, all independent:
+		 *   bank == frame_seq & 1        (the caller's own parity)
+		 *   write_bank == (frame_seq+1)&1 and bank != write_bank
+		 *   idle:  bank == FRAME_SEQ & 1        -> arm FRAME_SEQ now
+		 *          otherwise                    -> skip (return 0)
+		 *   busy:  bank == (FRAME_SEQ+1) & 1    -> queue for FRAME_DONE
+		 *          bank == FRAME_SEQ & 1        -> the bank the fabric
+		 *                                         is reading now: the
+		 *                                         sender is a frame too
+		 *                                         fast -> -EINVAL
+		 *
+		 * A skip is not an error: at the start of a stream the sender's
+		 * parity may be the opposite of the fabric's, and exactly one
+		 * completed frame is discarded before they lock. A refusal is an
+		 * error: it means the ingest overwrote the bank the fabric is
+		 * reading, which is the C3 torn-bank failure, and the daemon
+		 * stops rather than arm through it.
+		 */
+		struct us_arm req;
+		unsigned long flags;
+		u32 seq;
+		u32 status;
+		bool idle;
+
+		if (copy_from_user(&req, uarg, sizeof(req)))
+			return -EFAULT;
+		if (req.reserved != 0u)
+			return -EINVAL;
+		if (req.bank != (req.frame_seq & 1u))
+			return -EINVAL;
+		if (req.write_bank != ((req.frame_seq + 1u) & 1u) ||
+		    req.bank == req.write_bank)
+			return -EINVAL;
+
+		spin_lock_irqsave(&bf->lock, flags);
+		if (!bf->started) {
+			spin_unlock_irqrestore(&bf->lock, flags);
+			return -EINVAL;
+		}
+		seq = us_bf_rd(bf, US_CSR_FRAME_SEQ);
+		status = us_bf_rd(bf, US_CSR_STATUS);
+		idle = (status & US_STATUS_IDLE) != 0u;
+		bf->arm_on_demand = true;
+
+		if (idle) {
+			if (bf->arm_pending) {
+				/* A queued frame was never started because no
+				 * FRAME_DONE followed: drop it, the fabric is
+				 * idle and this call supersedes it. */
+				bf->arm_pending = false;
+			}
+			if (req.bank != US_BANK_FROM_FRAME_SEQ(seq)) {
+				/* The completed frame is the one *after*
+				 * FRAME_SEQ; leaving the fabric idle for one
+				 * more completion is what realigns parity. */
+				bf->arm_skipped++;
+				spin_unlock_irqrestore(&bf->lock, flags);
+				break;
+			}
+			if (bf->have_last_arm &&
+			    (bf->last_arm_seq & 0xFFFFu) == seq &&
+			    bf->last_arm_bank == req.bank) {
+				/* Retry of the frame already armed. */
+				spin_unlock_irqrestore(&bf->lock, flags);
+				break;
+			}
+			bf->have_last_arm = true;
+			bf->last_arm_seq = seq;
+			bf->last_arm_bank = req.bank;
+			bf->arm_count++;
+			us_bf_arm_frame(bf);
+		} else if (req.bank == US_BANK_FROM_FRAME_SEQ(seq + 1u)) {
+			bf->pending_bank = req.bank;
+			bf->arm_pending = true;
+			bf->arm_deferred++;
+		} else {
+			/* The caller completed the bank the fabric is reading
+			 * right now: it has already been overwritten under the
+			 * fabric. Refuse; the daemon must stop. */
+			bf->arm_refused++;
+			spin_unlock_irqrestore(&bf->lock, flags);
+			dev_err_ratelimited(bf->dev,
+					    "ARM refused: bank %u is being read (frame %u, FRAME_SEQ %u)\n",
+					    req.bank, req.frame_seq, seq);
+			return -EINVAL;
+		}
+		spin_unlock_irqrestore(&bf->lock, flags);
+		break;
+	}
+
 	case US_IOCTL_START:
-	case US_IOCTL_STOP:
+	case US_IOCTL_STOP: {
+		unsigned long flags;
+
 		mutex_lock(&bf->ioctl_lock);
+		spin_lock_irqsave(&bf->lock, flags);
 		if (cmd == US_IOCTL_START) {
-			/* A START arms one frame on the bank FRAME_SEQ names, so a
-			 * fresh start and a restart after STOP both land on the
-			 * bank a consumer computes from the sequence it is told.
-			 * Arm through the same ordered path the IRQ uses, so the
-			 * first frame cannot latch a stale base either. */
+			/* Refresh the published sequence from the fabric: after a
+			 * module reload the cached value can be stale, and the
+			 * daemon uses GET_FRAME right after START to name the
+			 * first ARM. A START arms one frame on the bank FRAME_SEQ
+			 * names - the calibration frame (index 0) on a fresh
+			 * fabric - so a first ARM for the same frame is
+			 * idempotent and a restart after STOP still lands on the
+			 * bank a consumer computes. */
+			bf->frame.frame_seq = us_bf_rd(bf, US_CSR_FRAME_SEQ);
 			bf->started = true;
+			bf->arm_pending = false;
+			bf->have_last_arm = true;
+			bf->last_arm_seq = bf->frame.frame_seq;
+			bf->last_arm_bank = US_BANK_FROM_FRAME_SEQ(bf->frame.frame_seq);
 			us_bf_arm_frame(bf);
 		} else {
 			bf->started = false;
+			bf->arm_pending = false;
+			bf->have_last_arm = false;
 			us_bf_wr(bf, US_CSR_CONTROL, 0u);
 		}
+		spin_unlock_irqrestore(&bf->lock, flags);
 		mutex_unlock(&bf->ioctl_lock);
 		break;
+	}
 
 	default:
 		return -ENOTTY;
@@ -680,6 +847,12 @@ US_ATTR_RO(frames, us_bf_rd(bf, US_CSR_FRAME_COUNT));
 US_ATTR_RO(frame_seq, bf->frame.frame_seq);
 US_ATTR_RO(drops, bf->drops);
 US_ATTR_RO(started, bf->started ? 1u : 0u);
+US_ATTR_RO(arm_on_demand, bf->arm_on_demand ? 1u : 0u);
+US_ATTR_RO(arm_pending, bf->arm_pending ? 1u : 0u);
+US_ATTR_RO(arm_count, bf->arm_count);
+US_ATTR_RO(arm_deferred, bf->arm_deferred);
+US_ATTR_RO(arm_skipped, bf->arm_skipped);
+US_ATTR_RO(arm_refused, bf->arm_refused);
 
 static ssize_t n_pw_show(struct device *dev, struct device_attribute *attr,
 			 char *buf)
@@ -724,6 +897,12 @@ static struct attribute *us_bf_attrs[] = {
 	&dev_attr_frame_seq.attr,
 	&dev_attr_drops.attr,
 	&dev_attr_started.attr,
+	&dev_attr_arm_on_demand.attr,
+	&dev_attr_arm_pending.attr,
+	&dev_attr_arm_count.attr,
+	&dev_attr_arm_deferred.attr,
+	&dev_attr_arm_skipped.attr,
+	&dev_attr_arm_refused.attr,
 	&dev_attr_n_pw.attr,
 	NULL,
 };
@@ -802,6 +981,8 @@ static int us_bf_probe(struct platform_device *pdev)
 	mutex_init(&bf->ioctl_lock);
 	init_waitqueue_head(&bf->wait);
 	bf->n_pw = 1;
+	bf->arm_on_demand = arm_gate;
+	bf->frame.frame_seq = us_bf_rd(bf, US_CSR_FRAME_SEQ);
 
 	bf->csr = devm_platform_ioremap_resource(pdev, 0);
 	if (IS_ERR(bf->csr))
@@ -896,6 +1077,14 @@ static int us_bf_probe(struct platform_device *pdev)
 		 US_IRQ_FRAME_DONE_CORE0 | US_IRQ_ERROR);
 	us_bf_wr(bf, US_CSR_IRQ_STATUS,
 		 US_IRQ_FRAME_DONE_CORE0 | US_IRQ_ERROR);	/* own stale latches only */
+
+	/* Publish the compounding depth. The fabric's sequencer latches
+	 * max(n_pw, 1) in IDLE, so a probe that only cached bf->n_pw = 1 left
+	 * US_CSR_N_PW reading 0 in every telemetry snapshot (Core 1 publishes
+	 * the raw register). Writing the cached value makes the register and
+	 * the driver agree from probe onwards; SET_NPW and the sysfs store
+	 * keep them in step afterwards. */
+	us_bf_wr(bf, US_CSR_N_PW, bf->n_pw);
 
 	platform_set_drvdata(pdev, bf);
 

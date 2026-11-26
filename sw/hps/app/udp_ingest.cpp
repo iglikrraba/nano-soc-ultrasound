@@ -21,6 +21,7 @@
 #include <string.h>
 #include <sys/mman.h>
 #include <sys/socket.h>
+#include <time.h>
 #include <unistd.h>
 
 #include <algorithm>
@@ -271,6 +272,15 @@ void UdpRfReceiver::reset_stats()
 	stats_ = Stats{};
 }
 
+static uint64_t mono_ms()
+{
+	struct timespec ts;
+
+	clock_gettime(CLOCK_MONOTONIC, &ts);
+	return static_cast<uint64_t>(ts.tv_sec) * 1000u +
+	       static_cast<uint64_t>(ts.tv_nsec) / 1000000u;
+}
+
 RfAngleSlot *UdpRfReceiver::slot_for(uint32_t frame_seq, uint8_t angle,
 				     uint8_t n_pw, uint32_t *last_frame_seq)
 {
@@ -308,10 +318,28 @@ RfAngleSlot *UdpRfReceiver::slot_for(uint32_t frame_seq, uint8_t angle,
 		start_frame(frame_seq, n_pw);
 		cur = &frames_[active_];
 	} else {
-		/* Packet for a frame we already published: stale. */
-		stats_.late_packets++;
-		*last_frame_seq = cur->frame_seq;
-		return nullptr;
+		/* A frame_seq below the current one. Normally stale packets from
+		 * the previous frame, but it is also what a restarted sender
+		 * looks like (a new run starts again at seq 1). Dropping that
+		 * burst as "late" leaves the fabric re-beamforming the previous
+		 * run's DDR while Core 0 exports it with a valid CRC - a
+		 * perfectly plausible image of the wrong data. */
+		const int32_t backjump =
+			-static_cast<int32_t>(cfg_.restart_backjump);
+		const bool idle =
+			(now_ms_ - last_rx_ms_) >
+			static_cast<uint64_t>(cfg_.restart_idle_ms);
+
+		if (idle || delta <= backjump) {
+			stats_.stream_restarts++;
+			finish_frame(false);
+			start_frame(frame_seq, n_pw);
+			cur = &frames_[active_];
+		} else {
+			stats_.late_packets++;
+			*last_frame_seq = cur->frame_seq;
+			return nullptr;
+		}
 	}
 
 	if (angle >= kMaxAngles || angle >= cur->n_pw || angle >= n_pw) {
@@ -492,14 +520,28 @@ bool UdpRfReceiver::handle_datagram(const uint8_t *buf, size_t len)
 	return true;
 }
 
-int UdpRfReceiver::poll_once()
+int UdpRfReceiver::poll_once(int timeout_ms)
 {
 	struct timespec tv;
-	tv.tv_sec = cfg_.poll_timeout_ms / 1000;
-	tv.tv_nsec = (cfg_.poll_timeout_ms % 1000) * 1000000L;
+	int flags = MSG_WAITFORONE;
+
+	if (timeout_ms < 0)
+		timeout_ms = cfg_.poll_timeout_ms;
+	if (timeout_ms == 0) {
+		/* Non-blocking drain: return immediately when the queue is
+		 * empty instead of waiting out the socket timeout. */
+		tv.tv_sec = 0;
+		tv.tv_nsec = 0;
+		flags |= MSG_DONTWAIT;
+	} else {
+		tv.tv_sec = timeout_ms / 1000;
+		tv.tv_nsec = (timeout_ms % 1000) * 1000000L;
+	}
+
+	now_ms_ = mono_ms();
 
 	int n = ::recvmmsg(fd_, msgs_.data(), static_cast<unsigned>(cfg_.batch),
-			   MSG_WAITFORONE, &tv);
+			   flags, &tv);
 	if (n < 0) {
 		if (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR)
 			return 0;
@@ -513,7 +555,25 @@ int UdpRfReceiver::poll_once()
 			    msgs_[i].msg_len))
 			accepted++;
 	}
+	if (n > 0)
+		last_rx_ms_ = now_ms_;
 	return accepted;
+}
+
+int UdpRfReceiver::drain(int max_batches)
+{
+	int total = 0;
+
+	for (int i = 0; i < max_batches; i++) {
+		int n = poll_once(0);
+
+		if (n < 0)
+			return -1;
+		if (n == 0)
+			break;
+		total += n;
+	}
+	return total;
 }
 
 }  // namespace us

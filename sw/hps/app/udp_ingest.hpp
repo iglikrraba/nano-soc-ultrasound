@@ -129,6 +129,13 @@ public:
 		int rcvbuf = 8 << 20;		/* requested SO_RCVBUF      */
 		int realtime_priority = 80;	/* SCHED_FIFO, 0 = leave it   */
 		int poll_timeout_ms = 100;
+		/* A lower frame_seq after this much silence is a new stream, not
+		 * a stale packet: a sender that restarts at seq 1 must not have
+		 * its whole burst dropped as late. */
+		int restart_idle_ms = 500;
+		/* Safety net for an instant restart with no idle gap: a
+		 * backwards jump of this many frames is a new stream too. */
+		uint32_t restart_backjump = 1024;
 	};
 
 	struct Stats {
@@ -144,6 +151,7 @@ public:
 		uint64_t frames_incomplete;
 		uint64_t frames_dropped;	/* frame_seq jumped     */
 		uint64_t late_packets;		/* older frame_seq      */
+		uint64_t stream_restarts;	/* sender restarted seq */
 	};
 
 	using FrameCallback = std::function<void(const RfFrame &)>;
@@ -179,8 +187,18 @@ public:
 	 * Returns the number of datagrams accepted (validated and placed into an
 	 * angle), 0 on timeout, -1 on a fatal socket error (check
 	 * strerror(errno)). Rejected and duplicate datagrams are counted in
-	 * stats().bad / stats().duplicate, not in the return value. */
-	int poll_once();
+	 * stats().bad / stats().duplicate, not in the return value.
+	 *
+	 * timeout_ms < 0 uses Config::poll_timeout_ms; 0 polls without blocking
+	 * (MSG_DONTWAIT), which is what drain() uses. A display export takes
+	 * milliseconds, so the ingest side drains to EAGAIN before and after it
+	 * instead of taking one batch per poll(). */
+	int poll_once(int timeout_ms = -1);
+
+	/* Drain the socket in non-blocking batches. Returns the total number of
+	 * datagrams accepted, -1 on a fatal error. Bounded by max_batches so a
+	 * saturating sender cannot starve the display export. */
+	int drain(int max_batches = 32);
 
 	/* Called on the thread that calls poll_once(), with the completed frame.
 	 * The frame is valid only for the duration of the call. */
@@ -227,6 +245,8 @@ private:
 
 	Stats stats_{};
 	FrameCallback cb_;
+	uint64_t now_ms_ = 0;		/* CLOCK_MONOTONIC at poll_once()   */
+	uint64_t last_rx_ms_ = 0;	/* last batch that carried packets  */
 };
 
 /* Helpers shared with the test and the sender tool. */

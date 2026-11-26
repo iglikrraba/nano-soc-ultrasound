@@ -109,6 +109,11 @@ public:
 	 * no frame has completed yet. */
 	virtual bool get_frame(us_frame_info *fi, std::string *err) = 0;
 
+	/* Non-destructive snapshot of the last published frame (never consumes
+	 * a pending completion). The daemon uses it right after START to name
+	 * the first ARM. */
+	virtual bool peek_frame(us_frame_info *fi, std::string *err) = 0;
+
 	virtual uint8_t *rf_bank(int bank) = 0;
 	/* Completed frame `frame_seq` (>= 1) of PIXEL_POOL; nullptr if there is
 	 * no mapping. Bank = US_BANK_OF_COMPLETED_FRAME(frame_seq). */
@@ -122,6 +127,13 @@ public:
 	virtual bool set_angles(const us_angle *angles, size_t n, std::string *err) = 0;
 	virtual bool start(std::string *err) = 0;
 	virtual bool stop() = 0;
+
+	/* ADR-0004 arm gate: "frame `frame_seq` is complete in `bank`". The
+	 * driver either starts the frame now or queues it for FRAME_DONE.
+	 * Unsupported means a pre-ADR-0004 driver (-ENOTTY): the daemon keeps
+	 * the legacy cadence and keeps raising STALE_RF. */
+	enum class ArmResult { Armed, Unsupported, Error };
+	virtual ArmResult arm(const struct us_arm &req, std::string *err) = 0;
 
 	/* True when pixels can be read for this frame sequence (both banks
 	 * always exist on the real device; the mock returns false until the
@@ -144,6 +156,7 @@ public:
 	const us_info &info() const override { return info_; }
 	int event_fd() const override { return fd_; }
 	bool get_frame(us_frame_info *fi, std::string *err) override;
+	bool peek_frame(us_frame_info *fi, std::string *err) override;
 	uint8_t *rf_bank(int bank) override;
 	const uint8_t *pixel_bank(uint32_t frame_seq) const override;
 
@@ -155,6 +168,7 @@ public:
 	bool set_angles(const us_angle *angles, size_t n, std::string *err) override;
 	bool start(std::string *err) override;
 	bool stop() override;
+	ArmResult arm(const struct us_arm &req, std::string *err) override;
 	bool pixels_ready(uint32_t frame_seq) const override;
 
 private:
@@ -291,6 +305,11 @@ private:
 /* --------------------------------------------------------------------- */
 /* Daemon                                                                */
 /* --------------------------------------------------------------------- */
+/* RF recvmmsg() batches drained per loop iteration, and how far ingest may
+ * run ahead of export before the daemon says so. */
+constexpr int kRfDrainBatches = 32;
+constexpr uint64_t kRfLagWarn = 4;
+
 class Daemon {
 public:
 	struct Config {
@@ -312,6 +331,12 @@ public:
 		uint64_t ingest_drops = 0;
 		uint64_t link_errors = 0;
 		uint64_t rf_packets = 0;
+		uint64_t rf_frames_complete = 0;	/* ingest liveness */
+		uint64_t rf_lag_warnings = 0;
+		uint64_t frames_stale = 0;	/* exported on stale DDR */
+		uint64_t arms = 0;		/* accepted US_IOCTL_ARM calls */
+		uint64_t frames_arm_refused = 0;	/* -EINVAL parity refusals */
+		bool arm_gate = false;		/* ADR-0004 gate active */
 	};
 
 	Daemon(Config cfg, Beamformer &bf, UdpRfReceiver &rf, SharedTelemetry &shm,
@@ -332,10 +357,26 @@ public:
 	bool apply_control(const struct us_disp_ctrl &in, struct us_disp_ctrl *ack);
 
 private:
+	/* Non-blocking RF drain before a 196 KiB export (see us_daemon.cpp).
+	 * Always returns true so it can sit in a condition without changing the
+	 * export decision. */
+	bool did_drain_before_export();
+
 	bool export_frame(const us_frame_info &fi);
 	bool handle_control(const struct us_disp_ctrl &in);
 	void install_rf_callback();
 	void log(const char *fmt, ...) const;
+
+	/* ADR-0004. Probe/enable the arm gate once, then arm one frame per
+	 * completed RF frame. `arm_at_start()` is called right after START, on
+	 * the loop thread, so the gate is on before the calibration frame can
+	 * complete. `arm_for_ingest()` runs from the ingest callback, which the
+	 * daemon loop calls on the same thread - no locking needed for the
+	 * counters, and the driver owns the cross-context state. */
+	bool arm_at_start();
+	void arm_for_ingest(uint32_t frame_seq);
+	void gate_unsupported(const std::string &why);
+	void gate_error(const std::string &why);
 
 	Config cfg_;
 	Beamformer &bf_;
@@ -346,6 +387,18 @@ private:
 	Stats stats_{};
 	uint32_t last_seq_ = 0;
 	bool have_last_seq_ = false;
+
+	/* RF completeness at the previous export, for the stale-DDR gate. */
+	uint64_t rf_complete_at_export_ = 0;
+	uint64_t stale_logs_ = 0;
+
+	/* ADR-0004 arm gate state. `arm_gate_probed_` means the ioctl has been
+	 * tried once; `arm_gate_ok_` means it exists and is in use. `fatal_`
+	 * latches a parity refusal, which must stop the run rather than fall
+	 * back to arming through a disagreement. */
+	bool arm_gate_probed_ = false;
+	bool arm_gate_ok_ = false;
+	bool arm_fatal_ = false;
 
 	/* Reused cached snapshot of the completed pixel bank. Sized once in the
 	 * constructor, so the export path never allocates. */

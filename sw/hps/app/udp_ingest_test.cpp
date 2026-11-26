@@ -663,6 +663,90 @@ void test_duplicates()
 	}
 }
 
+void test_stream_restart()
+{
+	us::UdpRfReceiver rx;
+	us::UdpRfReceiver::Config cfg;
+	std::string err;
+
+	printf("== sender restart: a lower frame_seq is a new stream, not stale\n");
+
+	cfg.bind_addr = "127.0.0.1";
+	cfg.port = 0;
+	cfg.batch = 32;
+	cfg.poll_timeout_ms = 100;
+	cfg.restart_idle_ms = 40;
+	cfg.restart_backjump = 1024;
+	CHECK(rx.open(cfg, &err));
+
+	std::vector<uint32_t> published;
+	rx.set_frame_callback([&](const us::RfFrame &f) {
+		published.push_back(f.frame_seq);
+	});
+
+	Sender tx;
+	CHECK(tx.open("127.0.0.1", rx.port()));
+
+	std::vector<uint8_t> payload(us::kRfDataMax, 0x5A);
+
+	auto send = [&](uint32_t seq, uint8_t angle) {
+		us::RfPktHdr h;
+
+		std::memset(&h, 0, sizeof(h));
+		h.magic = us::kRfMagic;
+		h.version = us::kRfVersion;
+		h.frame_seq = seq;
+		h.angle = angle;
+		h.n_pw = 1;
+		h.pkt_index = 0;
+		h.pkt_count = static_cast<uint16_t>(us::kPktPerAngle);
+		h.payload_len = static_cast<uint16_t>(us::kRfDataMax);
+		h.byte_offset = 0;
+		h.n_ax = us::kSamples;
+		h.n_el = us::kElements;
+		tx.send_datagram(h, payload.data(), payload.size());
+		(void)rx.poll_once(100);
+	};
+
+	/* Packets of angles that never complete: the point here is sequence
+	 * bookkeeping, not frame completeness, so only the callback order and
+	 * the restart counters are asserted. */
+	send(900, 0);
+	send(901, 0);
+	CHECK_EQ(published.size(), 1u);		/* 900, published incomplete */
+	CHECK_EQ(published.back(), 900u);
+
+	/* A stale packet from the middle of the old run, with no idle gap: it
+	 * must stay stale (out-of-order tolerance inside a stream). */
+	send(800, 0);
+	CHECK_EQ(rx.stats().late_packets, 1u);
+	CHECK_EQ(rx.stats().stream_restarts, 0u);
+
+	/* The same seq after an idle gap is a restarted sender. It must be
+	 * adopted: a new run starts again at seq 1, and dropping it as late is
+	 * how the fabric ended up re-beamforming the previous run's DDR while
+	 * Core 0 exported it. */
+	std::this_thread::sleep_for(std::chrono::milliseconds(60));
+	send(800, 0);
+	CHECK_EQ(rx.stats().stream_restarts, 1u);
+	/* Adopting the restart first publishes the frame that was open (901). */
+	CHECK_EQ(published.size(), 2u);
+	CHECK_EQ(published.back(), 901u);
+
+	send(801, 0);
+	CHECK_EQ(published.size(), 3u);
+	CHECK_EQ(published.back(), 800u);
+	CHECK_EQ(rx.stats().late_packets, 1u);
+
+	/* Instant restart with no idle gap: a large backwards jump is still a
+	 * new stream (restart_backjump). */
+	send(5000, 0);
+	send(1, 0);
+	CHECK_EQ(rx.stats().stream_restarts, 2u);
+
+	rx.close();
+}
+
 void test_frame_gap()
 {
 	SendPlan plan;
@@ -854,6 +938,9 @@ int main()
 
 	std::printf("== frame sequence gap\n");
 	test_frame_gap();
+
+	std::printf("== sender restart\n");
+	test_stream_restart();
 
 	std::printf("== N_pw = 1\n");
 	test_single_angle();
