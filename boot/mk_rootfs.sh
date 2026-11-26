@@ -113,11 +113,171 @@ find_mmdebstrap() {
 # ---------------------------------------------------------------------------
 # Stage the boot artifacts + cross-built bring-up tools
 # ---------------------------------------------------------------------------
+# ---------------------------------------------------------------------------
+# Appliance files: one systemd unit plus the config it needs. Written twice -
+# into $STAGE/appliance (installed into the image by customize.sh) and into
+# $ARTIFACTS (so the whole soc-build/boot directory can be scp'd to a running
+# board and applied with install_on_board.sh, without re-imaging). This is the
+# single source of truth for both paths.
+# ---------------------------------------------------------------------------
+write_appliance() {
+	out=$1
+	mkdir -p "$out"
+
+	cat > "$out/us-beamformer.service" <<'UNIT'
+[Unit]
+Description=CPWC ultrasound beamformer (Core 1 tracker + display daemon)
+Documentation=file:///boot/README.md
+# The fabric bitstream is loaded by U-Boot and the DT overlay is applied there,
+# so by the time the rootfs runs, the platform device and the reserved pools
+# exist. kmod is installed in the image; local-fs is needed for /boot.
+After=local-fs.target systemd-modules-load.service
+Wants=network.target
+ConditionPathExists=/boot/us_beamformer.ko
+
+[Service]
+Type=simple
+# 1. Load the driver (probes the CSR node, the RF/ACC/PIX pools and the IRQ).
+ExecStartPre=/sbin/modprobe us_beamformer
+# 2. Core 1, cold boot only. /run is a tmpfs, so the marker disappears at
+#    reboot; on a service restart Core 1 is left alone because rewriting its
+#    OCRAM while CPU1 runs is not safe. c1_peek --release reinstalls and
+#    verifies the page-0 CPU1 trampoline before pulsing mpumodrst[1]
+#    (journal 2026-11-26 §2). Best effort: a board without Core 1 still
+#    streams pixels, with telemetry_valid = 0.
+ExecStartPre=/bin/sh -c 'if [ ! -e /run/us-core1.loaded ]; then /usr/local/bin/core1_loader /boot/core1.bin && /usr/local/bin/c1_peek --release >/dev/null && : > /run/us-core1.loaded || true; fi'
+# 3. The daemon. It probes US_IOCTL_ARM (ADR-0004); with the gate on, the
+#    fabric only runs a frame after a completed RF frame, so a stalled sender
+#    produces no new image instead of a stale one.
+ExecStart=/usr/local/bin/us_daemon --rf-port 5000 --listen 0.0.0.0:7000 --rt-priority 80
+Restart=on-failure
+RestartSec=2
+TimeoutStopSec=10
+# SIGTERM is what Daemon::run() watches; be explicit so a manual stop is the
+# same path as a reboot.
+ExecStop=/bin/kill -TERM $MAINPID
+KillSignal=SIGTERM
+
+[Install]
+WantedBy=multi-user.target
+UNIT
+
+	# net.core.rmem_max: the kernel doubles a requested SO_RCVBUF, so the
+	# daemon's 4 MiB request needs rmem_max >= 8 MiB.
+	cat > "$out/99-us-beamformer.conf" <<'SYSCTL'
+# Managed by boot/mk_rootfs.sh. Keep in step with udp_ingest.hpp's
+# kRcvbufFloor and the daemon's --rf-port socket.
+net.core.rmem_max = 8388608
+net.core.rmem_default = 4194304
+net.core.netdev_max_backlog = 1000
+SYSCTL
+
+	# ifupdown fragment. The Debian trixie kernel names the SoC EMAC `end0`
+	# (systemd's predictable names); older images and the boot/README runbook
+	# say `eth0`. Configure both with allow-hotplug so ifupdown only touches
+	# the name that actually exists, and a rename cannot strand the board.
+	cat > "$out/interfaces-us-beamformer" <<NET
+# Managed by boot/mk_rootfs.sh. end0 is the trixie predictable name for the
+# Cyclone V EMAC1 (KSZ9031); eth0 is the legacy name. allow-hotplug brings up
+# whichever one the kernel registered, and ignores the other.
+allow-hotplug end0
+iface end0 inet static
+	address $IPADDR/$PREFIXLEN
+	gateway $GATEWAY
+
+allow-hotplug eth0
+iface eth0 inet static
+	address $IPADDR/$PREFIXLEN
+	gateway $GATEWAY
+NET
+
+	# Board-side applier for an already-running SD rootfs: no re-image.
+	cat > "$out/install_on_board.sh" <<'INSTALL'
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-only
+#
+# install_on_board.sh - apply the CPWC appliance config to a running rootfs.
+#
+# Copy this whole directory (soc-build/boot) to the board and run:
+#
+#   scp -r /media/igli/externaldrive/soc-build/boot root@192.168.10.2:/tmp/us
+#   ssh root@192.168.10.2 /tmp/us/install_on_board.sh
+#
+# It is idempotent and never touches the SD card layout: it installs the
+# artifacts, the module (into /lib/modules/$(uname -r)/extra), the systemd
+# unit, the sysctl and the ifupdown fragment, then (re)starts the service.
+set -eu
+
+HERE=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+KREL=$(uname -r)
+
+say() { printf '== %s\n' "$*"; }
+need() { [ -e "$1" ] || { echo "missing: $1" >&2; exit 1; }; }
+
+[ "$(id -u)" = 0 ] || { echo "run as root" >&2; exit 1; }
+
+for f in us_beamformer.ko us_daemon core1.bin core1_loader c1_peek \
+	 us-beamformer.service 99-us-beamformer.conf \
+	 interfaces-us-beamformer; do
+	need "$HERE/$f"
+done
+
+say "Artifacts"
+install -D -m 0644 "$HERE/us_beamformer.ko" /boot/us_beamformer.ko
+install -D -m 0644 "$HERE/us_beamformer.ko" "/lib/modules/$KREL/extra/us_beamformer.ko"
+install -D -m 0644 "$HERE/core1.bin"        /boot/core1.bin
+install -D -m 0644 "$HERE/core1.bin"        /lib/firmware/core1.bin
+install -D -m 0755 "$HERE/core1_loader"     /usr/local/bin/core1_loader
+install -D -m 0755 "$HERE/us_daemon"        /usr/local/bin/us_daemon
+install -D -m 0755 "$HERE/c1_peek"          /usr/local/bin/c1_peek
+if [ -f "$HERE/core1_stub.bin" ]; then
+	install -D -m 0644 "$HERE/core1_stub.bin" /boot/core1_stub.bin
+fi
+depmod -a 2>/dev/null || true
+
+say "Appliance config"
+install -D -m 0644 "$HERE/us-beamformer.service" /etc/systemd/system/us-beamformer.service
+install -D -m 0644 "$HERE/99-us-beamformer.conf" /etc/sysctl.d/99-us-beamformer.conf
+install -D -m 0644 "$HERE/interfaces-us-beamformer" /etc/network/interfaces.d/us-beamformer
+
+# ifupdown only reads interfaces.d when the main file sources it. Add the
+# source line once; leave an existing one alone.
+mkdir -p /etc/network/interfaces.d
+if ! grep -qs 'interfaces\.d' /etc/network/interfaces; then
+	printf '\nsource /etc/network/interfaces.d/*\n' >> /etc/network/interfaces
+fi
+# The static address takes effect now if the link is down; harmless if up.
+if ifquery --list 2>/dev/null | grep -qx end0; then
+	ifup end0 2>/dev/null || true
+elif ifquery --list 2>/dev/null | grep -qx eth0; then
+	ifup eth0 2>/dev/null || true
+fi
+sysctl -q -p /etc/sysctl.d/99-us-beamformer.conf 2>/dev/null || true
+
+say "Service"
+systemctl daemon-reload
+systemctl enable us-beamformer.service
+# A fresh install deploys the new Core 1 image: clear the cold-boot marker so
+# the unit re-runs core1_loader + c1_peek --release once.
+rm -f /run/us-core1.loaded
+systemctl restart us-beamformer.service
+systemctl --no-pager --full status us-beamformer.service || true
+
+say "Telemetry"
+[ -f /root/c1_peek ] || install -m 0755 "$HERE/c1_peek" /root/c1_peek
+/root/c1_peek 2>/dev/null | head -20 || true
+cat /proc/sys/net/core/rmem_max
+INSTALL
+	chmod 0755 "$out/install_on_board.sh"
+}
+
 if [ "${REUSE_STAGE:-0}" = 1 ]; then
 	say "Reusing $STAGE"
 	for f in fw/us_beamformer.ko fw/us_beamformer.dtbo fw/core1.bin \
 		 fw/core1_stub.bin bin/core1_loader bin/udp_ingest bin/us_daemon \
-		 bin/cpwc_neon.arm bin/setup_rt_ingest.sh customize.sh; do
+		 bin/cpwc_neon.arm bin/setup_rt_ingest.sh bin/c1_peek customize.sh \
+		 appliance/us-beamformer.service appliance/99-us-beamformer.conf \
+		 appliance/interfaces-us-beamformer appliance/install_on_board.sh; do
 		[ -f "$STAGE/$f" ] || die "$STAGE/$f missing (drop REUSE_STAGE or re-run with STAGE_ONLY=1)"
 	done
 	# The customize hook (and the password baked into it) comes from the
@@ -135,6 +295,15 @@ if [ -f "$ARTIFACTS/us_daemon" ]; then
 	cp "$ARTIFACTS/us_daemon" "$STAGE/bin/us_daemon"
 else
 	die "missing $ARTIFACTS/us_daemon - boot/build_boot_stack.sh daemon builds it"
+fi
+# c1_peek is the Core 1 post-mortem tool and the morning release step
+# (`/root/c1_peek --release`). It is not part of build_boot_stack.sh: it is
+# built by `make -C sw/hps/tools` and copied to $ARTIFACTS by hand or by the
+# overnight verification script.
+if [ -f "$ARTIFACTS/c1_peek" ]; then
+	cp "$ARTIFACTS/c1_peek" "$STAGE/bin/c1_peek"
+else
+	die "missing $ARTIFACTS/c1_peek - make -C sw/hps/tools && cp sw/hps/tools/c1_peek $ARTIFACTS/"
 fi
 cp "$REPO/sw/hps/app/setup_rt_ingest.sh" "$STAGE/bin/setup_rt_ingest.sh"
 
@@ -167,6 +336,13 @@ say "Cross-building cpwc_neon.arm"
 for f in "$STAGE"/bin/*; do file "$f" | sed 's/^/  /'; done
 fi
 
+# The unit + config bundle is written for both roots: the image (via the
+# customize hook) and the scp-able soc-build/boot directory.
+write_appliance "$STAGE/appliance"
+write_appliance "$ARTIFACTS"
+say "Appliance files staged in $STAGE/appliance and $ARTIFACTS"
+ls -l "$ARTIFACTS/us-beamformer.service" "$ARTIFACTS/install_on_board.sh"
+
 
 # ---------------------------------------------------------------------------
 # customize hook: runs with $1 = chroot root, as fake root in the userns
@@ -184,6 +360,7 @@ s=$STAGE
 install -D -m 0644 "\$s/fw/us_beamformer.ko"   "\$r/boot/us_beamformer.ko"
 install -D -m 0644 "\$s/fw/us_beamformer.dtbo" "\$r/boot/us_beamformer.dtbo"
 install -D -m 0644 "\$s/fw/core1.bin"          "\$r/boot/core1.bin"
+install -D -m 0644 "\$s/fw/core1.bin"          "\$r/lib/firmware/core1.bin"
 install -D -m 0644 "\$s/fw/core1_stub.bin"     "\$r/boot/core1_stub.bin"
 
 # --- bring-up tools -------------------------------------------------------
@@ -194,6 +371,10 @@ install -D -m 0755 "\$s/bin/cpwc_neon.arm"      "\$r/usr/local/bin/cpwc_neon.arm
 if [ -f "\$s/bin/us_daemon" ]; then
 	install -D -m 0755 "\$s/bin/us_daemon" "\$r/usr/local/bin/us_daemon"
 fi
+# The Core 1 post-mortem / release tool. /root/c1_peek is where the deploy
+# runbook calls it; /usr/local/bin/c1_peek is for a PATH lookup.
+install -D -m 0755 "\$s/bin/c1_peek" "\$r/root/c1_peek"
+install -D -m 0755 "\$s/bin/c1_peek" "\$r/usr/local/bin/c1_peek"
 
 # --- identity -------------------------------------------------------------
 printf '%s\n' "$US_HOSTNAME" > "\$r/etc/hostname"
@@ -202,28 +383,36 @@ cat > "\$r/etc/hosts" <<'HOSTS'
 127.0.1.1	us-beamformer
 HOSTS
 
-# --- static eth0 (ifupdown; Debian's default network stack) ---------------
-cat > "\$r/etc/network/interfaces" <<NET
-# Managed by boot/mk_rootfs.sh. eth0 is the DE0-Nano-SoC's EMAC1 (KSZ9031).
+# --- static network (ifupdown; Debian's default network stack) -------------
+# Only the loopback here: the bench link is in interfaces.d/us-beamformer,
+# because trixie names the SoC EMAC end0 while older images say eth0.
+cat > "\$r/etc/network/interfaces" <<'NET'
+# Managed by boot/mk_rootfs.sh.
 auto lo
 iface lo inet loopback
 
-auto eth0
-iface eth0 inet static
-	address $IPADDR/$PREFIXLEN
-	gateway $GATEWAY
-
-# The ingest socket is a 1500-byte-MTU UDP stream at ~110 MB/s; the default
-# 212 KB rmem_max stalls recvmmsg(). Keep this in step with us_csr_map.h.
+source /etc/network/interfaces.d/*
 NET
+install -D -m 0644 "\$s/appliance/interfaces-us-beamformer" \
+	"\$r/etc/network/interfaces.d/us-beamformer"
 
-cat > "\$r/etc/sysctl.d/90-us-ingest.conf" <<'SYSCTL'
-net.core.rmem_max = 4194304
-net.core.rmem_default = 1048576
-net.core.netdev_max_backlog = 1000
-SYSCTL
+install -D -m 0644 "\$s/appliance/99-us-beamformer.conf" \
+	"\$r/etc/sysctl.d/99-us-beamformer.conf"
 
 printf 'nameserver %s\n' "$GATEWAY" > "\$r/etc/resolv.conf"
+
+# --- appliance service ----------------------------------------------------
+install -D -m 0644 "\$s/appliance/us-beamformer.service" \
+	"\$r/etc/systemd/system/us-beamformer.service"
+# The install target is wired by hand: systemctl enable cannot run in the
+# chroot, because systemd is not PID 1 there.
+mkdir -p "\$r/etc/systemd/system/multi-user.target.wants"
+ln -sf /etc/systemd/system/us-beamformer.service \
+	"\$r/etc/systemd/system/multi-user.target.wants/us-beamformer.service"
+# The board-side applier travels with the image, so an operator can re-apply
+# the config without a re-image.
+install -D -m 0755 "\$s/appliance/install_on_board.sh" \
+	"\$r/root/install_on_board.sh"
 
 # --- fstab: root is /dev/mmcblk0p3 (boot.cmd passes root=) -----------------
 cat > "\$r/etc/fstab" <<'FSTAB'
@@ -246,9 +435,12 @@ SSH
 chmod 0600 "\$r/etc/shadow"
 
 # --- ownership ------------------------------------------------------------
-chown -R 0:0 "\$r/boot" "\$r/usr/local/bin" "\$r/etc/network" \
-	"\$r/etc/sysctl.d" "\$r/etc/fstab" "\$r/etc/hosts" "\$r/etc/hostname" \
-	"\$r/etc/shadow" "\$r/etc/resolv.conf" "\$r/etc/ssh/sshd_config.d"
+chown -R 0:0 "\$r/boot" "\$r/lib/firmware/core1.bin" \
+	"\$r/root/c1_peek" "\$r/root/install_on_board.sh" \
+	"\$r/usr/local/bin" "\$r/etc/network" "\$r/etc/sysctl.d" \
+	"\$r/etc/systemd/system" "\$r/etc/fstab" "\$r/etc/hosts" \
+	"\$r/etc/hostname" "\$r/etc/shadow" "\$r/etc/resolv.conf" \
+	"\$r/etc/ssh/sshd_config.d"
 EOF
 chmod +x "$STAGE/customize.sh"
 fi
@@ -293,10 +485,15 @@ say "Verify"
 tar -tf "$TARBALL" | sed 's|^\./||' > "$TARBALL.list"
 missing=0
 for p in boot/us_beamformer.ko boot/us_beamformer.dtbo boot/core1.bin \
-	 boot/core1_stub.bin usr/local/bin/core1_loader usr/local/bin/udp_ingest \
-	 usr/local/bin/us_daemon \
+	 boot/core1_stub.bin lib/firmware/core1.bin \
+	 usr/local/bin/core1_loader usr/local/bin/udp_ingest \
+	 usr/local/bin/us_daemon root/c1_peek usr/local/bin/c1_peek \
+	 root/install_on_board.sh \
 	 usr/local/bin/cpwc_neon.arm usr/local/bin/setup_rt_ingest.sh \
-	 etc/network/interfaces etc/sysctl.d/90-us-ingest.conf \
+	 etc/network/interfaces etc/network/interfaces.d/us-beamformer \
+	 etc/sysctl.d/99-us-beamformer.conf \
+	 etc/systemd/system/us-beamformer.service \
+	 etc/systemd/system/multi-user.target.wants/us-beamformer.service \
 	 usr/sbin/sshd usr/sbin/ethtool usr/sbin/insmod; do
 	if grep -qx "$p" "$TARBALL.list"; then
 		printf '  ok   %s\n' "$p"

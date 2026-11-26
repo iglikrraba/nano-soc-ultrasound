@@ -56,10 +56,11 @@ consumes.
 | `us_beamformer.dtbo` | 1,603 | `sw/hps/driver/us_beamformer.dts` | overlay, compiled `-@` |
 | `nano_soc_us.rbf` | 1,992,336 | `quartus_cpf -c … bitstream_compression=on` | compressed; 2026-11-25 fit with the steering-aware `C_DEFAULT_GEOM` |
 | `nano_soc_us_uncompressed.rbf` | 4,244,820 | `quartus_cpf -c` | for comparison/fallback |
-| `core1.bin` | 20,880 | `sw/core1` (wall/lumen tracker) | loaded by Linux (`core1_loader`), not by U-Boot |
+| `core1.bin` | 24,340 | `sw/core1` (wall/lumen tracker) | loaded by Linux (`core1_loader`), not by U-Boot |
 | `core1_stub.bin` | 68 | `sw/core1` | linked at `0xFFFFFE00`, placed by U-Boot |
-| `us_beamformer.ko` | 246,792 | `sw/hps/driver` | vermagic `6.12.43-g611cc4c36039 SMP preempt mod_unload ARMv7 p2v8` |
-| `us_daemon` | 1,568,124 | `sw/hps/app` (`build_boot_stack.sh daemon`) | static armhf; display/control daemon |
+| `us_beamformer.ko` | 247,216 | `sw/hps/driver` | vermagic `6.12.43-g611cc4c36039 SMP preempt mod_unload ARMv7 p2v8` |
+| `us_daemon` | 1,572,156 | `sw/hps/app` (`build_boot_stack.sh daemon`) | static armhf; display/control daemon |
+| `c1_peek` | see `make -C sw/hps/tools` | `sw/hps/tools` | static armhf; Core 1 post-mortem + `--release` |
 | `boot.scr` | 4,805 | `boot.cmd` via `mkimage` | 4,741 B data, data CRC `0x45682FF0` |
 
 > The tarball below was rebuilt on 2026-11-25 in the documented `debian:trixie`
@@ -84,7 +85,8 @@ outlives a suite change):
 | `/usr/local/bin/cpwc_neon.arm` | 641,472 |
 | `/usr/local/bin/core1_loader` | 538,504 |
 | `/usr/local/bin/setup_rt_ingest.sh` | 1,724 |
-| `/usr/local/bin/us_daemon` | 1,568,124 |
+| `/usr/local/bin/us_daemon` | 1,572,156 |
+| `/root/c1_peek`, `/usr/local/bin/c1_peek` | `sw/hps/tools` build |
 
 ## SD card layout
 
@@ -325,20 +327,66 @@ The rootfs contains:
 | `boot/us_beamformer.ko` | driver, vermagic-matched to `zImage` |
 | `boot/us_beamformer.dtbo` | overlay (`fdt apply`ed by U-Boot; also loadable at runtime) |
 | `boot/core1.bin`, `boot/core1_stub.bin` | Core 1 image and OCRAM release stub |
+| `lib/firmware/core1.bin` | the same image where a firmware lookup expects it |
 | `usr/local/bin/core1_loader` | writes `core1.bin` to `0xFFFF0000`, sets the GO word |
+| `usr/local/bin/c1_peek` | Core 1 post-mortem; `--release` reinstalls the trampoline and pulses `mpumodrst[1]` |
 | `usr/local/bin/udp_ingest` | MTU-1500 `recvmmsg()` ingest; `--selftest` covers 15 cases |
 | `usr/local/bin/cpwc_neon.arm` | NEON Q26.6 compounding kernel, for the A9 |
 | `usr/local/bin/setup_rt_ingest.sh` | CPU affinity / scheduling for the ingest thread |
 | `usr/local/bin/us_daemon` | display/control daemon: UDP RF ingest -> TCP+UDP frame stream |
-| `etc/network/interfaces` | static `eth0` `192.168.10.2/24`, gateway `192.168.10.1` |
-| `etc/sysctl.d/90-us-ingest.conf` | `net.core.rmem_max = 4194304` |
+| `etc/network/interfaces` | loopback only; sources `interfaces.d/*` |
+| `etc/network/interfaces.d/us-beamformer` | static `end0`/`eth0` `192.168.10.2/24`, gateway `192.168.10.1` |
+| `etc/sysctl.d/99-us-beamformer.conf` | `rmem_max = 8388608`, `rmem_default = 4194304` |
+| `etc/systemd/system/us-beamformer.service` | loads the module, releases Core 1 on cold boot, runs `us_daemon` |
+| `root/install_on_board.sh` | re-applies all of the above to a running rootfs (no re-image) |
 | `etc/ssh/sshd_config.d/10-us-bringup.conf` | root password login on the bench link |
 
 `udev`, `ifupdown` and `systemd` are installed: Debian's default network stack
-is ifupdown, so the static address is in `/etc/network/interfaces` and systemd
-brings `networking.service` up. `systemd-getty-generator` starts a getty on the
-kernel console (`ttyS0,115200`), so the UART is a login even before the network
-is up.
+is ifupdown. Trixie names the Cyclone V EMAC `end0` (systemd predictable
+names) while older images and the runbook below say `eth0`, so the fragment
+carries both with `allow-hotplug`; ifupdown brings up the name that exists and
+ignores the other. `systemd-getty-generator` starts a getty on the kernel
+console (`ttyS0,115200`), so the UART is a login even before the network is up.
+
+### Appliance bring-up on boot
+
+`us-beamformer.service` (`WantedBy=multi-user.target`) is the whole boot
+policy for the software side:
+
+1. `modprobe us_beamformer` probes the CSR node, the reserved pools and IRQ 73.
+2. On **cold boot only** (`/run/us-core1.loaded` is the marker: `/run` is a
+   tmpfs, so it clears at reboot) it runs `core1_loader /boot/core1.bin` and
+   `c1_peek --release`. A `systemctl restart` leaves a live Core 1 alone:
+   rewriting its OCRAM while CPU1 runs is not safe.
+3. `us_daemon --rf-port 5000 --listen 0.0.0.0:7000 --rt-priority 80`.
+
+`Restart=on-failure`, `RestartSec=2`, `TimeoutStopSec=10`, and an explicit
+`ExecStop=/bin/kill -TERM $MAINPID` (the daemon watches SIGTERM). With the
+ADR-0004 arm gate on, a stalled RF sender produces **no new frames** rather
+than a valid-CRC image of old DDR. Check it with:
+
+```sh
+systemctl status us-beamformer.service
+journalctl -u us-beamformer.service -b
+cat /sys/class/us_beamformer/arm_on_demand /sys/class/us_beamformer/arm_refused
+```
+
+### Applying the appliance to an existing SD card (no re-image)
+
+`mk_rootfs.sh` also writes the unit and config next to the artifacts, so the
+whole `${SOCK_BUILD}/boot` directory is a self-contained bundle:
+
+```sh
+scp -r /media/igli/externaldrive/soc-build/boot root@192.168.10.2:/tmp/us
+ssh root@192.168.10.2 /tmp/us/install_on_board.sh
+```
+
+`install_on_board.sh` installs the .ko (into `/lib/modules/$(uname -r)/extra`
+and `/boot`), `core1.bin` (`/boot` and `/lib/firmware`), `us_daemon`,
+`core1_loader`, `c1_peek`, the unit, the sysctl and the ifupdown fragment,
+enables the unit, clears the cold-boot marker and restarts it. It is idempotent
+and never touches the SD card layout. `scp`/`ssh` are run by the operator; the
+agent never runs an interactive session.
 
 If a future environment cannot run user namespaces, `--mode=unshare` is not the
 only path: the same script accepts `MMD_MODE=root` and then needs real root. The
@@ -414,7 +462,9 @@ cat /sys/class/us_beamformer/us_beamformer/frames
 
 # 5. Core 1: image into OCRAM, GO word, then confirm it is not in reset.
 core1_loader /boot/core1.bin
-# Core 1 starts FreeRTOS in 64 KiB at 0xFFFF0000 (AGENTS.md #9).
+# Core 1 starts FreeRTOS in 64 KiB at 0xFFFF0000 (AGENTS.md #9). If the image
+# was staged at /root/core1.bin, the release form is:
+#   core1_loader /root/core1.bin && /root/c1_peek --release
 
 # 6. The NEON kernel on the A9: same checksum as x86-64.
 cpwc_neon.arm --selftest          # 10 cases, checksum 48df73abf7c806f0
@@ -422,7 +472,7 @@ cpwc_neon.arm --selftest          # 10 cases, checksum 48df73abf7c806f0
 # 7. Host ingest loopback and the fabric in one shot.
 udp_ingest --selftest             # 15 cases, no network needed
 ip -br addr show eth0             # 192.168.10.2/24
-sysctl net.core.rmem_max          # 4194304
+sysctl net.core.rmem_max          # 8388608
 ```
 
 If step 1 shows `0x000400F9`, the preloader on the card is older than this
@@ -481,7 +531,20 @@ sudo mount /dev/sdX3 /mnt
 sudo install -m 0644 /media/igli/externaldrive/soc-build/boot/core1.bin        /mnt/boot/core1.bin
 sudo install -m 0644 /media/igli/externaldrive/soc-build/boot/us_beamformer.ko /mnt/boot/us_beamformer.ko
 sudo install -m 0755 /media/igli/externaldrive/soc-build/boot/us_daemon        /mnt/usr/local/bin/us_daemon
+sudo install -m 0755 /media/igli/externaldrive/soc-build/boot/c1_peek          /mnt/root/c1_peek
 sync && sudo umount /mnt
+```
+
+On the board, the Core 1 release is two commands. `core1_loader` writes the
+image into OCRAM and sets the GO word; `c1_peek --release` re-installs and
+verifies the 8-byte CPU1 trampoline at DDR3 0x0 (U-Boot's `boot.cmd` writes it
+too, but a long-running Linux can leave something else there — the L2 filter
+routes 0x0 to SDRAM, so that page *is* CPU1's reset vector), pulses
+`mpumodrst[1]`, and sets the GO word again:
+
+```sh
+core1_loader /root/core1.bin && /root/c1_peek --release
+/root/c1_peek            # verdict: 'Core 1 is ALIVE', halt_reason 0, USTK v2
 ```
 
 **Whole rootfs (container, no root on this host).** `mmdebstrap` needs
@@ -540,6 +603,12 @@ devmem 0x3F585000 32               # 0x55534246  'USBF' magic
 devmem 0x3F58501C 32               # 0x00000000  halt_reason = NONE
 ```
 
+With the image staged at `/root/core1.bin`, the one-line release is
+`core1_loader /root/core1.bin && /root/c1_peek --release`: `--release` also
+re-installs and read-back-verifies the page-0 CPU1 trampoline before pulsing
+`mpumodrst[1]`, because after a long uptime Linux may have reused that page
+(observed `DDR3[4] = 0x00000004`) and CPU1's reset vector is DDR3 0x0.
+
 `halt_reason` is at offset 28 and is the one field that tells you Core 1 died:
 `1` = shared block unreachable, `2` = `configASSERT`. `frames_done` (offset 8)
 and `irq_count` (offset 12) stay 0 until the fabric raises GIC 72.
@@ -549,36 +618,42 @@ and `irq_count` (offset 12) stay 0 until the fabric raises GIC 72.
 Board side, on the bench link (`eth0` = `192.168.10.2/24`):
 
 ```sh
-sysctl net.core.rmem_max                          # 4194304 (from /etc/sysctl.d)
+sysctl net.core.rmem_max                          # 8388608 (from /etc/sysctl.d)
 us_daemon --rf-port 5000 --listen 0.0.0.0:7000 --verbose --frames 0
 #   --no-shared   if /dev/mem is restricted; frames still stream, telemetry off
 #   --frames N    stop after N exported frames
 ```
 
-Host side: `host/probe.py` has no remote-stream subcommand yet, so the sender is
-`probe.send_frame()` — the same function the loopback self-test uses, pointed at
-the board. A synthetic chirp is enough to move every counter:
+Host side: the in-tree tools do the streaming, viewing and numerical
+verification. Each one owns the single TCP display client while it runs, so run
+them one at a time.
 
 ```sh
-uv run python - <<'PY'
-import socket, time
-import numpy as np
-from host import probe
+# Replay a source into the ingest, paced at the real 17.2 ms/angle. This also
+# sends the control packet (N_pw, the steered angle table, ROI) unless
+# --no-control is given, so the fabric gets the same angles the samples carry.
+uv run python -m host.replay --source chirp   --n-pw 1 --frames 240
+uv run python -m host.replay --source carotid --n-pw 5 --loop
 
-n_ax, n_el = probe.N_AX, probe.N_EL
-t = np.arange(n_ax, dtype=np.float64)
-s = np.sin(2 * np.pi * (0.02 * t + 1e-5 * t * t))           # chirp along depth
-apod = np.hanning(n_el)
-frame = np.empty((1, n_ax, n_el), np.int16)                  # N_pw = 1
-frame[0] = (9000.0 * np.outer(s, apod)).astype(np.int16)
+# Live viewer: threaded reader, one latest frame, 1:1 mm aspect, walls + ROI
+# overlay, "Save PNG". --no-gui prints one HUD line per frame.
+uv run python -m host.view --host 192.168.10.2 --n-pw 3 --show-roi
+uv run python -m host.view --host 192.168.10.2 --no-gui --n-pw 0   # follow the stream
 
-sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-sock.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 1 << 22)
-for seq in range(1, 401):                                    # ~6 s at 63.6 FPS
-    probe.send_frame(sock, ("192.168.10.2", 5000), frame, frame_seq=seq)
-    time.sleep(0.0157)                                       # 15.73 ms/angle
-PY
+# Capture + gate: STALE_RF must be 0 while RF streams and flip to 1 when it
+# stops; 0 CRC errors, 0 drops; distinct chirp vs carotid histograms; PNGs.
+uv run python -m host.capture --suite --outdir host/out
+
+# Hardware-vs-model parity: streams one fixed RF frame >= 6 times (so
+# auto_peak latches that frame's peak), then scores the live frame against
+# host/ref_fixed.py in LSB / PSNR / Pearson.
+uv run python -m host.check_ref --source carotid --n-pw 1
+uv run python -m host.check_ref --source carotid --n-pw 5 --png host/out/parity.png
 ```
+
+`host/view.py --save-png PATH` writes the current frame with the same 1:1 mm
+rendering as the Save PNG button, and `host/capture.py --vs-ref` writes the
+three-panel `live_carotid_vs_ref.png` for clinical review.
 
 Watch the fabric move while it runs (a second shell on the board):
 
