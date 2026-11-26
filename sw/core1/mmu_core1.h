@@ -10,7 +10,7 @@
  *
  * Attribute choices, and why they matter for an AMP system:
  *
- *   DDR3 0x00000000-0x3FFFFFFF   Normal, Non-Cacheable, XN, shared
+ *   DDR3 0x00000000-0x3FFFFFFF   Normal, Non-Cacheable, XN, Shared
  *       The reserved pools are written by the fabric (F2S masters) and read by
  *       both cores. There is no coherency between the fabric and the A9s
  *       (ADR-0002 #2), so the only sound mapping is non-cacheable on every
@@ -18,11 +18,23 @@
  *       side ever has a dirty line and no cache maintenance is needed. XN keeps
  *       Core 1 from executing out of a buffer the fabric can write.
  *
- *   OCRAM 0xFFFF0000-0xFFFFFFFF   Normal, Non-Cacheable, executable
- *       Code, vectors, ISRs and the FreeRTOS heap. Non-cacheable because
- *       Core 0 may load or patch this image over /dev/mem while Core 1 is
- *       parked; once the GO word is written the image is immutable and
- *       enabling the I-cache is safe (see core1_mmu_init()).
+ *       The Shared bit matters with the D-cache on: Core 1 runs with
+ *       ACTLR.SMP = 0, and a Cortex-A9 with SMP=0 treats S = 1 pages as
+ *       Non-Cacheable even when SCTLR.C = 1. That is what keeps DDR3 (pools,
+ *       shared block, the L1/L2 tables themselves) uncached while OCRAM uses
+ *       the private L1 D-cache.
+ *
+ *   OCRAM 0xFFFF0000-0xFFFFFFFF   Outer Non-Cacheable, Inner WBWA, Non-Shared,
+ *                                 executable
+ *       Code, vectors, ISRs, stack, .bss and the tracker. This is Core 1's
+ *       private memory: Core 0 only writes it while CPU1 is held in reset or
+ *       parked on the GO word. With S = 0 and TEX = 100 / C = 0 / B = 1 the
+ *       A9 caches it in its own L1 D-cache and does not allocate lines in the
+ *       shared PL310 L2 (Outer Non-Cacheable), so Core 0 never has to
+ *       maintain anything. Before SCTLR.C is set, core1_mmu_init()
+ *       invalidates every set and way of the L1 D-cache, the I-cache, the
+ *       branch predictor and the TLBs; the image is immutable afterwards, so
+ *       there is no cache maintenance in the hot path.
  *
  *   0xFF000000-0xFFEFFFFF         Device (strongly ordered), XN, shareable
  *       GIC, timers, every HPS peripheral. Device ordering is required for
@@ -86,10 +98,37 @@
  */
 void core1_mmu_build_tables(uint32_t *l1, uint32_t *l2);
 
+/*
+ * L1 D-cache geometry decoded from CCSIDR, ARMv7-A.
+ *
+ * line_shift  log2(bytes per line)          (CCSIDR[2:0] + 4)
+ * ways        associativity                 (CCSIDR[12:3] + 1)
+ * way_shift   bit position of the Way field in a DCISW operand, i.e.
+ *             32 - log2(ways); the Way field is the top of the register
+ * sets        number of sets                (CCSIDR[27:13] + 1)
+ */
+struct core1_cache_geom {
+	uint32_t line_bytes;
+	uint32_t line_shift;
+	uint32_t ways;
+	uint32_t way_shift;
+	uint32_t sets;
+};
+
+/*
+ * Decode a CCSIDR value (ARM ARM B4-1722) into the loop bounds and the DCISW
+ * operand shifts. Returns 0 on success, -1 if the value cannot be a
+ * short-descriptor CCSIDR (format bit set, non-power-of-two shape, or a line
+ * size outside 16..256 B). This is pure C so the host test can prove the math;
+ * the register read itself is the only arm-only part.
+ */
+int core1_l1_dcache_geometry(uint32_t ccsidr, struct core1_cache_geom *g);
+
 /* Descriptors, exposed so the test can assert the exact attribute bits. */
 uint32_t core1_mmu_section_normal_nc(void);
 uint32_t core1_mmu_section_device(void);
 uint32_t core1_mmu_page_normal_nc(void);
+uint32_t core1_mmu_page_ocram(void);
 uint32_t core1_mmu_page_device(void);
 
 /* ARM only: build the tables at their fixed physical address, program TTBR0 /

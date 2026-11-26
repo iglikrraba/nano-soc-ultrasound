@@ -50,13 +50,6 @@
 	((const volatile int32_t *)(uintptr_t) \
 	 (US_POOL_PHYS_BASE + US_POOL_ACC_OFFSET))
 
-/* Conservative time for the fabric to reach depth row z of the next frame:
- * 256 pixels/row x 8 clocks/pixel at 100 MHz is 20.48 us, budget 20 us after
- * a 200 us pipeline-start allowance. Used only to flag a scan that may have
- * raced the next frame's ACC writes. */
-#define CORE1_ACC_ROW_BUDGET_US 20u
-#define CORE1_ACC_START_BUDGET_US 200u
-
 #define CORE1_TASK_STACK_WORDS  512u
 #define CORE1_TASK_PRIORITY     (tskIDLE_PRIORITY + 2u)
 
@@ -204,7 +197,7 @@ static inline void core1_dmb(void)
  * buffer may still reorder: `dmb` between the sequence bump and the payload is
  * what makes a reader see either the old or the new snapshot.
  */
-static void tracker_publish(const wall_result_t *res)
+static void tracker_publish(const wall_result_t *res, uint32_t peak_env)
 {
 	volatile struct us_tracker_telemetry *t = CORE1_TELEMETRY;
 	uint16_t seq = t->seq;
@@ -225,7 +218,7 @@ static void tracker_publish(const wall_result_t *res)
 	t->jitter_us_max = res->jitter_us_max;
 	t->interval_us_last = res->interval_us_last;
 	t->quality_q8 = res->quality_q8;
-	t->peak_env = us_csr_read(CORE1_CSR_BASE, US_CSR_FRAME_PEAK_ENV);
+	t->peak_env = peak_env;
 	t->scan_us = res->scan_us;
 	t->ant_peak = res->ant_peak;
 	t->post_peak = res->post_peak;
@@ -233,6 +226,18 @@ static void tracker_publish(const wall_result_t *res)
 	t->control_seq = s_ctrl_applied;
 	t->ant_z = res->ant_z;
 	t->post_z = res->post_z;
+	t->total_us = res->total_us;
+	t->period_us = res->period_us;
+	t->word_ns = s_tracker.ns_word;
+	t->line_ns = s_tracker.ns_line;
+	t->roi_cost = wall_tracker_scan_cost(&s_tracker.roi);
+	t->roi_x0 = s_tracker.roi.x0;
+	t->roi_x1 = s_tracker.roi.x1;
+	t->roi_z0 = s_tracker.roi.z0;
+	t->roi_z1 = s_tracker.roi.z1;
+	t->roi_xstep = s_tracker.roi.xstep;
+	t->roi_smooth = s_tracker.roi.smooth;
+	t->use_lines = s_tracker.use_lines;
 	core1_dmb();
 	t->seq = (uint16_t)(seq + 2u);
 }
@@ -287,7 +292,20 @@ static uint32_t tracker_poll_control(void)
 		return 0u;
 	}
 
-	rc = wall_tracker_configure(&s_tracker, &roi);
+	/* Apply, then price it: a ROI that the fabric will overwrite while it
+	 * is still being read is refused and the previous configuration is put
+	 * back. Without this gate one stale mailbox command (a whole-depth
+	 * strip, say) makes every scan cost more than a frame and Core 1
+	 * silently drops two frames in three. */
+	{
+		wall_roi_t previous = s_tracker.roi;
+
+		rc = wall_tracker_configure(&s_tracker, &roi);
+		if (rc == WT_OK && wall_tracker_fits(&s_tracker, &roi) == 0) {
+			(void)wall_tracker_configure(&s_tracker, &previous);
+			rc = WT_ERR_TOO_LARGE;
+		}
+	}
 	c->status = rc == WT_OK ? US_TRACK_CFG_OK : (uint32_t)rc;
 	core1_dmb();
 	c->applied_seq = seq1;
@@ -301,23 +319,97 @@ static uint32_t tracker_poll_control(void)
 }
 
 /* ------------------------------------------------------------------------- */
+/* Non-cacheable read-cost probe                                             */
+/* ------------------------------------------------------------------------- */
+/*
+ * ACC_POOL is non-cacheable, so every access is a bus transaction. The tracker
+ * can read a 32-byte line in one load on ARM, but whether the A9 merges that
+ * into one burst is a property of this SoC and this mapping, not something the
+ * architecture document promises. Measure both patterns once at boot over 64
+ * distinct lines (same 2 KiB of traffic each way), verify that the line reader
+ * returns the same words as eight single loads, and hand the numbers to the
+ * tracker. It then picks the faster mode for the configured ROI and can price
+ * a ROI against the fabric race budget instead of guessing.
+ */
+#define CORE1_PROBE_LINES 64u
+#define CORE1_PROBE_HZ_DIV (US_GTIMER_HZ / 1000000u)
+
+static uint32_t ns_per_op(uint64_t ticks, uint32_t ops)
+{
+	uint64_t ns = (ticks * 1000u) / CORE1_PROBE_HZ_DIV;
+
+	return ops == 0u ? 0u : (uint32_t)(ns / ops);
+}
+
+static void acc_read_probe(void)
+{
+	const volatile int32_t *acc = CORE1_ACC_BASE;
+	volatile uint32_t sink = 0u;
+	uint64_t t0;
+	uint64_t t1;
+	uint32_t ns_word;
+	uint32_t ns_line;
+	int32_t line[8];
+	int32_t plain[8];
+	uint32_t i;
+	uint32_t j;
+	int ok = 1;
+
+	t0 = core1_gtimer_ticks();
+	for (i = 0u; i < CORE1_PROBE_LINES; i++) {
+		wall_tracker_read_line(line, acc + i * WT_FRAME_STRIDE);
+		sink += (uint32_t)line[0] + (uint32_t)line[7];
+	}
+	t1 = core1_gtimer_ticks();
+	ns_line = ns_per_op(t1 - t0, CORE1_PROBE_LINES);
+
+	t0 = core1_gtimer_ticks();
+	for (i = 0u; i < CORE1_PROBE_LINES; i++) {
+		for (j = 0u; j < 8u; j++)
+			sink += (uint32_t)acc[i * WT_FRAME_STRIDE + j];
+	}
+	t1 = core1_gtimer_ticks();
+	ns_word = ns_per_op(t1 - t0, CORE1_PROBE_LINES * 8u);
+
+	/* Self-check the inline assembly against plain loads on a real line. */
+	wall_tracker_read_line(line, acc);
+	for (j = 0u; j < 8u; j++)
+		plain[j] = acc[j];
+	for (j = 0u; j < 8u; j++) {
+		if (line[j] != plain[j])
+			ok = 0;
+	}
+
+	/* Keep both measurement loops from being optimised away. */
+	if (sink == 0xFFFFFFFFu)
+		ok = 0;
+
+	wall_tracker_set_read_cost(&s_tracker, ns_word, ns_line, ok);
+}
+
+/* ------------------------------------------------------------------------- */
 /* Tracking task                                                             */
 /* ------------------------------------------------------------------------- */
 static void tracking_task(void *arg)
 {
 	uint32_t angle, frame;
-	uint32_t last_counter;
+	uint32_t peak_env;
+	uint32_t gt_hz;
+	uint64_t last_now;
 	uint32_t ctrl_flags;
 
 	(void)arg;
-	last_counter = core1_tick_counter();
+	gt_hz = core1_gtimer_hz();
+	last_now = core1_gtimer_ticks();
 
 	for (;;) {
 		wall_result_t res;
-		uint32_t now;
-		uint32_t t0;
-		uint32_t t1;
-		uint32_t guard_us;
+		uint64_t t_start;
+		uint64_t now;
+		uint64_t t0;
+		uint64_t t1;
+		uint32_t period_us;
+		uint32_t rows;
 		int rc;
 
 		/* Timeout so a missing frame shows up as a stall in the shared
@@ -325,8 +417,14 @@ static void tracking_task(void *arg)
 		if (xSemaphoreTake(s_frame_sem, pdMS_TO_TICKS(200)) != pdTRUE)
 			continue;
 
+		t_start = core1_gtimer_ticks();
+
 		frame = us_csr_read(CORE1_CSR_BASE, US_CSR_FRAME_SEQ);
 		angle = us_csr_read(CORE1_CSR_BASE, US_CSR_ANGLE_SEQ);
+		/* Same instant as FRAME_SEQ: reading it at publish time could
+		 * pick up the next frame's peak, and the register is 18-bit. */
+		peak_env = us_csr_read(CORE1_CSR_BASE, US_CSR_FRAME_PEAK_ENV) &
+			   US_PEAK_ENV_MASK;
 
 		s_frames++;
 		CORE1_SHARED->frames_done = s_frames;
@@ -336,32 +434,38 @@ static void tracking_task(void *arg)
 		CORE1_SHARED->last_angle = angle;
 		CORE1_SHARED->n_pw = us_csr_read(CORE1_CSR_BASE, US_CSR_N_PW);
 
-		now = core1_tick_counter();
-		CORE1_SHARED->cycles_last = (uint32_t)(last_counter - now);
-		last_counter = now;
+		/* Global timer, 64-bit, counting up: no 1 ms reload to hide
+		 * whole milliseconds (see core1_tick.h). cycles_last is now a
+		 * truthful per-frame interval in periph clock ticks. */
+		now = core1_gtimer_ticks();
+		CORE1_SHARED->cycles_last = now - last_now;
+		period_us = (uint32_t)core1_ticks_to_us(now - last_now, gt_hz);
+		last_now = now;
 
 		ctrl_flags = tracker_poll_control();
 
-		t0 = core1_tick_counter();
+		t0 = core1_gtimer_ticks();
 		rc = wall_tracker_process(&s_tracker, CORE1_ACC_BASE,
 					  WT_FRAME_STRIDE, frame, now, &res);
-		t1 = core1_tick_counter();
+		t1 = core1_gtimer_ticks();
 
 		if (rc < 0)
 			continue;
 
-		/* The private timer counts at US_CORE1_PERIPH_HZ (231.25 MHz,
-		 * the measured mpu_periph_clk = mpuclk/4), so a microsecond is
-		 * 231.25 counts. Expressing the read time is what makes the
-		 * unbanked-ACC race visible instead of silent. */
-		res.scan_us = (t0 - t1) / (US_MPU_TIMER_HZ / 1000000u);
-		guard_us = CORE1_ACC_START_BUDGET_US +
-			   (uint32_t)s_tracker.roi.z0 * CORE1_ACC_ROW_BUDGET_US;
-		if (res.scan_us > guard_us)
+		res.scan_us = (uint32_t)core1_ticks_to_us(t1 - t0, gt_hz);
+		res.total_us = (uint32_t)core1_ticks_to_us(t1 - t_start, gt_hz);
+		res.period_us = period_us;
+
+		/* Late means the scan's per-row time is over the fabric's
+		 * 20.48 us row time: the fabric will have re-written a row
+		 * before this frame's copy of it was read. A long scan that
+		 * still sweeps faster than the fabric is not late. */
+		rows = (uint32_t)(s_tracker.roi.z1 - s_tracker.roi.z0) + 1u + 4u;
+		if (res.scan_us > rows * WT_GUARD_ROW_US)
 			res.flags |= US_TRACK_FLAG_SCAN_LATE;
 		res.flags |= ctrl_flags;
 
-		tracker_publish(&res);
+		tracker_publish(&res, peak_env);
 	}
 }
 
@@ -370,21 +474,37 @@ static void tracking_task(void *arg)
 /* ------------------------------------------------------------------------- */
 void core1_main(void)
 {
+	wall_roi_t roi;
 	int rc;
 	int trc;
 
 	CORE1_SHARED->halt_reason = CORE1_HALT_NONE;
 	CORE1_SHARED->magic = CORE1_SHARED_BLOCK_MAGIC;
 
-	/* Default ROI: a 32 x 289 strip (~4.6 k accumulator reads). The ROI
-	 * mailbox may replace it before the first frame; an invalid mailbox
-	 * payload is rejected there and leaves this configuration in place. */
-	trc = wall_tracker_init(&s_tracker, NULL, US_MPU_TIMER_HZ);
+	/* Everything the tracker publishes is a duration, and the private
+	 * timer cannot provide one across its 1 ms reload. The global timer is
+	 * 64-bit and free-running; if it does not move, refuse to boot rather
+	 * than publish measurements that are wrong by whole milliseconds. */
+	if (core1_gtimer_start() != 0) {
+		CORE1_SHARED->halt_reason = CORE1_HALT_ASSERT;
+		for (;;)
+			__asm volatile("wfe");
+	}
+
+	/* Boot ROI: the carotid strip the product measures (17.5..29.2 mm).
+	 * The ROI mailbox may replace it before the first frame; a payload
+	 * that is invalid, too large or too slow is rejected there and leaves
+	 * this configuration in place. */
+	wall_tracker_carotid_defaults(&roi);
+	trc = wall_tracker_init(&s_tracker, &roi, core1_gtimer_hz());
 	if (trc != WT_OK) {
 		CORE1_SHARED->halt_reason = CORE1_HALT_ASSERT;
 		for (;;)
 			__asm volatile("wfe");
 	}
+
+	/* Price the non-cacheable read path this frame is running on. */
+	acc_read_probe();
 
 	/* Do not acknowledge a mailbox command we have not validated; Core 1
 	 * writes only applied_seq and status, Core 0 owns everything else. */
@@ -450,7 +570,7 @@ void core1_main(void)
 	 */
 	CORE1_TELEMETRY->version = US_TRACKER_SHARED_VERSION;
 	CORE1_TELEMETRY->seq = 0u;
-	CORE1_TELEMETRY->timer_hz = US_MPU_TIMER_HZ;
+	CORE1_TELEMETRY->timer_hz = core1_gtimer_hz();
 	CORE1_TELEMETRY->flags = 0u;
 	core1_dmb();
 	CORE1_TELEMETRY->magic = US_TRACKER_SHARED_MAGIC;

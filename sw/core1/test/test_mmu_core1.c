@@ -38,14 +38,61 @@ static unsigned sec_ap2(uint32_t d) { return (d >> 15) & 0x1u; }
 static unsigned sec_domain(uint32_t d) { return (d >> 5) & 0xFu; }
 static uint32_t sec_base(uint32_t d) { return d & 0xFFF00000u; }
 
-static unsigned pg_xn(uint32_t d) { return d & 0x1u; }
-static unsigned pg_b(uint32_t d) { return (d >> 2) & 0x1u; }
+static unsigned pg_xn(uint32_t d) { return d & 0x1u; }static unsigned pg_b(uint32_t d) { return (d >> 2) & 0x1u; }
 static unsigned pg_c(uint32_t d) { return (d >> 3) & 0x1u; }
 static unsigned pg_tex(uint32_t d) { return (d >> 6) & 0x7u; }
 static unsigned pg_ap2(uint32_t d) { return (d >> 9) & 0x1u; }
 static unsigned pg_ap10(uint32_t d) { return (d >> 4) & 0x3u; }
 static unsigned pg_s(uint32_t d) { return (d >> 10) & 0x1u; }
 static uint32_t pg_base(uint32_t d) { return d & 0xFFFFF000u; }
+
+/*
+ * CCSIDR decoding. The bug this guards: reading CTR (opc1 = 0) instead of
+ * CCSIDR (opc1 = 1) makes ways = CTR[12:3] + 1 = 1 on this core, so ways 1..3
+ * were never invalidated before SCTLR.C was set. The decode is pure integer
+ * math, so the host test can pin the shape and the DCISW operand down.
+ */
+static void test_cache_geometry(void)
+{
+	struct core1_cache_geom g;
+
+	/* Cortex-A9 L1 D: 32 KiB, 4-way, 64 B lines, 128 sets. */
+	CHECK(core1_l1_dcache_geometry(0x000FE01Au, &g) == 0);
+	CHECK(g.ways == 4u);
+	CHECK(g.sets == 128u);
+	CHECK(g.line_bytes == 64u);
+	CHECK(g.line_shift == 6u);
+	CHECK(g.way_shift == 30u);
+
+	/* DCISW operand: Way is the top log2(ways) bits, Set starts at
+	 * line_shift. Pin one concrete (way, set). */
+	CHECK(((3u << g.way_shift) | (127u << g.line_shift)) == 0xC0001FC0u);
+
+	/* 8-way, 256 sets, 64 B: way_shift = 29. */
+	CHECK(core1_l1_dcache_geometry(((255u << 13) | (7u << 3) | 2u), &g) == 0);
+	CHECK(g.ways == 8u && g.sets == 256u && g.line_shift == 6u);
+	CHECK(g.way_shift == 29u);
+
+	/* 2-way, 512 sets, 32 B: way_shift = 31, line_shift = 5. */
+	CHECK(core1_l1_dcache_geometry(((511u << 13) | (1u << 3) | 1u), &g) == 0);
+	CHECK(g.ways == 2u && g.sets == 512u && g.line_shift == 5u);
+	CHECK(g.way_shift == 31u);
+
+	/* Single way: no Way field. */
+	CHECK(core1_l1_dcache_geometry(((127u << 13) | (0u << 3) | 2u), &g) == 0);
+	CHECK(g.ways == 1u && g.way_shift == 0u);
+
+	/* The value the old code actually read: CTR = 0x83338003. Bit 31 is
+	 * set (the ARMv7 CCSIDR format bit), so it must be rejected rather than
+	 * decoded as ways = 1, sets = 4241. */
+	CHECK(core1_l1_dcache_geometry(0x83338003u, &g) != 0);
+	/* Non-power-of-two associativity is not a valid CCSIDR shape either. */
+	CHECK(core1_l1_dcache_geometry(((127u << 13) | (5u << 3) | 2u), &g) != 0);
+	/* Implausible line size (2^9 = 512 B). */
+	CHECK(core1_l1_dcache_geometry(((127u << 13) | (3u << 3) | 5u), &g) != 0);
+	/* A NULL output pointer is an error, not a crash. */
+	CHECK(core1_l1_dcache_geometry(0x000FE01Au, 0) != 0);
+}
 
 static void check_normal_nc_section(const char *what, uint32_t d)
 {
@@ -83,6 +130,8 @@ int main(void)
 {
 	uint32_t *l1, *l2;
 	int i;
+
+	test_cache_geometry();
 
 	/* The tables must be exactly the sizes the DDR carve-out reserves, and
 	 * the reservation must be big enough for both. */
@@ -154,12 +203,14 @@ int main(void)
 	/* CSR block 0xFF200000 is in the section-mapped device range. */
 	CHECK(US_CSR_PHYS_BASE >= 0xFF000000u && US_CSR_PHYS_BASE < 0xFFF00000u);
 
-	/* ---- OCRAM: Normal, non-cacheable, EXECUTABLE ----------------------- */
+	/* ---- OCRAM: Outer NC, Inner WBWA, Non-Shared, EXECUTABLE ------------ */
 	CHECK(pg_xn(l2[240]) == 0u);       /* 0xFFFF0000 - code lives here */
-	CHECK(pg_tex(l2[240]) == 0x1u);
-	CHECK(pg_c(l2[240]) == 0u);
-	CHECK(pg_b(l2[240]) == 0u);
-	CHECK(pg_s(l2[240]) == 1u);
+	CHECK(pg_tex(l2[240]) == 0x4u);    /* TEX=100 ...                       */
+	CHECK(pg_c(l2[240]) == 0u);        /* ... C=0 ...                       */
+	CHECK(pg_b(l2[240]) == 0x1u);      /* ... B=1 -> Inner WBWA, Outer NC   */
+	CHECK(pg_s(l2[240]) == 0u);        /* private: ACTLR.SMP=0 keeps it in
+					    * Core 1's L1 and out of the L2   */
+	CHECK(l2[240] == (0xFFFF0000u | core1_mmu_page_ocram()));
 	/* AP[2] (bit 9) is the read-only bit in the short-descriptor format:
 	 * 1 = read-only. A read-only OCRAM makes Core 1's first stack push
 	 * data-abort the moment the MMU comes on (journal 2026-11-25), and a
@@ -170,11 +221,25 @@ int main(void)
 	CHECK(pg_base(l2[240]) == 0xFFFF0000u);
 	CHECK(pg_xn(l2[255]) == 0u);
 	CHECK(pg_base(l2[255]) == 0xFFFFF000u);
+	CHECK(pg_tex(l2[255]) == 0x4u);
+	CHECK(pg_b(l2[255]) == 0x1u);
+	CHECK(pg_s(l2[255]) == 0u);
 
 	/* Page 239 (0xFFFEF000-0xFFFEFFFF) is still device: the boundary
 	 * between "device" and "OCRAM" must sit exactly at 0xFFFF0000. */
 	CHECK(pg_b(l2[239]) == 1u);
 	CHECK(pg_xn(l2[239]) == 1u);
+	CHECK(pg_s(l2[239]) == 1u);
+
+	/* The D-cache must not leak into anything the fabric writes: every DDR3
+	 * section stays Shared + Non-Cacheable, which ACTLR.SMP = 0 keeps
+	 * uncached even with SCTLR.C = 1. */
+	for (i = 0; i < 1024; i++) {
+		CHECK(sec_tex(l1[i]) == 0x1u);
+		CHECK(sec_c(l1[i]) == 0u);
+		CHECK(sec_b(l1[i]) == 0u);
+		CHECK(sec_s(l1[i]) == 1u);
+	}
 
 	/* No descriptor anywhere may be read-only. Everything mapped here is
 	 * written by Core 1: OCRAM (stack/.bss/.data), the device pages

@@ -16,6 +16,9 @@ build/
 core1/test/test_core1_gic
 core1/test/test_mmu_core1
 core1/test/test_wall_tracker
+core1/test/test_core1_tick
+hps/tools/c1_peek
+hps/tools/c1_peek_host
 hps/app/udp_ingest
 hps/app/udp_ingest_test
 hps/app/us_daemon

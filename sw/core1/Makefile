@@ -85,6 +85,11 @@ $(BUILD)/core1_libc.o: CFLAGS += -fno-builtin
 # vldr/vst1.64. check-fpu below proves the object stays clean.
 $(BUILD)/wall_tracker.o: CFLAGS += -fno-tree-vectorize -fno-tree-slp-vectorize
 
+# Same reason for the application glue: check-fpu covers core1_main.o too, and
+# a plain `roi = defaults` struct copy or a short clear loop is enough for GCC
+# to emit vldr/vst1.64 even though Core 1 never does arithmetic in the FPU.
+$(BUILD)/core1_main.o: CFLAGS += -fno-tree-vectorize -fno-tree-slp-vectorize
+
 $(BUILD)/kernel-%.o: %.c | $(BUILD)
 	$(CC) $(CFLAGS) -c -o $@ $<
 
@@ -113,7 +118,21 @@ check-fpu: $(FPU_OBJS)
 	done; \
 	echo "check-fpu: integer-only $(notdir $(FPU_OBJS))"
 
-$(BUILD)/core1.elf: $(OBJS) core1_ocram.ld check-fpu
+# The L1 D-cache invalidation sequence is a freeze-under-load hazard: the bounds
+# come from CCSIDR (opc1 = 1, c0/c0/0), and opc1 = 0 reads CTR instead, whose
+# [12:3] ERG field is zero and decodes as "one way". Pin the three system
+# instructions in the object so a refactor cannot quietly regress it.
+check-mmu: $(BUILD)/mmu_core1.o
+	@d=$$($(OBJDUMP) -d $<); \
+	if ! printf '%s\n' "$$d" | grep -Eq 'mcr[[:space:]]+15, 2, [^,]*, cr0, cr0, \{0\}'; then \
+		echo "FAIL: CSSELR write missing from $<" >&2; exit 1; fi; \
+	if ! printf '%s\n' "$$d" | grep -Eq 'mrc[[:space:]]+15, 1, [^,]*, cr0, cr0, \{0\}'; then \
+		echo "FAIL: CCSIDR read missing from $< (opc1=0 would read CTR)" >&2; exit 1; fi; \
+	if ! printf '%s\n' "$$d" | grep -Eq 'mcr[[:space:]]+15, 0, [^,]*, cr7, cr6, \{2\}'; then \
+		echo "FAIL: DCISW missing from $<" >&2; exit 1; fi; \
+	echo "check-mmu: CSSELR + CCSIDR(opc1=1) + DCISW in mmu_core1.o"
+
+$(BUILD)/core1.elf: $(OBJS) core1_ocram.ld check-fpu check-mmu
 	$(CC) $(LDFLAGS) -o $@ $(OBJS) $(LDLIBS)
 	$(SIZE) $@
 	@# __image_end includes .bss, so this is the real OCRAM footprint. The
@@ -157,4 +176,4 @@ clean:
 # binary built against the old contract.
 -include $(OBJS:.o=.d)
 
-.PHONY: all clean check-fpu
+.PHONY: all clean check-fpu check-mmu

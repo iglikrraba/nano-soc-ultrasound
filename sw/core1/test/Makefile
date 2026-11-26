@@ -10,7 +10,7 @@ CC      ?= cc
 CFLAGS  := -std=gnu11 -O2 -Wall -Wextra -Werror -I.. -I../../include
 LDFLAGS :=
 
-TESTS := test_core1_gic test_mmu_core1 test_wall_tracker
+TESTS := test_core1_gic test_mmu_core1 test_core1_tick test_wall_tracker
 
 .PHONY: all check clean
 all: check
@@ -21,10 +21,16 @@ test_core1_gic: test_core1_gic.c ../core1_gic.c ../core1_gic.h
 test_mmu_core1: test_mmu_core1.c ../mmu_core1.c ../mmu_core1.h
 	$(CC) $(CFLAGS) -o $@ test_mmu_core1.c ../mmu_core1.c $(LDFLAGS)
 
+# Only the pure half of core1_tick.c is called (the hi/lo/hi retry and the
+# ticks->us conversion); the MMIO and system-register half is never reached, so
+# the same .c the target links builds and runs on the host.
+test_core1_tick: test_core1_tick.c ../core1_tick.c ../core1_tick.h
+	$(CC) $(CFLAGS) -o $@ test_core1_tick.c ../core1_tick.c $(LDFLAGS)
+
 # The tracker is built from the same .c the target links. No cross toolchain,
 # no board, no dataset: the cardiac cycle is synthesised in Q28.4.
 test_wall_tracker: test_wall_tracker.c ../wall_tracker.c ../wall_tracker.h \
-		../../include/us_display_proto.h
+		../core1_tick.h ../../include/us_display_proto.h
 	$(CC) $(CFLAGS) -Wfloat-equal -Wdouble-promotion -Wfloat-conversion \
 		-o $@ test_wall_tracker.c ../wall_tracker.c $(LDFLAGS)
 

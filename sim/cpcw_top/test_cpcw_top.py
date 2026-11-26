@@ -858,6 +858,24 @@ async def default_geom_multi_angle(dut):
 
 
 @cocotb.test()
+async def full_256x768_frame(dut):
+    """The whole 256 x 768 frame off the reset ROM. Opt-in (`CPCW_TOP_SLOW=1`).
+
+    Same constraint as `default_geom_multi_angle`: this reads C_DEFAULT_GEOM, so
+    it must run before any `program_geom()` test - a CSR write replaces a row
+    entry and `rst_n` cannot restore the M10K image. That is why it sits second
+    rather than last; when it ran last, `CPCW_TOP_SLOW=1` failed on the
+    `_geom_programmed` guard before the fabric had done any work at all.
+    """
+    if os.environ.get("CPCW_TOP_SLOW") != "1":
+        return
+    out = await run_case(dut, rows=768, npw=3, angles_deg=[-8.0, 0.0, 8.0],
+                         seed=31, two_frames=False)
+    dut._log.info("full: peak %d, max %d LSB, %d bad",
+                  out["peak0"], out["dmax"], out["nbad"])
+
+
+@cocotb.test()
 async def npw1_two_frame_lagged_peak(dut):
     out = await run_case(dut, rows=16, npw=1, angles_deg=[0.0], seed=11,
                          two_frames=True, z0=0.5, z1=0.8, override=True,
@@ -932,13 +950,3 @@ async def default_geom_steering_bounds(dut):
     assert f2s0_rows <= 1792, f"row 767 needs {f2s0_rows} samples > 1792"
     dut._log.info("bounds ok: span %d Q6, slack -%d/+%d Q6, row767 rows %d",
                   int(span.max()), worst_lo, worst_hi, f2s0_rows)
-
-
-@cocotb.test()
-async def full_256x768_frame(dut):
-    if os.environ.get("CPCW_TOP_SLOW") != "1":
-        return
-    out = await run_case(dut, rows=768, npw=3, angles_deg=[-8.0, 0.0, 8.0],
-                         seed=31, two_frames=False)
-    dut._log.info("full: peak %d, max %d LSB, %d bad",
-                  out["peak0"], out["dmax"], out["nbad"])
