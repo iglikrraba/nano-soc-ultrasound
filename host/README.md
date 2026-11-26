@@ -27,6 +27,11 @@ Never `pip install` into the system interpreter (PEP 668). `uv.lock` is committe
 | `ref_fp64.py` | float64 delay-and-sum + compounding, the ground truth, and CNR/gCNR metrology |
 | `ref_fixed.py` | integer-only mirror of the fabric datapath (Q formats, ring window, Hilbert, log LUT) + cocotb vectors |
 | `probe.py` | MTU-1500 UDP probe emulator, frame pacer and reference receiver/reassembler |
+| `replay.py` | stream chirp or `tue-carotid` RF into the board's ingest, paced, with the matching control packet. `--align-t0` (default) re-references each carotid angle to the fabric's delay model; `--no-align-t0` reproduces the legacy byte stream |
+| `view.py` | live B-mode viewer (threaded reader, 1:1 mm, walls + ROI, Save PNG); `--no-gui` HUD |
+| `capture.py` | capture + gate: no `STALE_RF` while streaming, then either one stale frame (legacy driver) or no frame at all (ADR-0004 arm gate); CRC/drops, distinct chirp/carotid histograms, archived PNGs |
+| `check_ref.py` | live FPGA-vs-`ref_fixed` parity: max/mean LSB, PSNR, Pearson, diff PNG |
+| `wall_tracker_check.py` | run the real `sw/core1/wall_tracker.c` over real carotid Q28.4 `ACC` |
 | `plot.py` | B-mode and envelope plots for review, `Agg` only *(next)* |
 
 Shipped and measured:
@@ -39,6 +44,16 @@ uv run python -m host.carotid           # host/out/carotid_fp64_vs_fixed.png (~4
 uv run python -m host.ref_fixed --vectors   # host/out/vectors/ for cocotb
 uv run python -m host.probe --self-test --angles 5   # loopback a carotid frame
 uv run pytest                           # host/tests, 97 tests          (~3 min)
+```
+
+Live board (one TCP client at a time; run sequentially):
+
+```sh
+uv run python -m host.view --host 192.168.10.2 --n-pw 3 --show-roi
+uv run python -m host.replay --source carotid --n-pw 5 --loop
+uv run python -m host.capture --suite --outdir host/out
+uv run python -m host.check_ref --source carotid --n-pw 1
+uv run python -m host.wall_tracker_check --frames 0-29 --n-pw 1,3,5
 ```
 
 `ref_fixed` is the specification of record for the Q formats and is judged against

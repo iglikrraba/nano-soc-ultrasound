@@ -1,0 +1,126 @@
+"""capture: the freshness/integrity gates and the archived B-mode PNG.
+
+The suite itself is exercised live against the board; here the same code path
+runs against a loopback daemon so a regression in the STALE_RF gate fails in
+CI instead of at the bench.
+"""
+
+from __future__ import annotations
+
+import pathlib
+import socket
+
+import pytest
+
+from host import capture as cap
+from host import display as proto
+from host.tests.test_check_ref import FakeDisplay, _record
+
+
+def _result(fresh, stale):
+    return {"fresh": fresh, "stale": stale, "fps": 58.0}
+
+
+def test_validate_accepts_a_clean_capture():
+    fresh = [_record(i) for i in range(1, 5)]
+    stale = _record(5, stale=True)
+    ok, st = cap.validate(_result(fresh, stale), 1)
+    assert ok
+    assert st["stale_when_idle"] is True
+    assert st["crc_bad"] == 0
+    assert st["drops"] == 0
+
+
+def test_validate_rejects_a_capture_that_never_went_stale():
+    fresh = [_record(i) for i in range(1, 5)]
+    ok, st = cap.validate(_result(fresh, None), 1)
+    assert not ok
+    assert st["stale_when_idle"] is False
+
+
+def test_validate_accepts_a_gated_capture_that_goes_quiet():
+    """ADR-0004: with the arm gate on, a stopped sender exports *nothing*."""
+    fresh = [_record(i, arm_gate=True) for i in range(1, 5)]
+    ok, st = cap.validate({"fresh": fresh, "stale": None, "late": None,
+                           "gated": True, "fps": 58.0}, 1)
+    assert ok and st["arm_gate"] is True
+    assert st["stale_when_idle"] is False and st["idle_export"] is False
+
+
+def test_validate_rejects_a_gated_frame_after_the_sender_stopped():
+    """A gated daemon exporting after the stop is the C3 gate breach."""
+    fresh = [_record(i, arm_gate=True) for i in range(1, 5)]
+    ok, st = cap.validate({"fresh": fresh, "stale": None,
+                           "late": _record(5, arm_gate=True),
+                           "gated": True, "fps": 58.0}, 1)
+    assert not ok and st["idle_export"] is True
+
+
+def test_validate_rejects_a_gated_shape_without_the_flag():
+    fresh = [_record(1)]
+    ok, _ = cap.validate({"fresh": fresh, "stale": None,
+                          "late": None, "gated": False, "fps": 58.0}, 1)
+    assert not ok        # legacy daemon must still expose a stale frame
+
+
+def test_validate_rejects_a_stale_frame_inside_the_stream():
+    fresh = [_record(1), _record(2, stale=True)]
+    ok, _ = cap.validate(_result(fresh, _record(3, stale=True)), 1)
+    assert not ok
+
+
+def test_validate_rejects_the_wrong_n_pw():
+    ok, st = cap.validate(_result([_record(1)], _record(2, stale=True)), 3)
+    assert not ok and st["n_pw"] == 1
+
+
+def test_save_bmode_writes_a_png(tmp_path):
+    path = tmp_path / "b.png"
+    cap.save_bmode(_record(4), str(path))
+    blob = pathlib.Path(path).read_bytes()
+    assert blob.startswith(b"\x89PNG\r\n\x1a\n")
+    assert len(blob) > 5000
+
+
+def test_align_t0_is_the_default_and_roi_follows_it():
+    """`--align-t0` on by default; `--no-align-t0` restores the legacy ROI."""
+    on = cap.parse_args([])
+    off = cap.parse_args(["--no-align-t0"])
+    assert on.align_t0 is True and off.align_t0 is False
+    assert on.roi is None
+    assert cap.ROI_DEFAULT == (120, 151, 135, 295)
+    assert cap.ROI_LEGACY == (120, 151, 143, 280)
+
+    aligned = proto.windows_for(True)
+    legacy = proto.windows_for(False)
+    assert aligned["roi_ant0"] == 135 and aligned["roi_post1"] == 255
+    assert legacy["roi_ant0"] == 143 and legacy["roi_post1"] == 235
+    # The dataclass defaults must be the aligned set, i.e. what Core 1 ships.
+    packet = proto.ControlPacket()
+    assert packet.roi_z0 == 135 and packet.roi_z1 == 295
+    assert packet.roi_post1 == aligned["roi_post1"]
+
+
+@pytest.fixture
+def udp_sink():
+    s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    s.bind(("127.0.0.1", 0))
+    yield s.getsockname()[1]
+    s.close()
+
+
+def test_single_capture_end_to_end(tmp_path, udp_sink, capsys):
+    records = ([_record(i, fill=i) for i in range(1, 5)]
+               + [_record(5, stale=True)])
+    daemon = FakeDisplay(records)
+    daemon.start()
+    out = tmp_path / "live.png"
+    rc = cap.main(["--host", "127.0.0.1", "--port", str(daemon.port),
+                   "--rf-port", str(udp_sink), "--source", "chirp",
+                   "--n-pw", "1", "--frames", "3", "--out", str(out),
+                   "--idle-timeout", "2.0"])
+    daemon.join(timeout=2)
+    text = capsys.readouterr().out
+    assert rc == 0, text
+    assert "stale: during stream 0, when idle True" in text
+    assert out.read_bytes().startswith(b"\x89PNG\r\n\x1a\n")
