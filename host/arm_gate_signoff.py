@@ -19,7 +19,10 @@ For each ``N_pw`` in 1, 3, 5 it:
 4. stops the sender and requires the stream to go quiet without exporting a
    stale image (at most ``--allow-post-stop`` in-flight records, default 0);
 5. reports the observed FPS against the derived 63.6 / 21.2 / 12.7 and fails
-   below ``--min-fps-ratio`` 0.90.
+   below ``--min-fps-ratio`` 0.90;
+6. runs ``check_ref`` against the same source and requires **0 LSB** parity, so
+   the ADR's "parity unchanged" half is evidence too (``--no-check-ref`` skips
+   it for a dry run).
 
 ``frames_arm_refused`` has no wire field: ADR-0004 §4 makes a refusal fatal, so
 a stream that keeps exporting frames for the whole window is itself the evidence
@@ -145,6 +148,7 @@ class ModeResult:
     missed_delta: int
     post_stop: int
     gate_active: bool
+    check_ref_ok: bool | None = None
     failures: list[str] = field(default_factory=list)
 
     @property
@@ -164,6 +168,7 @@ class ModeResult:
             "frames_missed_delta": self.missed_delta,
             "post_stop": self.post_stop,
             "gate_active": self.gate_active,
+            "check_ref_ok": self.check_ref_ok,
             "failures": list(self.failures),
             "ok": self.ok,
         }
@@ -171,7 +176,8 @@ class ModeResult:
 
 def evaluate(n_pw: int, agg: Aggregate, ack: proto.ControlPacket, *,
              allow_post_stop: int = 0,
-             min_fps_ratio: float = 0.90) -> ModeResult:
+             min_fps_ratio: float = 0.90,
+             check_ref_ok: bool | None = None) -> ModeResult:
     """Apply every ADR-0004 gate to one run.  Pure: no sockets, no timing."""
     fails: list[str] = []
     gate_active = bool(ack.arm_gate)
@@ -203,13 +209,15 @@ def evaluate(n_pw: int, agg: Aggregate, ack: proto.ControlPacket, *,
         fails.append(
             f"observed {agg.fps:.2f} FPS, below {min_fps_ratio:.0%} of "
             f"the derived {want:.2f}")
+    if check_ref_ok is False:
+        fails.append("check_ref parity changed (not 0 LSB)")
 
     return ModeResult(
         npw=n_pw, expected_fps=want, observed_fps=agg.fps,
         frames=agg.frames, stale=agg.stale, gate_frames=agg.gate_frames,
         telemetry=agg.telemetry, drops_delta=agg.drops_delta,
         missed_delta=agg.missed_delta, post_stop=agg.post_stop,
-        gate_active=gate_active, failures=fails,
+        gate_active=gate_active, check_ref_ok=check_ref_ok, failures=fails,
     )
 
 
@@ -288,8 +296,23 @@ def run_mode(args: argparse.Namespace, npw: int) -> ModeResult:
                 if err.strip() and sender.returncode not in (0, -15):
                     fatal.append(f"rf_send: {err.strip()}")
 
+    check_ok: bool | None = None
+    if args.check_ref:
+        argv = ["--host", args.host, "--port", str(args.port),
+                "--rf-port", str(args.rf_port), "--source", args.source,
+                "--n-pw", str(npw), "--frame", str(args.frame),
+                "--max-lsb", "0"]
+        if args.dataset:
+            argv += ["--data", args.dataset]
+        argv += ["--align-t0"] if args.align_t0 else ["--no-align-t0"]
+        try:
+            check_ok = check_ref.main(argv) == 0
+        except Exception as exc:          # pragma: no cover - board only
+            fatal.append(f"check_ref: {exc}")
+            check_ok = False
+
     result = evaluate(npw, agg, ack, allow_post_stop=args.allow_post_stop,
-                      min_fps_ratio=args.min_fps_ratio)
+                      min_fps_ratio=args.min_fps_ratio, check_ref_ok=check_ok)
     result.failures.extend(fatal)
     return result
 
@@ -305,19 +328,20 @@ def _stop(proc: subprocess.Popen) -> None:
 
 
 def _self_test() -> int:
-    """Prove the gate logic offline: one clean run and the five ways to fail."""
+    """Prove the gate logic offline: one clean run and the six ways to fail."""
     good = Aggregate(frames=60, gate_frames=60, telemetry=60,
                      t_first=0.0, t_last=59 / 63.6,
                      drops_first=0, drops_last=0,
                      missed_first=0, missed_last=0)
     ack = proto.ControlPacket(type=proto.CTRL_ACK,
                               flags=proto.ACK_OK | proto.ACK_ARM_GATE)
-    ok = evaluate(1, good, ack)
+    ok = evaluate(1, good, ack, check_ref_ok=True)
     assert ok.ok, ok.failures
 
     cases = {
         "stale": (Aggregate(frames=2, stale=1, gate_frames=2,
                             t_first=0.0, t_last=0.016), ack, {}),
+        "parity": (good, ack, {"check_ref_ok": False}),
         "no gate": (good, proto.ControlPacket(type=proto.CTRL_ACK,
                                               flags=proto.ACK_OK), {}),
         "post-stop": (Aggregate(frames=2, gate_frames=2, post_stop=1,
@@ -330,7 +354,7 @@ def _self_test() -> int:
     for name, (agg, ack_case, kw) in cases.items():
         result = evaluate(1, agg, ack_case, **kw)
         assert not result.ok, f"{name} unexpectedly passed"
-    print("arm_gate_signoff self-test: PASS (1 clean, 5 rejects)")
+    print("arm_gate_signoff self-test: PASS (1 clean, 6 rejects)")
     return 0
 
 
@@ -351,6 +375,10 @@ def _parse_args(argv=None) -> argparse.Namespace:
                    help="window after the sender stops")
     p.add_argument("--allow-post-stop", type=int, default=0)
     p.add_argument("--min-fps-ratio", type=float, default=0.90)
+    p.add_argument("--check-ref", dest="check_ref", action="store_true",
+                   default=True,
+                   help="after the counters, require check_ref parity at 0 LSB")
+    p.add_argument("--no-check-ref", dest="check_ref", action="store_false")
     p.add_argument("--sender", default=str(SENDER))
     p.add_argument("--align-t0", dest="align_t0", action="store_true",
                    default=True)

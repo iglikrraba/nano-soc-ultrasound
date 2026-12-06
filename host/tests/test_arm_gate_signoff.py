@@ -86,6 +86,12 @@ def test_crc_drops_and_missed_are_failures() -> None:
         assert any(needle in f for f in result.failures), (kw, result.failures)
 
 
+def test_check_ref_failure_is_a_failure() -> None:
+    result = signoff.evaluate(1, _agg(), _ack(), check_ref_ok=False)
+    assert not result.ok
+    assert any("check_ref" in f for f in result.failures)
+
+
 def test_low_frame_rate_is_a_failure() -> None:
     slow = _agg(frames=10)
     slow.t_first, slow.t_last = 0.0, 0.5      # 18 FPS, below 90% of 63.6
@@ -172,7 +178,7 @@ def test_run_mode_end_to_end_against_a_fake_board(tmp_path) -> None:
             "--rf-port", str(board.rf_port),
             "--source", "chirp", "--modes", "1",
             "--seconds", "0.4", "--idle-seconds", "0.15",
-            "--sender", str(SENDER),
+            "--no-check-ref", "--sender", str(SENDER),
             "--json", str(tmp_path / "out.json"),
         ])
         result = signoff.run_mode(args, 1)
