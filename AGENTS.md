@@ -58,7 +58,7 @@ rtl/            synthesised VHDL only (packages in rtl/pkg/)
 tb/             testbench entities
 sim/            per-testbench Makefile + cocotb modules (sim/smoke is the harness self-test)
 quartus/        .qpf/.qsf/.sdc and output_files/ (gitignored)
-host/           Phase 0 Python: reference models, probe emulator, GUI
+host/           Python reference models, probe emulator, live tools, GUI
 sw/hps/         Core 0 Linux user-space + driver code
 sw/core1/       Core 1 FreeRTOS application, linker script, MMU table
 docs/           architecture, ADRs, board notes, datasheet corpus, journal

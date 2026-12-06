@@ -5,8 +5,8 @@ about one diagram or one table so it stays reviewable.
 
 | Document | Status | Covers |
 | --- | --- | --- |
-| `cpcw-datapath.md` | Phase 0 | Plane-wave geometry, delay law, `tx_delay_offset`, Q formats, DAS/Hilbert throughput and F2S traffic |
-| `memory-map.md` | TODO | HPS address map, FPGA slave regions, OCRAM layout, DMA descriptors |
+| `cpcw-datapath.md` | Current | Plane-wave geometry, delay law, `tx_delay_offset`, Q formats, DAS/Hilbert throughput and F2S traffic |
+| `memory-map.md` | Current | HPS address map, FPGA slave regions, OCRAM layout, DMA descriptors |
 | `clock-plan.md` | TODO | PLLs, frequencies, reset topology, CDC inventory |
 | `axi3-f2s-dma.md` | TODO | The three 64-bit AXI3 F2S masters, burst rules, `BVALID` barrier, backpressure |
 | `amp-partitioning.md` | TODO | What runs on Core 0 / Core 1 / fabric, boot order, mailbox and `f2h_irq0` protocol |

@@ -324,3 +324,57 @@ Q-format contract are unchanged.
    into 32-word MLAB delay RAMs, `frac` riding with the ring data, and `acc_valid`
    aligned to `acc_24`. Source: `rtl/das/das_lane.vhd` and `quartus/README.md`.
 
+## Amendment 5 — 2026-12-06: 64-bit F2S is the right width (closes D16.8)
+
+The design review left one architecture question unargued: why the three F2S
+masters are 64-bit and not 128-bit (or 32-bit). The answer is a measurement, not
+a preference. No interface changes.
+
+1. **The limit is the SDRAM controller, not the port width.** The traffic budget
+   is unchanged at **111.67 MB/s** at 5 angles / 12.72 FPS
+   (`docs/architecture/cpcw-datapath.md`, *F2S traffic*). Against the controller's
+   **~480 MB/s** sustainable share that is 23 %. A 64-bit port peaks at
+   800 MB/s (100 MHz × 8 B) and a 128-bit port at 1,600 MB/s; neither peak is
+   reachable because the MPFE/SDRAM controller is the shared ceiling. Widening
+   the port buys headroom the workload cannot spend.
+
+2. **The RF read is paced by compute, not by bandwidth.** One angle is
+   458,752 B spread over the 15.73 ms angle slot = **29.2 MB/s**, 6 % of the
+   controller share. The read DMA never has to win a bandwidth race; it has to
+   deliver two 256 B rows per pixel group, which 64-bit already does.
+
+3. **Burst count halves, but the command rate is nowhere near the ceiling.**
+   At 64-bit a 16-beat burst is 128 B; at 128-bit it is 256 B. Per 5-angle
+   frame:
+
+   | Port | Bytes/frame | Bursts, 64-bit | Bursts, 128-bit | Bursts/s @ 12.72 FPS, 64-bit |
+   | --- | --- | --- | --- | --- |
+   | `F2S_0` RF read | 2,293,760 | 17,920 | 8,960 | 227,942 |
+   | `F2S_1` ACC read | 3,145,728 | 24,576 | 12,288 | 312,607 |
+   | `F2S_2` ACC + PIX write | 3,342,336 | 26,112 | 13,056 | 332,145 |
+   | **Total** | **8,781,824** | **68,608** | **34,304** | **872,694** |
+
+   The busiest port issues **332 k bursts/s** against a 100 M burst/s command
+   ceiling (0.33 %), and the frame is compute-bound at 15.73 ms/angle. Halving
+   the transaction count changes no frame-rate number.
+
+4. **128-bit would cost fabric, not just wires.** The ring stores one int16 per
+   sample; a 64-bit beat is exactly **4 samples**, and one 256 B depth row is
+   exactly **two 16-beat bursts** — the shape `F2S_0` and the ADR-0003 wire were
+   built around. A 128-bit path doubles the widest register bank in each DMA
+   engine and changes the ring write port to 8 samples per beat. That is ALM,
+   FF and routing for zero throughput benefit. A 32-bit port would double the
+   burst count again and split the row into eight 32 B bursts.
+
+5. **What 128-bit would buy, and when to revisit.** It halves the per-row
+   read-modify-write from 8 to 4 bursts, so it is the right change if a future
+   mode becomes **latency-bound** (for example an on-chip accumulator removed
+   the SDRAM pass and the ring refill latency became visible). It is a
+   Platform Designer width plus the three DMA engines and the ring packing; the
+   CSR map, the wire format, the Q formats and the software ABI are untouched.
+   That makes it a reversible optimisation, not a frozen interface — which is
+   why it does not need to be decided now.
+
+Decision: **keep 64-bit** for all three masters. Revisit only with a measured
+latency bound, and then as a new ADR because it changes the RTL data path.
+

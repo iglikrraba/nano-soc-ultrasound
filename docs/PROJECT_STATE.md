@@ -2,7 +2,7 @@
 
 > Injected into every session; keep under ~40 lines. Details belong in ADRs.
 
-**Updated:** 2026-11-26 (Phase 1+2 wrap-up)
+**Updated:** 2026-12-06 (offline hardening)
 
 ## Verified working
 
@@ -24,17 +24,22 @@
 - Core 1 live: flags 0x23, lumen ~3 mm, scan_us ~1.1 ms. Freeze root cause
   fixed (CCSIDR opc1=1); wrap fix crc32 `0x8d91556a` (**not deployed**; board
   runs `0x2d56490b`). Fit: 11,926 ALM (75 %), 21,524 FF, 177 M10K, 79/84 DSP,
-  WNS +0.223, WHS +0.209, Fmax 102.28 MHz. GHDL full 256x768 parity 5/5.
+  WNS +0.223, WHS +0.209, Fmax 102.28 MHz. GHDL full 256x768 parity 5/5;
+  scaled cpcw_top 5/5 re-run 2026-12-06 (full frame in progress).
+- Offline 2026-12-06: `host/rf_send.c`, `host/arm_gate_signoff.py`, docs
+  guard; pytest 189. ADR-0002 A5 closes D16.8: 64-bit F2S kept (0.33 %).
 
 ## Known gaps (Milestone C)
 
 - **Arm-gate live sign-off open**: the host NIC/board link dropped before this
-  revision could be deployed. 10 min per N_pw with `frames_stale` and
-  `frames_arm_refused` 0 and check_ref parity unchanged. Redeploy
-  `core1.bin` + the ADR-0004 `us_daemon`/`us_beamformer.ko` set.
+  revision could be deployed. The driver now exists:
+  `make -C host && uv run python -m host.arm_gate_signoff --host
+  192.168.10.2` (10 min per N_pw, gate/no-stale/CRC/drops/FPS). Redeploy
+  `core1.bin` + the ADR-0004 `us_daemon`/`us_beamformer.ko` set first.
 
 ## Next three tasks
 
-1. Apply `soc-build/boot/install_on_board.sh`; run the arm-gate sign-off.
+1. Apply `soc-build/boot/install_on_board.sh`; run the sign-off above.
 2. Deploy `core1.bin` (`0x8d91556a`); confirm `frames_missed` 0 across a wrap.
-3. Flip the `arm_gate=1` module default after that evidence.
+3. Flip the `arm_gate=1` module default after that evidence; then `capture
+   --suite` with `host/rf_send` for true N_pw 3/5 FPS.

@@ -175,8 +175,9 @@ not into the Cortex-A9 complex. **No cache coherency, no AXI4 features**: AXI3, 
 
 Data width is a Platform Designer setting (32/64/128/256 bit, p.12-29). **The 3 ×
 64-bit choice is an architecture decision, not a silicon constraint.** At 111.7 MB/s of
-a ~480 MB/s budget the headroom is 4×, so 64-bit is defensible — but no document argues
-it against 128-bit. **[OPEN D16.8]**
+a ~480 MB/s budget the headroom is 4×, so 64-bit is defensible. **Resolved 2026-12-06:**
+ADR-0002 Amendment 5 argues it against 128-bit and 32-bit with burst counts, the
+SDRAM-controller ceiling and the ring packing cost. **[D16.8 resolved]**
 
 ### D3.2 Address map
 
@@ -763,7 +764,10 @@ against ~63 k available, unverified.
 
 **D16.7 [RESOLVED] `F2S_2` dual role and ordering.** See D12.2.
 
-**D16.8 [OPEN] 64-bit vs 128-bit F2S.** See D3.1. Not argued anywhere.
+**D16.8 [RESOLVED] 64-bit vs 128-bit F2S.** See D3.1. Resolved 2026-12-06 by
+ADR-0002 Amendment 5: kept 64-bit; 128-bit halves the burst count (68,608 → 34,304
+per 5-angle frame) but the busiest port is 0.33 % of the command ceiling and the
+controller, not the port width, is the 480 MB/s limit.
 
 **D16.9 [RESOLVED] `tx_delay_offset` / ring window generation.** The mechanism is no
 longer a per-slab table: the ring is circular (`k[8:0]`, `(j+1) mod 256`) and `write_k`

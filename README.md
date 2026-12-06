@@ -33,7 +33,7 @@ rtl/      synthesised VHDL (packages in rtl/pkg/)
 tb/       testbench entities
 sim/      per-testbench Makefile + cocotb modules (sim/smoke is the harness self-test)
 quartus/  .qpf/.qsf/.sdc and output_files/
-host/     Phase 0 Python: reference models, probe emulator, GUI
+host/     Python reference models, probe emulator, live tools, GUI
 sw/hps/   Core 0 Linux user-space + driver
 sw/core1/ Core 1 FreeRTOS application, linker script, MMU table
 docs/     architecture, ADRs, board notes, datasheet corpus, journal
@@ -41,9 +41,12 @@ docs/     architecture, ADRs, board notes, datasheet corpus, journal
 
 ## Status
 
-Phase 0. The toolchain and the agent harness are proven (GHDL + cocotb + pytest run
-in-repo); there is no RTL beyond the simulation smoke test, no Quartus project, and no
-HPS boot flow yet. `docs/PROJECT_STATE.md` is the authority.
+**Milestone C — deployment and live sign-off.** The datapath is built, fitted on the
+`5CSEMA4U23C6` (11,926 ALM / 21,524 FF / 177 M10K / 79-84 DSP, WNS +0.223 ns), and
+bit-exact against `host/ref_fixed.py` on live silicon at `N_pw` 1/3/5. The HPS/AMP
+stack boots and streams. The remaining work is deploying the current `core1.bin` and
+signing off the ADR-0004 arm gate on the board. `docs/PROJECT_STATE.md` is the
+authority for what builds and what is next.
 
 ## Environment
 
