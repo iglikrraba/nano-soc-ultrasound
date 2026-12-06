@@ -34,6 +34,7 @@ session-*.md
 sim_build/
 results.xml
 host/out/
+host/rf_send
 *.fst
 *.vcd
 *.ghw

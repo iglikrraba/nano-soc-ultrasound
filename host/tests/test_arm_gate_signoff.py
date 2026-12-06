@@ -1,0 +1,186 @@
+"""Offline tests for the ADR-0004 sign-off driver.
+
+The live run needs the board; the *decision* does not.  These tests build the
+same ``Aggregate`` the live loop builds and check every failure mode, then run
+``run_mode`` end to end against a fake display/RF endpoint so the socket and
+subprocess plumbing is exercised without silicon.
+"""
+
+from __future__ import annotations
+
+import socket
+import threading
+import time
+from pathlib import Path
+
+import numpy as np
+import pytest
+
+from host import arm_gate_signoff as signoff
+from host import display as proto
+
+REPO_ROOT = Path(__file__).resolve().parents[2]
+SENDER = REPO_ROOT / "host" / "rf_send"
+
+
+def _ack(*, ok: bool = True, gate: bool = True) -> proto.ControlPacket:
+    flags = 0
+    if ok:
+        flags |= proto.ACK_OK
+    if gate:
+        flags |= proto.ACK_ARM_GATE
+    return proto.ControlPacket(type=proto.CTRL_ACK, flags=flags)
+
+
+def _agg(npw: int = 1, frames: int = 60, **kw) -> signoff.Aggregate:
+    want = signoff.expected_fps(npw)
+    agg = signoff.Aggregate(
+        frames=frames, gate_frames=frames, telemetry=frames,
+        t_first=0.0, t_last=(frames - 1) / want,
+        drops_first=0, drops_last=0, missed_first=0, missed_last=0,
+    )
+    for name, value in kw.items():
+        setattr(agg, name, value)
+    return agg
+
+
+def test_clean_run_passes_for_every_mode() -> None:
+    for npw in (1, 3, 5):
+        result = signoff.evaluate(npw, _agg(npw), _ack())
+        assert result.ok, result.failures
+        assert result.observed_fps == pytest.approx(
+            signoff.expected_fps(npw), rel=1e-9)
+
+
+def test_missing_gate_is_a_failure() -> None:
+    result = signoff.evaluate(1, _agg(), _ack(gate=False))
+    assert not result.ok
+    assert any("ARM_GATE" in f for f in result.failures)
+
+
+def test_stale_frame_is_a_failure() -> None:
+    result = signoff.evaluate(1, _agg(stale=1), _ack())
+    assert not result.ok
+    assert any("STALE_RF" in f for f in result.failures)
+
+
+def test_post_stop_frame_is_a_failure_by_default() -> None:
+    result = signoff.evaluate(1, _agg(post_stop=1), _ack())
+    assert not result.ok
+    assert any("after the sender stopped" in f for f in result.failures)
+    # ... and is allowed when the caller knows one frame was in flight.
+    assert signoff.evaluate(
+        1, _agg(post_stop=1), _ack(), allow_post_stop=1).ok
+
+
+def test_crc_drops_and_missed_are_failures() -> None:
+    for kw, needle in (
+        ({"crc_bad": 1}, "CRC"),
+        ({"drops_first": 4, "drops_last": 6}, "drops"),
+        ({"missed_first": 10, "missed_last": 11}, "frames_missed"),
+        ({"no_gate": 1, "gate_frames": 59}, "ARM_GATE"),
+        ({"frames": 0, "gate_frames": 0}, "no fresh"),
+    ):
+        result = signoff.evaluate(1, _agg(**kw), _ack())
+        assert not result.ok, kw
+        assert any(needle in f for f in result.failures), (kw, result.failures)
+
+
+def test_low_frame_rate_is_a_failure() -> None:
+    slow = _agg(frames=10)
+    slow.t_first, slow.t_last = 0.0, 0.5      # 18 FPS, below 90% of 63.6
+    result = signoff.evaluate(1, slow, _ack())
+    assert not result.ok
+    assert any("FPS" in f for f in result.failures)
+
+
+def test_write_raw_is_little_endian_and_round_trips(tmp_path) -> None:
+    samples = (np.arange(3 * 4 * 2, dtype=np.int16) - 12).reshape(3, 4, 2)
+    path = tmp_path / "rf.int16"
+    signoff.write_raw(samples, path)
+    back = np.fromfile(path, dtype="<i2").reshape(samples.shape)
+    assert np.array_equal(back, samples)
+    assert path.stat().st_size == samples.size * 2
+
+
+class FakeBoard(threading.Thread):
+    """Just enough of us_daemon and the RF sink for run_mode to finish."""
+
+    def __init__(self, frames: int, interval: float = 0.01):
+        super().__init__(daemon=True)
+        self._stop = threading.Event()
+        self.frames = frames
+        self.interval = interval
+        self._tcp = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        self._tcp.bind(("127.0.0.1", 0))
+        self._tcp.listen(1)
+        self._tcp.settimeout(0.2)
+        self.port = self._tcp.getsockname()[1]
+        self._udp = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        self._udp.bind(("127.0.0.1", 0))
+        self._udp.settimeout(0.2)
+        self.rf_port = self._udp.getsockname()[1]
+        self.rf_datagrams = 0
+
+    def stop(self) -> None:
+        self._stop.set()
+
+    def _drain_udp(self) -> None:
+        while not self._stop.is_set():
+            try:
+                self._udp.recvfrom(2048)
+                self.rf_datagrams += 1
+            except socket.timeout:
+                continue
+
+    def run(self) -> None:
+        threading.Thread(target=self._drain_udp, daemon=True).start()
+        try:
+            conn, _ = self._tcp.accept()
+        except socket.timeout:
+            return
+        with conn:
+            conn.settimeout(2.0)
+            ctrl = b""
+            while len(ctrl) < proto.CTRL_LEN:
+                chunk = conn.recv(proto.CTRL_LEN - len(ctrl))
+                if not chunk:
+                    return
+                ctrl += chunk
+            conn.sendall(_ack().to_bytes())
+            payload = bytes(proto.PIX_BYTES)
+            for i in range(self.frames):
+                hdr = proto.FrameHeader(
+                    frame_seq=i + 1, n_pw=1,
+                    flags=proto.FLAG_ARM_GATE | proto.FLAG_TELEMETRY_VALID,
+                    payload_crc32=proto.crc32_ieee(payload),
+                    drops=0, frames_missed=0)
+                conn.sendall(proto.FrameRecord(hdr, payload).to_bytes())
+                time.sleep(self.interval)
+            while not self._stop.is_set():
+                time.sleep(0.02)
+
+
+@pytest.mark.skipif(not SENDER.is_file(), reason="host/rf_send not built")
+def test_run_mode_end_to_end_against_a_fake_board(tmp_path) -> None:
+    board = FakeBoard(frames=30, interval=0.01)
+    board.start()
+    try:
+        args = signoff._parse_args([
+            "--host", "127.0.0.1",
+            "--port", str(board.port),
+            "--rf-port", str(board.rf_port),
+            "--source", "chirp", "--modes", "1",
+            "--seconds", "0.4", "--idle-seconds", "0.15",
+            "--sender", str(SENDER),
+            "--json", str(tmp_path / "out.json"),
+        ])
+        result = signoff.run_mode(args, 1)
+    finally:
+        board.stop()
+
+    assert result.ok, result.failures
+    assert result.frames == 30
+    assert result.stale == 0
+    assert result.post_stop == 0
+    assert board.rf_datagrams > 0, "rf_send never reached the fake ingest"

@@ -1,8 +1,9 @@
-# host/ — Phase 0 Python
+# host/ — reference models and live tools
 
-Reference models, dataset reader and probe emulator. The fabric is the implementation
-of record; this package exists to *prove* the fabric before it exists, and to have a
-ground truth afterwards.
+Reference models, dataset reader, probe emulator and the bench tools. The fabric is
+the implementation of record; this package exists to *prove* the fabric before it
+existed, and to have a ground truth afterwards. One C file lives here too — the
+full-rate RF sender — because CPython cannot pace a 5-angle frame at 12.7 FPS.
 
 ## Environment
 
@@ -31,6 +32,8 @@ Never `pip install` into the system interpreter (PEP 668). `uv.lock` is committe
 | `view.py` | live B-mode viewer (threaded reader, 1:1 mm, walls + ROI, Save PNG); `--no-gui` HUD |
 | `capture.py` | capture + gate: no `STALE_RF` while streaming, then either one stale frame (legacy driver) or no frame at all (ADR-0004 arm gate); CRC/drops, distinct chirp/carotid histograms, archived PNGs |
 | `check_ref.py` | live FPGA-vs-`ref_fixed` parity: max/mean LSB, PSNR, Pearson, diff PNG |
+| `arm_gate_signoff.py` | ADR-0004 live sign-off: gate active, no `STALE_RF`, no drops/CRC/missed, frame rate vs the derived 63.6/21.2/12.7, quiet after the sender stops |
+| `rf_send.c` | full-rate UDP RF sender in C (`make -C host`); same `us::RfPktHdr` wire format as `probe.py`, so N_pw 3/5 are fabric-limited, not interpreter-limited |
 | `wall_tracker_check.py` | run the real `sw/core1/wall_tracker.c` over real carotid Q28.4 `ACC` |
 | `plot.py` | B-mode and envelope plots for review, `Agg` only *(next)* |
 
@@ -43,7 +46,9 @@ uv run python -m host.ref_fixed         # host/out/picmus_fp64_vs_fixed.png (~15
 uv run python -m host.carotid           # host/out/carotid_fp64_vs_fixed.png (~40 s)
 uv run python -m host.ref_fixed --vectors   # host/out/vectors/ for cocotb
 uv run python -m host.probe --self-test --angles 5   # loopback a carotid frame
-uv run pytest                           # host/tests, 97 tests          (~3 min)
+make -C host                            # build host/rf_send (C)
+uv run python -m host.arm_gate_signoff --self-test   # assertions only, no board
+uv run pytest                           # host/tests, all green          (~3 min)
 ```
 
 Live board (one TCP client at a time; run sequentially):
@@ -53,6 +58,7 @@ uv run python -m host.view --host 192.168.10.2 --n-pw 3 --show-roi
 uv run python -m host.replay --source carotid --n-pw 5 --loop
 uv run python -m host.capture --suite --outdir host/out
 uv run python -m host.check_ref --source carotid --n-pw 1
+uv run python -m host.arm_gate_signoff --host 192.168.10.2   # ADR-0004, 10 min/mode
 uv run python -m host.wall_tracker_check --frames 0-29 --n-pw 1,3,5
 ```
 
