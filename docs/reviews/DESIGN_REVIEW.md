@@ -757,8 +757,10 @@ consistent with 40 DSP blocks and 15.73 ms/angle is one *channel* per lane per c
 **D16.4 [RESOLVED] five-multiplier list.** See D10.4. `d·fs/c` does not exist in
 the sample-domain geometry; the count of 5 survives for a different reason.
 
-**D16.5 [GAP] no ALM/register budget.** See D10.5. ~20 k registers for the sqrt pipes
-against ~63 k available, unverified.
+**D16.5 [RESOLVED] no ALM/register budget.** See D10.5. The fit gate measured
+11,926 ALM / 21,524 FF (36 %) with all 16 sqrt pipes in place (ADR-0002 A4,
+`quartus/output_files/nano_soc_us.fit.summary`), so the ~20 k-register concern was
+real but not the first-fit failure.
 
 **D16.6 [RESOLVED] 105 vs 111.67 MB/s.** See D12.1. 12.4 FPS vs 12.72 FPS. Pick one.
 
@@ -777,19 +779,24 @@ delay engine that produces the taps. `ref_fixed` asserts it for every row of eve
 angle and reports zero violations on PICMUS and the recorded carotid delays; the RTL
 generates `write_k` from `row_max`, so no per-angle CSR or table is involved.
 
-**D16.10 [OPEN] accumulator placement.** SDRAM RMW vs a 39-M10K fabric column tile.
-Decide only if a mode needs it.
+**D16.10 [RESOLVED — SDRAM] accumulator placement.** The shipped path is the
+per-angle SDRAM read-modify-write with the `BVALID` barrier, measured at 12.72 FPS
+at 5 angles. The 39-M10K column tile is deferred, not rejected; revisit only if a
+mode needs it, and then as an ADR (it changes the sequencer's order).
 
-**D16.11 [OPEN] physiological tracking placement.** Core 1 or fabric, and whether
-64 KiB OCRAM is enough for FreeRTOS plus a tracker.
+**D16.11 [RESOLVED — Core 1] physiological tracking placement.** The tracker is
+the integer `sw/core1/wall_tracker.c`, live since 2026-11-26: 21.7 KB of OCRAM
+headroom, ~2.57 ms scan against a 2.90 ms guard, 90/90 frames at N_pw 1/3/5. The
+fabric alternative was not needed.
 
-**D16.12 [OPEN] 1/64-sample lattice.** Costs ~1 % rms and ~6 dB per extra fraction bit.
-1/128 would reach ~52 dB at the cost of a 35-bit radicand, 18-bit root and 18 stages in
-every lane. Not needed today.
+**D16.12 [ACCEPTED] 1/64-sample lattice.** Costs ~1 % rms and ~6 dB per extra
+fraction bit. 1/128 would reach ~52 dB at the cost of a 35-bit radicand, 18-bit
+root and 18 stages in every lane. Not needed today; a new ADR if a mode needs
+more than ~47 dB.
 
-**D16.13 [OPEN] the ROI stops at 35 mm.** PICMUS's deep cyst is at 42.9 mm, outside it.
-That is a clinical/budget decision (L11-5v at 31.25 MHz), not a technical limit, and it
-should be stated as such wherever parity is quoted.
+**D16.13 [ACCEPTED] the ROI stops at 35 mm.** PICMUS's deep cyst is at 42.9 mm,
+outside it. That is a clinical/budget decision (L11-5v at 31.25 MHz), not a
+technical limit, and parity figures are stated with the 5–35 mm ROI.
 
 **D16.14 [RESOLVED] ADR-0002 *Context* 1,536 samples.** The *Amendment* at the
 bottom corrects it to 2,176 delivered / 1,792 sliced. A reader who stops at the Context

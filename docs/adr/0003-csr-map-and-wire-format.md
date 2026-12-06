@@ -496,3 +496,9 @@ would need an arm ioctl so `FRAME_DONE` only publishes rather than re-arms. That
 adds ioctl command 14 to a frozen ABI (`'B'`, 1–13), so it is a separate ADR and a
 driver + daemon release together. Documenting the cadence is the change that fits
 this amendment.
+
+**Resolved 2026-11-26 by ADR-0004.** That ADR is the separate one: `US_IOCTL_ARM`
+is command 14, the driver owns the frame index and never re-arms on `FRAME_DONE`
+when gated, and `us_daemon` arms once per completed RF frame. The cadence above
+remains the legacy fallback for a driver/daemon pair that never arms. The live
+sign-off (§4 of ADR-0004) is the only open step.
