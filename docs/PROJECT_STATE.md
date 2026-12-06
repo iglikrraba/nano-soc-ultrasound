@@ -26,8 +26,8 @@
   runs `0x2d56490b`). Fit: 11,926 ALM (75 %), 21,524 FF, 177 M10K, 79/84 DSP,
   WNS +0.223, WHS +0.209, Fmax 102.28 MHz. GHDL full 256x768 parity 5/5;
   scaled cpcw_top 5/5 re-run 2026-12-06 (full frame in progress).
-- Offline 2026-12-06: `host/rf_send.c`, `host/arm_gate_signoff.py`, docs
-  guard; pytest 189. ADR-0002 A5 closes D16.8: 64-bit F2S kept (0.33 %).
+- Offline 2026-12-06: `host/rf_send.c`, arm-gate sign-off (incl. `check_ref`),
+  docs guard, `check_offline.sh`; pytest 189. ADR-0002 A5 closed (64-bit F2S).
 
 ## Known gaps (Milestone C)
 

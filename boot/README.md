@@ -681,6 +681,7 @@ cat /sys/class/us_beamformer/us_beamformer/{frames,irq_count,spurious_irq,fifo_o
 | Core 1 | `0x3F585000` | magic `0x55534246`, `halt_reason 0`, `frames_done` tracks `irq_count` |
 | `us_daemon` | stdout | `N frames, N × 196,704 B, telemetry valid > 0, 0 ingest drops, ≥1 calibration discarded` |
 | Ingest | `udp_ingest` stats | `bad 0`, `seq_gaps 0`; `angles_complete` = `N_pw` per frame. One `bad` per oversize datagram is a `payload_len` mismatch, not a loss |
+| Arm gate | control ACK + frame flags | `ARM_GATE` set on the ACK and every frame, `STALE_RF` clear while streaming, and no frame after the sender stops |
 
 ### 5. Three contract findings to read the numbers with
 
@@ -705,12 +706,13 @@ the runbook below is what the settled contract means in practice.
    out of phase with the sequence the daemon is told. `FRAME_SEQ` on the wire is
    still the same number, so a viewer that assumed `FRAME_SEQ & 1` must switch to
    `(FRAME_SEQ − 1) & 1`.
-3. **The arm is not phase-locked to ingest completion.** `US_IOCTL_START` arms
-   immediately and every `FRAME_DONE` re-arms with the bank
-   `FRAME_SEQ & 1` names; nothing waits for "the sender has finished filling
-   bank *b*". No ioctl can express that gate today (ADR-0003 §8 explains why
-   closing it is a separate ADR). The safe cadence, which the sender script above
-   follows, is:
+3. **The arm is owned by the driver (ADR-0004), with a legacy fallback.**
+   `US_IOCTL_ARM` (magic `'B'`, command 14) means "stream frame `s` is complete
+   in bank `b`; the fabric may start one frame from it". `FRAME_DONE` publishes
+   and does **not** re-arm when the gate is on, so the fabric cannot read a bank
+   the receiver is filling. `us_daemon` arms once per completed RF frame and
+   falls back to the old cadence on `-ENOTTY`; §6 is the sign-off. The legacy
+   cadence below is what a driver/daemon pair that never arms still does:
 
    - number RF datagram frames `s = 1, 2, 3, …` and never renumber or restart the
      sequence while the fabric runs: datagram frame `s` lands in bank `s & 1`;
@@ -723,6 +725,31 @@ the runbook below is what the settled contract means in practice.
    - if the sender is *slower*, the fabric re-reads a partially written bank and
      the image is torn or stale with no counter showing it: `DROP_COUNT` stays 0,
      because nothing was dropped. That is the symptom to look for.
+
+### 6. Arm-gate sign-off (ADR-0004)
+
+This is the release gate that is still open in `docs/PROJECT_STATE.md`. Deploy
+the `core1.bin` + `us_daemon` + `us_beamformer.ko` set from §1 first, start the
+daemon from §3, then run it from the host:
+
+```sh
+make -C host                                   # build host/rf_send (C)
+uv run python -m host.arm_gate_signoff --host 192.168.10.2
+```
+
+It runs the ADR's 10-minute window per `N_pw` and fails on the first:
+
+- control ACK without `ARM_GATE` (the daemon did not enable the gate);
+- `STALE_RF` while the sender is streaming, or a frame lacking `ARM_GATE`;
+- payload CRC error, `drops` or `frames_missed` moving;
+- a frame after the sender stops (gated must export nothing);
+- FPS below 90 % of 63.6 / 21.2 / 12.7;
+- `check_ref` parity not 0 LSB against `host/ref_fixed.py`.
+
+Use `--seconds 30 --modes 1` for a quick smoke, `--no-check-ref` to skip the
+parity half, and `--allow-post-stop 1` only if a known in-flight frame is
+expected. The JSON is `host/out/arm_gate_signoff.json`. When all three modes
+pass, flip `arm_gate=1` as the module default and repeat once from a cold boot.
 
 ## Verification performed on the built artifacts
 
