@@ -43,7 +43,12 @@ uv run python scripts/gen_cpcw_defaults.py --check
 
 say "fast simulation"
 for t in smoke sqrt_pipe das_lane hilbert_log axi3_bus; do
-	uv run make -C "sim/$t" >"$LOGDIR/sim-$t.log" 2>&1
+	log="$LOGDIR/sim-$t.log"
+	if ! uv run make -C "sim/$t" >"$log" 2>&1; then
+		echo "FAIL sim/$t (log $log)"
+		tail -30 "$log"
+		exit 1
+	fi
 	echo "PASS sim/$t"
 done
 
