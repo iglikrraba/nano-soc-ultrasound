@@ -25,7 +25,7 @@
   fixed (CCSIDR opc1=1); wrap fix crc32 `0x8d91556a` (**not deployed**; board
   runs `0x2d56490b`). Fit: 11,926 ALM (75 %), 21,524 FF, 177 M10K, 79/84 DSP,
   WNS +0.223, WHS +0.209, Fmax 102.28 MHz. GHDL full 256x768 parity 5/5;
-  scaled 5/5 re-run 2026-12-06; full re-run deferred (RTL unchanged).
+  scaled 5/5 2026-12-06; full 5/5 re-run running 2026-12-07 (inhibit).
 - Offline 2026-12-06: `host/rf_send.c`, arm-gate sign-off (incl. `check_ref`),
   docs guard, `check_offline.sh`; pytest 189. ADR-0002 A5 closed (64-bit F2S).
 
