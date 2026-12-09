@@ -71,26 +71,34 @@ write-combining; the CPU owns cache maintenance explicitly.
 
 ## OCRAM (`0xFFFF0000`–`0xFFFFFFFF`)
 
-64 KiB shared by the Core 1 image, its stack and the immutable release stub.
-`sw/core1/core1_ocram.ld` fixes the sub-map and asserts the image never crosses
-it.
+64 KiB shared by the Core 1 image, its banked exception stacks and the
+immutable release stub. `sw/core1/core1_ocram.ld` fixes the sub-map and asserts
+the image never crosses it.
 
 | Range | Size | Use |
 | --- | --- | --- |
 | `0xFFFF0000`–`0xFFFF03FF` | 1 KiB | `.text.boot`: reset entry, initial `WFE`/GO handshake |
 | `0xFFFF0400`–`0xFFFF07FF` | 1 KiB | `.vectors` (VBAR, 32-byte aligned) |
 | `0xFFFF0800`–`0xFFFFEBFF` | ~57 KiB | `.text`, `.rodata`, `.data`, `.bss`; the image must stop below `__stack_bottom` |
-| `0xFFFFEC00`–`0xFFFFFBFF` | 4 KiB | exception-mode stacks, sliced by `boot_trampoline.S` |
+| `0xFFFFEC00`–`0xFFFFFBFF` | 4 KiB | five banked exception stacks (UND/ABT/FIQ/IRQ/SVC), sliced by `boot_trampoline.S` — ADR-0005 |
 | `0xFFFFFC00`–`0xFFFFFCBF` | 192 B | guard gap above `__stack_top = 0xFFFFFC00`; nothing grows into it |
 | `0xFFFFFCC0`–`0xFFFFFCFF` | 64 B | `CORE1_GO_WORD` (`0xFFFFFCC0`, magic `'CORE'`) |
 | `0xFFFFFD00`–`0xFFFFFDFF` | 256 B | gap, outside the image |
 | `0xFFFFFE00`–`0xFFFFFFFF` | 512 B | immutable release stub, entered by CPU1 at reset |
 
-The 4 KiB stack window is sliced by `boot_trampoline.S`, which points every
-banked exception-mode `SP` at its own slice before the GO handshake: `SVC` 2 KiB
-(`0xFFFFF400`–`0xFFFFFBFF`) for the boot and kernel stack, then `IRQ`, `FIQ`,
-`Abort` and `Undef` 512 B each down to `0xFFFFEC00`. No mode runs on a reset
-value, and an overrun hits the image-end `ASSERT` instead of the GO word.
+The 4 KiB window is five full-descending banked stacks, set by
+`boot_trampoline.S` before the GO handshake (ADR-0005):
+
+| Mode | Range | Top (initial `SP`) | Size |
+| --- | --- | --- | --- |
+| UND | `0xFFFFEC00`–`0xFFFFEDFF` | `0xFFFFEE00` | 512 B |
+| ABT | `0xFFFFEE00`–`0xFFFFEFFF` | `0xFFFFF000` | 512 B |
+| FIQ | `0xFFFFF000`–`0xFFFFF1FF` | `0xFFFFF200` | 512 B |
+| IRQ | `0xFFFFF200`–`0xFFFFF3FF` | `0xFFFFF400` | 512 B |
+| SVC | `0xFFFFF400`–`0xFFFFFBFF` | `0xFFFFFC00` | 2 KiB |
+
+No mode runs on a reset value, and the linker `ASSERT`s pin the slices, the
+image end (`__bss_end <= __stack_bottom`) and the GO-word guard.
 
 The loader writes only `0xFFFF0000`–`0xFFFFFBFF`, then `DSB`, then publishes
 `CORE1_GO_MAGIC` at `0xFFFFFCC0` and executes `SEV`. The stub performs
