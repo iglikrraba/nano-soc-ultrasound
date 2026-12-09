@@ -886,6 +886,12 @@ static void test_fits_and_read_cost(void)
 	CHECK_EQ(wt.use_lines, 1u);
 	CHECK_EQ(wall_tracker_scan_loads(&wt, &roi), 4u * 165u);
 	CHECK_EQ(wall_tracker_fits(&wt, &roi), 1);
+	/* The first row actually read is z0 - 2 = 133, so the budget the
+	 * wake-up is checked against is WT_GUARD_US(133) = 2.86 ms, and
+	 * 500 us wake + 4 x 15.6 us rows = 562 us still fits with 2.3 ms to
+	 * spare. The default carotid ROI must keep passing the tightened
+	 * check. */
+	CHECK_EQ(WT_GUARD_US(roi.z0 - 2u), 2860u);
 	/* read 0.73 ms + compute 1.85 ms = 2.57 ms over 165 rows = 15.6 us/row,
 	 * below the fabric's 20.48 us/row. */
 	CHECK_EQ(wall_tracker_estimate_us(&wt, &roi), 2574u);
@@ -923,6 +929,33 @@ static void test_fits_and_read_cost(void)
 	/* Row 0 is rewritten 200 us after FRAME_DONE; the wake-up alone is
 	 * longer than that, so a ROI starting at row 0 is never safe. */
 	CHECK_EQ(wall_tracker_fits(&wt, &wide), 0);
+
+	/*
+	 * The profile builder starts two rows above the ROI (wt_profile_build:
+	 * z = z0 - 2 + zi over rows + 4), so the first accumulator row this
+	 * scan reads is z0 - 2, and the fabric rewrites row z at
+	 * WT_GUARD_US(z). The wake-up has to beat that row, not z0: z0 = 19
+	 * gives WT_GUARD_US(19) = 580 us, but row 17 is rewritten at 540 us,
+	 * while wake-up plus the four-row apron already takes 562 us. The old
+	 * check accepted that ROI.
+	 */
+	{
+		wall_roi_t edge;
+
+		wall_tracker_defaults(&edge);
+		edge.z0 = 19;
+		edge.z1 = 99;
+		edge.ant0 = 19;
+		edge.ant1 = 40;
+		edge.post0 = 50;
+		edge.post1 = 99;
+		edge.min_span = 8;
+		edge.max_span = 80;
+		wall_tracker_set_read_cost(&wt, 1100u, 1100u, 1);
+		CHECK_EQ(WT_GUARD_US(19u), 580u);
+		CHECK_EQ(WT_GUARD_US(17u), 540u);
+		CHECK_EQ(wall_tracker_fits(&wt, &edge), 0);
+	}
 
 	/* The generic default starts at row 96 (2.1 ms of headroom) and sweeps
 	 * at 15.6 us/row, so it fits; slow the read down and it does not. */
