@@ -129,10 +129,13 @@ public:
 	virtual bool stop() = 0;
 
 	/* ADR-0004 arm gate: "frame `frame_seq` is complete in `bank`". The
-	 * driver either starts the frame now or queues it for FRAME_DONE.
+	 * driver either starts the frame now, queues it for FRAME_DONE, or
+	 * skips it when the completed frame is one ahead of the fabric.
+	 * `Skipped` is a positive ioctl return (the driver's +1): it did not
+	 * arm a frame, so the daemon must not count it as outstanding.
 	 * Unsupported means a pre-ADR-0004 driver (-ENOTTY): the daemon keeps
 	 * the legacy cadence and keeps raising STALE_RF. */
-	enum class ArmResult { Armed, Unsupported, Error };
+	enum class ArmResult { Armed, Skipped, Unsupported, Error };
 	virtual ArmResult arm(const struct us_arm &req, std::string *err) = 0;
 
 	/* True when pixels can be read for this frame sequence (both banks
@@ -362,7 +365,7 @@ private:
 	 * export decision. */
 	bool did_drain_before_export();
 
-	bool export_frame(const us_frame_info &fi);
+	bool export_frame(const us_frame_info &fi, bool armed);
 	bool handle_control(const struct us_disp_ctrl &in);
 	void install_rf_callback();
 	void log(const char *fmt, ...) const;
@@ -391,6 +394,13 @@ private:
 	/* RF completeness at the previous export, for the stale-DDR gate. */
 	uint64_t rf_complete_at_export_ = 0;
 	uint64_t stale_logs_ = 0;
+
+	/* ADR-0004: accepted ARMs whose fabric completion has not arrived yet.
+	 * One ARM buys exactly one fabric frame, so the count is the honest
+	 * freshness test under the gate: START buys the calibration frame, and
+	 * every completed RF frame buys the next one. A completion that finds
+	 * this zero was not armed and is the breach. */
+	uint64_t arms_outstanding_ = 0;
 
 	/* ADR-0004 arm gate state. `arm_gate_probed_` means the ioctl has been
 	 * tried once; `arm_gate_ok_` means it exists and is in use. `fatal_`

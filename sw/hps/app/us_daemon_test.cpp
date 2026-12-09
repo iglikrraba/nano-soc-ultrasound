@@ -245,6 +245,10 @@ public:
 		    req.write_bank != ((req.frame_seq + 1u) & 1u) ||
 		    req.bank == req.write_bank)
 			return ArmResult::Error;
+		if (skip_next_arm_) {
+			skip_next_arm_ = false;
+			return ArmResult::Skipped;
+		}
 		return ArmResult::Armed;
 	}
 
@@ -258,6 +262,7 @@ public:
 
 	void support_arm(bool on) { std::lock_guard<std::mutex> g(mu_); arm_supported_ = on; }
 	void fail_arm(bool on) { std::lock_guard<std::mutex> g(mu_); arm_error_ = on; }
+	void skip_next_arm(bool on) { std::lock_guard<std::mutex> g(mu_); skip_next_arm_ = on; }
 	size_t arm_calls() { std::lock_guard<std::mutex> g(mu_); return arms_.size(); }
 	bool arm_at(size_t i, struct us_arm *out)
 	{
@@ -332,6 +337,7 @@ public:
 	bool have_current_ = false;
 	bool arm_supported_ = false;
 	bool arm_error_ = false;
+	bool skip_next_arm_ = false;
 	std::vector<struct us_arm> arms_;
 
 private:
@@ -1821,6 +1827,212 @@ void test_arm_gate_one_arm_per_rf_frame(void)
 }
 
 /*
+ * ADR-0004 freshness is "an ARM bought this completion", not the legacy
+ * ingest-completion counter. START buys the calibration frame; a completion
+ * with no ARM behind it is the gate breach. This is the post-stop case the
+ * live daemon hit on 2026-12-09: a deferred ARM had already been counted by
+ * the previous export, so the old counter called the legitimately armed next
+ * frame stale.
+ */
+void test_arm_gate_stale_counts_arms(void)
+{
+	MockBeamformer bf;
+	std::string e;
+	std::vector<uint8_t> shared(US_CORE1_SHARED_SIZE, 0);
+	us::SharedTelemetry shm;
+	us::UdpRfReceiver rx;
+	us::FrameLink link;
+	us::FrameLink::Config lcfg;
+	std::atomic<int> rc(-99);
+	struct us_disp_ctrl ctrl;
+	struct us_disp_ctrl ack;
+	struct us_disp_frame_hdr h;
+	us_frame_info cur;
+	us_frame_info fi;
+	std::vector<uint8_t> pix(US_DISP_PIX_BYTES);
+
+	printf("== ADR-0004: stale is a completion with no ARM behind it\n");
+
+	bf.support_arm(true);
+	memset(&cur, 0, sizeof(cur));
+	cur.frame_seq = 10;
+	cur.n_pw = 1;
+	bf.set_current(cur);
+
+	CHECK(bf.open(&e));
+	shm.attach(shared.data(), shared.size());
+
+	lcfg.transport = us::FrameLink::Transport::Tcp;
+	lcfg.bind_addr = "127.0.0.1";
+	lcfg.port = 0;
+	CHECK(link.open(lcfg, &e));
+
+	us::UdpRfReceiver::Config rcfg;
+
+	rcfg.bind_addr = "127.0.0.1";
+	rcfg.port = 0;
+	rcfg.rcvbuf = us::kRcvbufFloor;
+	rcfg.realtime_priority = 0;
+	CHECK(rx.open(rcfg, &e));
+	rx.attach_arena(bf.rf_bank(0), bf.rf_bank(1));
+
+	us::Daemon::Config cfg = one_frame_cfg();
+
+	cfg.frames = 2;
+	us::Daemon daemon(cfg, bf, rx, shm, link);
+	std::thread runner([&] { rc = daemon.run(); });
+
+	int cli = connect_tcp(link.port());
+	CHECK(cli >= 0);
+
+	ctrl = make_control(31, 1);
+	CHECK(send_control_tcp(cli, ctrl, false));
+	CHECK(read_exact(cli, &ack, sizeof(ack)));
+	us_disp_ctrl_ntoh(&ack);
+	CHECK((ack.flags & US_DISP_ACK_ARM_GATE) != 0u);
+
+	/* START armed frame 10; its completion is the one outstanding ARM. */
+	memset(&fi, 0, sizeof(fi));
+	fi.frame_seq = 11;
+	fi.n_pw = 1;
+	fi.angle_mask = 1;
+	bf.fill_pixels(11, 0x31);
+	bf.signal_frame(fi);
+	CHECK(read_exact(cli, &h, sizeof(h)));
+	us_disp_frame_hdr_ntoh(&h);
+	CHECK_EQ(h.frame_seq, 11u);
+	CHECK((h.flags & US_DISP_FLAG_STALE_RF) == 0u);
+	CHECK(read_exact(cli, pix.data(), pix.size()));
+
+	/* No new RF and no ARM: the next completion must be stale. */
+	memset(&fi, 0, sizeof(fi));
+	fi.frame_seq = 12;
+	fi.n_pw = 1;
+	fi.angle_mask = 1;
+	bf.fill_pixels(12, 0x32);
+	bf.signal_frame(fi);
+	CHECK(read_exact(cli, &h, sizeof(h)));
+	us_disp_frame_hdr_ntoh(&h);
+	CHECK_EQ(h.frame_seq, 12u);
+	CHECK((h.flags & US_DISP_FLAG_STALE_RF) != 0u);
+	CHECK(read_exact(cli, pix.data(), pix.size()));
+
+	close(cli);
+	runner.join();
+	CHECK_EQ(rc.load(), 0);
+	CHECK_EQ(daemon.stats().frames_exported, 2u);
+	CHECK_EQ(daemon.stats().frames_stale, 1u);
+}
+
+/*
+ * A driver skip is not an ARM. The driver returns +1 when the completed
+ * frame is one ahead of the fabric, and the daemon must not count that as an
+ * outstanding frame: otherwise the following completion looks armed and a
+ * genuinely unarmed frame is exported without STALE_RF.
+ */
+void test_arm_gate_skipped_arm_is_not_outstanding(void)
+{
+	MockBeamformer bf;
+	std::string e;
+	std::vector<uint8_t> shared(US_CORE1_SHARED_SIZE, 0);
+	us::SharedTelemetry shm;
+	us::UdpRfReceiver rx;
+	us::FrameLink link;
+	us::FrameLink::Config lcfg;
+	std::atomic<int> rc(-99);
+	struct us_disp_ctrl ctrl;
+	struct us_disp_ctrl ack;
+	struct us_disp_frame_hdr h;
+	us_frame_info cur;
+	us_frame_info fi;
+	std::vector<uint8_t> pix(US_DISP_PIX_BYTES);
+
+	printf("== ADR-0004: a skipped ARM does not count as outstanding\n");
+
+	bf.support_arm(true);
+	memset(&cur, 0, sizeof(cur));
+	cur.frame_seq = 10;
+	cur.n_pw = 1;
+	bf.set_current(cur);
+
+	CHECK(bf.open(&e));
+	shm.attach(shared.data(), shared.size());
+
+	lcfg.transport = us::FrameLink::Transport::Tcp;
+	lcfg.bind_addr = "127.0.0.1";
+	lcfg.port = 0;
+	CHECK(link.open(lcfg, &e));
+
+	us::UdpRfReceiver::Config rcfg;
+
+	rcfg.bind_addr = "127.0.0.1";
+	rcfg.port = 0;
+	rcfg.rcvbuf = us::kRcvbufFloor;
+	rcfg.realtime_priority = 0;
+	CHECK(rx.open(rcfg, &e));
+	rx.attach_arena(bf.rf_bank(0), bf.rf_bank(1));
+
+	us::Daemon::Config cfg = one_frame_cfg();
+
+	cfg.frames = 2;
+	us::Daemon daemon(cfg, bf, rx, shm, link);
+	std::thread runner([&] { rc = daemon.run(); });
+
+	int cli = connect_tcp(link.port());
+	CHECK(cli >= 0);
+
+	ctrl = make_control(41, 1);
+	CHECK(send_control_tcp(cli, ctrl, false));
+	CHECK(read_exact(cli, &ack, sizeof(ack)));
+	us_disp_ctrl_ntoh(&ack);
+	CHECK((ack.flags & US_DISP_ACK_ARM_GATE) != 0u);
+
+	/* The next ARM (the first ingest completion) is skipped by parity. */
+	bf.skip_next_arm(true);
+	uint16_t local_port = 0;
+	int rf_sock = udp_client(&local_port);
+	CHECK(rf_sock >= 0);
+	send_rf_angle(rf_sock, rx.port(), 1, 1, 0);
+	kick_next_frame(rf_sock, rx.port(), 2);
+	CHECK(wait_for([&] { return rx.stats().frames_complete >= 1; }, 10000));
+	CHECK(wait_for([&] { return bf.arm_calls() >= 2; }, 10000));
+
+	/* START's ARM is still the only outstanding one: this completion is
+	 * armed and fresh. */
+	memset(&fi, 0, sizeof(fi));
+	fi.frame_seq = 11;
+	fi.n_pw = 1;
+	fi.angle_mask = 1;
+	bf.fill_pixels(11, 0x51);
+	bf.signal_frame(fi);
+	CHECK(read_exact(cli, &h, sizeof(h)));
+	us_disp_frame_hdr_ntoh(&h);
+	CHECK_EQ(h.frame_seq, 11u);
+	CHECK((h.flags & US_DISP_FLAG_STALE_RF) == 0u);
+	CHECK(read_exact(cli, pix.data(), pix.size()));
+
+	/* No ARM behind this one: the skipped ARM must not have leaked. */
+	memset(&fi, 0, sizeof(fi));
+	fi.frame_seq = 12;
+	fi.n_pw = 1;
+	fi.angle_mask = 1;
+	bf.fill_pixels(12, 0x52);
+	bf.signal_frame(fi);
+	CHECK(read_exact(cli, &h, sizeof(h)));
+	us_disp_frame_hdr_ntoh(&h);
+	CHECK_EQ(h.frame_seq, 12u);
+	CHECK((h.flags & US_DISP_FLAG_STALE_RF) != 0u);
+	CHECK(read_exact(cli, pix.data(), pix.size()));
+
+	close(cli);
+	runner.join();
+	CHECK_EQ(rc.load(), 0);
+	CHECK_EQ(daemon.stats().frames_exported, 2u);
+	CHECK_EQ(daemon.stats().frames_stale, 1u);
+	close(rf_sock);
+}
+
+/*
  * A parity disagreement is a sender bug, not a condition to arm through
  * (ADR-0004 §4): the daemon stops instead of falling back to the legacy
  * cadence, and it exports nothing after the refusal.
@@ -1891,6 +2103,8 @@ int main(void)
 	test_stale_rf_flag();
 	test_arm_gate_no_export_without_rf();
 	test_arm_gate_one_arm_per_rf_frame();
+	test_arm_gate_stale_counts_arms();
+	test_arm_gate_skipped_arm_is_not_outstanding();
 	test_arm_gate_refusal_is_fatal();
 
 	if (failures != 0) {

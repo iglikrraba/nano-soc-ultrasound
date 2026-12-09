@@ -382,14 +382,18 @@ Beamformer::ArmResult DevBeamformer::arm(const struct us_arm &req,
 					 std::string *err)
 {
 	struct us_arm copy = req;
+	int ret;
 
 	if (fd_ < 0) {
 		if (err)
 			*err = "ARM: device not open";
 		return ArmResult::Error;
 	}
-	if (ioctl(fd_, US_IOCTL_ARM, &copy) == 0)
+	ret = ioctl(fd_, US_IOCTL_ARM, &copy);
+	if (ret == 0)
 		return ArmResult::Armed;
+	if (ret > 0)
+		return ArmResult::Skipped;
 	if (errno == ENOTTY)
 		return ArmResult::Unsupported;
 	if (err)
@@ -1061,6 +1065,7 @@ void Daemon::gate_unsupported(const std::string &why)
 	arm_gate_probed_ = true;
 	arm_gate_ok_ = false;
 	stats_.arm_gate = false;
+	arms_outstanding_ = 0;
 	log("C3 unmitigated: arm ioctl absent (%s); keeping the legacy "
 	    "re-arm cadence and US_DISP_FLAG_STALE_RF\n", why.c_str());
 }
@@ -1101,11 +1106,24 @@ bool Daemon::arm_at_start()
 		arm_gate_ok_ = true;
 		stats_.arm_gate = true;
 		stats_.arms++;
+		/* START already armed this same frame: the driver's idempotent
+		 * retry does not start a second one, so do not count another
+		 * outstanding ARM here. */
 		log("ADR-0004 arm gate on: started with frame %u armed\n",
 		    fi.frame_seq);
 		return true;
 	case Beamformer::ArmResult::Unsupported:
 		gate_unsupported("ENOTTY");
+		return true;
+	case Beamformer::ArmResult::Skipped:
+		/* The driver's idle parity did not match the frame peek_frame
+		 * named. No frame is armed yet; the first ingest completion
+		 * with the right parity arms one. Do not count it. */
+		arm_gate_probed_ = true;
+		arm_gate_ok_ = true;
+		stats_.arm_gate = true;
+		arms_outstanding_ = 0;
+		log("ADR-0004 arm gate on: start frame skipped by parity\n");
 		return true;
 	case Beamformer::ArmResult::Error:
 		/* A fresh START always names FRAME_SEQ, so a refusal here is
@@ -1141,6 +1159,20 @@ void Daemon::arm_for_ingest(uint32_t frame_seq)
 			    "%u)\n", frame_seq);
 		}
 		stats_.arms++;
+		arms_outstanding_++;
+		break;
+	case Beamformer::ArmResult::Skipped:
+		/* The driver discarded this completed frame to realign
+		 * parity; it did not arm anything, so arms_outstanding_ must
+		 * not move. The next completion with the matching parity
+		 * will arm. */
+		if (!arm_gate_probed_) {
+			arm_gate_probed_ = true;
+			arm_gate_ok_ = true;
+			stats_.arm_gate = true;
+			log("ADR-0004 arm gate on (driver skipped frame %u by "
+			    "parity)\n", frame_seq);
+		}
 		break;
 	case Beamformer::ArmResult::Unsupported:
 		gate_unsupported("ENOTTY");
@@ -1284,7 +1316,7 @@ bool Daemon::handle_control(const struct us_disp_ctrl &in)
 	return true;
 }
 
-bool Daemon::export_frame(const us_frame_info &fi)
+bool Daemon::export_frame(const us_frame_info &fi, bool armed)
 {
 	const uint8_t *pix;
 	const uint8_t *snap;
@@ -1362,24 +1394,35 @@ bool Daemon::export_frame(const us_frame_info &fi)
 	 * dropped leaves the fabric re-beamforming the previous bank: valid
 	 * pixels, wrong acquisition. Label that on the wire. */
 	if (rf_.socket_fd() >= 0) {
-		const uint64_t rf_done = rf_.stats().frames_complete;
-
-		if (rf_done <= rf_complete_at_export_) {
-			stats_.frames_stale++;
-			h.flags |= US_DISP_FLAG_STALE_RF;
-			if (stale_logs_++ < 5u) {
-				if (arm_gate_ok_)
+		if (arm_gate_ok_) {
+			/* One accepted ARM buys one fabric completion, so a
+			 * completion with no ARM behind it is the gate breach.
+			 * This is not the legacy "no new ingest completion"
+			 * counter: under the gate a deferred ARM is issued
+			 * before the previous frame is exported, and the
+			 * counter would wrongly call that frame stale. */
+			if (!armed) {
+				stats_.frames_stale++;
+				h.flags |= US_DISP_FLAG_STALE_RF;
+				if (stale_logs_++ < 5u)
 					fprintf(stderr,
 						"us_daemon: C3 GATE BREACH: frame "
-						"%u exported with no new RF "
-						"completion\n", fi.frame_seq);
-				else
+						"%u completed without an ARM\n",
+						fi.frame_seq);
+			}
+		} else {
+			const uint64_t rf_done = rf_.stats().frames_complete;
+
+			if (rf_done <= rf_complete_at_export_) {
+				stats_.frames_stale++;
+				h.flags |= US_DISP_FLAG_STALE_RF;
+				if (stale_logs_++ < 5u)
 					log("frame %u exported on stale RF: no "
 					    "ingest completion since the previous "
 					    "export\n", fi.frame_seq);
+			} else {
+				rf_complete_at_export_ = rf_done;
 			}
-		} else {
-			rf_complete_at_export_ = rf_done;
 		}
 	}
 
@@ -1526,8 +1569,17 @@ int Daemon::run_once(int timeout_ms)
 		memset(&fi, 0, sizeof(fi));
 		if (bf_.get_frame(&fi, &e) && frame_seq_valid(fi.frame_seq) &&
 		    (!have_last_seq_ || fi.frame_seq != last_seq_)) {
+			bool armed = false;
+
 			have_last_seq_ = true;
 			last_seq_ = fi.frame_seq;
+			/* Consume the ARM that bought this completion before
+			 * deciding what to do with the frame: a calibration or
+			 * skipped frame still used its ARM. */
+			if (arm_gate_ok_ && arms_outstanding_ > 0) {
+				arms_outstanding_--;
+				armed = true;
+			}
 			/* C1: the fabric latched LOG_REF_PEAK = 0 when it started
 			 * this frame and has no in-frame fallback, so every pixel
 			 * is saturated and the frame is a calibration frame, not
@@ -1539,7 +1591,8 @@ int Daemon::run_once(int timeout_ms)
 				log("frame %u is the LOG_REF_PEAK=0 calibration "
 				    "frame; discarded\n",
 				    fi.frame_seq);
-			} else if (did_drain_before_export() && export_frame(fi)) {
+			} else if (did_drain_before_export() &&
+				   export_frame(fi, armed)) {
 				exported = true;
 			} else {
 				stats_.frames_skipped++;
@@ -1568,6 +1621,10 @@ int Daemon::run()
 			fprintf(stderr, "us_daemon: START failed: %s\n", e.c_str());
 			return 1;
 		}
+		/* START armed one frame (the calibration frame). arm_at_start()
+		 * below is the idempotent retry for that same frame, not a
+		 * second outstanding ARM. */
+		arms_outstanding_ = 1;
 		/* ADR-0004: arm the same frame again to switch the driver to
 		 * armed-on-demand before the calibration frame can complete.
 		 * From here the cadence is the ingest's: one compounded frame

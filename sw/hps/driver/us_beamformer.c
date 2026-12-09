@@ -50,6 +50,7 @@
 #include "us_beamformer_uapi.h"
 #include "us_csr_map.h"
 #include "us_angle_q21.h"
+#include "us_arm_decision.h"
 
 /* Re-arm the 1-frame-lagged log reference from the frame the fabric just
  * finished. Disable only to capture a single frame whose peak is unknown. */
@@ -128,7 +129,11 @@ struct us_bf {
 	bool arm_on_demand;
 	bool arm_pending;
 	bool have_last_arm;
+	bool start_retry_armed;
 	u32 pending_bank;
+	u32 pending_seq;
+	u32 start_retry_seq;
+	u32 start_retry_bank;
 	u32 last_arm_seq;
 	u32 last_arm_bank;
 	u64 arm_count;
@@ -323,6 +328,10 @@ static irqreturn_t us_bf_irq(int irq, void *data)
 	 * have drifted and arming through it would read a bank ingest is still
 	 * writing. Legacy mode (no ARM ever seen) keeps the old cadence. */
 	if (frame_done) {
+		/* The START calibration handshake expires with the first
+		 * completion; from here on only caller req.frame_seq values
+		 * are in the idempotency namespace. */
+		bf->start_retry_armed = false;
 		if (!bf->arm_on_demand) {
 			us_bf_arm_frame(bf);
 		} else if (bf->arm_pending) {
@@ -331,7 +340,7 @@ static irqreturn_t us_bf_irq(int irq, void *data)
 			bf->arm_pending = false;
 			if (bf->pending_bank == US_BANK_FROM_FRAME_SEQ(next)) {
 				bf->have_last_arm = true;
-				bf->last_arm_seq = next;
+				bf->last_arm_seq = bf->pending_seq;
 				bf->last_arm_bank = bf->pending_bank;
 				bf->arm_count++;
 				us_bf_arm_frame(bf);
@@ -662,90 +671,94 @@ static long us_bf_ioctl(struct file *filp, unsigned int cmd, unsigned long arg)
 		 * is at frame 40 stays safe, because only parity matters and
 		 * the driver skips the frame that does not match.
 		 *
-		 * Checks, all independent:
-		 *   bank == frame_seq & 1        (the caller's own parity)
-		 *   write_bank == (frame_seq+1)&1 and bank != write_bank
-		 *   idle:  bank == FRAME_SEQ & 1        -> arm FRAME_SEQ now
-		 *          otherwise                    -> skip (return 0)
-		 *   busy:  bank == (FRAME_SEQ+1) & 1    -> queue for FRAME_DONE
-		 *          bank == FRAME_SEQ & 1        -> the bank the fabric
-		 *                                         is reading now: the
-		 *                                         sender is a frame too
-		 *                                         fast -> -EINVAL
-		 *
+		 * The now/next/skip/torn decision lives in us_arm_decision.h
+		 * so the host test can exercise the collision without a board.
 		 * A skip is not an error: at the start of a stream the sender's
 		 * parity may be the opposite of the fabric's, and exactly one
 		 * completed frame is discarded before they lock. A refusal is an
 		 * error: it means the ingest overwrote the bank the fabric is
 		 * reading, which is the C3 torn-bank failure, and the daemon
-		 * stops rather than arm through it.
+		 * stops rather than arm through it. A skip returns +1, not 0,
+		 * so the daemon does not count an ARM that never happened.
 		 */
 		struct us_arm req;
+		struct us_arm_request areq;
+		struct us_arm_state ast;
 		unsigned long flags;
-		u32 seq;
-		u32 status;
-		bool idle;
+		enum us_arm_decision decision;
 
 		if (copy_from_user(&req, uarg, sizeof(req)))
 			return -EFAULT;
 		if (req.reserved != 0u)
 			return -EINVAL;
-		if (req.bank != (req.frame_seq & 1u))
-			return -EINVAL;
-		if (req.write_bank != ((req.frame_seq + 1u) & 1u) ||
-		    req.bank == req.write_bank)
-			return -EINVAL;
+
+		areq.frame_seq = req.frame_seq;
+		areq.bank = req.bank;
+		areq.write_bank = req.write_bank;
 
 		spin_lock_irqsave(&bf->lock, flags);
-		if (!bf->started) {
+		memset(&ast, 0, sizeof(ast));
+		ast.started = bf->started;
+		ast.idle = (us_bf_rd(bf, US_CSR_STATUS) & US_STATUS_IDLE) != 0u;
+		ast.have_last_arm = bf->have_last_arm;
+		ast.arm_pending = bf->arm_pending;
+		ast.start_retry_armed = bf->start_retry_armed;
+		ast.last_arm_seq = bf->last_arm_seq;
+		ast.last_arm_bank = bf->last_arm_bank;
+		ast.pending_seq = bf->pending_seq;
+		ast.pending_bank = bf->pending_bank;
+		ast.start_retry_seq = bf->start_retry_seq;
+		ast.start_retry_bank = bf->start_retry_bank;
+		ast.fabric_seq = us_bf_rd(bf, US_CSR_FRAME_SEQ);
+
+		decision = us_arm_decide(&areq, &ast);
+		if (decision == US_ARM_INVALID) {
 			spin_unlock_irqrestore(&bf->lock, flags);
 			return -EINVAL;
 		}
-		seq = us_bf_rd(bf, US_CSR_FRAME_SEQ);
-		status = us_bf_rd(bf, US_CSR_STATUS);
-		idle = (status & US_STATUS_IDLE) != 0u;
+		/* The first successful ARM request, including the START
+		 * calibration retry, switches the device to armed-on-demand.
+		 * A retry does not start a second frame, but it is still the
+		 * handshake that must turn FRAME_DONE re-arming off. */
 		bf->arm_on_demand = true;
-
-		if (idle) {
-			if (bf->arm_pending) {
-				/* A queued frame was never started because no
-				 * FRAME_DONE followed: drop it, the fabric is
-				 * idle and this call supersedes it. */
-				bf->arm_pending = false;
-			}
-			if (req.bank != US_BANK_FROM_FRAME_SEQ(seq)) {
-				/* The completed frame is the one *after*
-				 * FRAME_SEQ; leaving the fabric idle for one
-				 * more completion is what realigns parity. */
-				bf->arm_skipped++;
-				spin_unlock_irqrestore(&bf->lock, flags);
-				break;
-			}
-			if (bf->have_last_arm &&
-			    (bf->last_arm_seq & 0xFFFFu) == seq &&
-			    bf->last_arm_bank == req.bank) {
-				/* Retry of the frame already armed. */
-				spin_unlock_irqrestore(&bf->lock, flags);
-				break;
-			}
+		switch (decision) {
+		case US_ARM_START_RETRY:
+			/* One-time START calibration retry: it does not
+			 * start a second frame and it must not enter the
+			 * caller-sequence namespace. */
+			bf->start_retry_armed = false;
+			break;
+		case US_ARM_RETRY:
+			break;
+		case US_ARM_ARM_NOW:
+			/* An idle fabric cannot still be running the queued
+			 * frame; this call supersedes it. */
+			bf->arm_pending = false;
 			bf->have_last_arm = true;
-			bf->last_arm_seq = seq;
+			bf->last_arm_seq = req.frame_seq;
 			bf->last_arm_bank = req.bank;
 			bf->arm_count++;
 			us_bf_arm_frame(bf);
-		} else if (req.bank == US_BANK_FROM_FRAME_SEQ(seq + 1u)) {
+			break;
+		case US_ARM_SKIP:
+			bf->arm_skipped++;
+			spin_unlock_irqrestore(&bf->lock, flags);
+			return 1;
+		case US_ARM_QUEUE:
+			bf->pending_seq = req.frame_seq;
 			bf->pending_bank = req.bank;
 			bf->arm_pending = true;
 			bf->arm_deferred++;
-		} else {
-			/* The caller completed the bank the fabric is reading
-			 * right now: it has already been overwritten under the
-			 * fabric. Refuse; the daemon must stop. */
+			break;
+		case US_ARM_TORN:
+		default:
 			bf->arm_refused++;
-			spin_unlock_irqrestore(&bf->lock, flags);
 			dev_err_ratelimited(bf->dev,
-					    "ARM refused: bank %u is being read (frame %u, FRAME_SEQ %u)\n",
-					    req.bank, req.frame_seq, seq);
+					    "ARM refused: torn bank %u (frame %u, FRAME_SEQ %u, pending %u/%u)\n",
+					    req.bank, req.frame_seq,
+					    ast.fabric_seq, bf->arm_pending,
+					    bf->pending_bank);
+			spin_unlock_irqrestore(&bf->lock, flags);
 			return -EINVAL;
 		}
 		spin_unlock_irqrestore(&bf->lock, flags);
@@ -770,14 +783,21 @@ static long us_bf_ioctl(struct file *filp, unsigned int cmd, unsigned long arg)
 			bf->frame.frame_seq = us_bf_rd(bf, US_CSR_FRAME_SEQ);
 			bf->started = true;
 			bf->arm_pending = false;
-			bf->have_last_arm = true;
-			bf->last_arm_seq = bf->frame.frame_seq;
-			bf->last_arm_bank = US_BANK_FROM_FRAME_SEQ(bf->frame.frame_seq);
+			/* The calibration handshake is a one-time token, not a
+			 * caller sequence. `last_arm_seq` is reserved for the
+			 * sender's req.frame_seq so a sender that starts at 1
+			 * cannot alias it. */
+			bf->start_retry_armed = true;
+			bf->start_retry_seq = bf->frame.frame_seq;
+			bf->start_retry_bank =
+				US_BANK_FROM_FRAME_SEQ(bf->frame.frame_seq);
+			bf->have_last_arm = false;
 			us_bf_arm_frame(bf);
 		} else {
 			bf->started = false;
 			bf->arm_pending = false;
 			bf->have_last_arm = false;
+			bf->start_retry_armed = false;
 			us_bf_wr(bf, US_CSR_CONTROL, 0u);
 		}
 		spin_unlock_irqrestore(&bf->lock, flags);
@@ -982,11 +1002,14 @@ static int us_bf_probe(struct platform_device *pdev)
 	init_waitqueue_head(&bf->wait);
 	bf->n_pw = 1;
 	bf->arm_on_demand = arm_gate;
-	bf->frame.frame_seq = us_bf_rd(bf, US_CSR_FRAME_SEQ);
 
 	bf->csr = devm_platform_ioremap_resource(pdev, 0);
 	if (IS_ERR(bf->csr))
 		return PTR_ERR(bf->csr);
+
+	/* Cache the published frame only after the mapping exists: this is the
+	 * first CSR read in the probe. */
+	bf->frame.frame_seq = us_bf_rd(bf, US_CSR_FRAME_SEQ);
 
 	/* Major-version gate. The CSR map is frozen within a major version
 	 * (ADR-0003 1); a different major means the offsets this driver compiled

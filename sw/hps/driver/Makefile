@@ -24,6 +24,15 @@ all:
 
 clean:
 	$(MAKE) -C $(KDIR) M=$(PWD) ARCH=$(ARCH) CROSS_COMPILE=$(CROSS_COMPILE) clean
+	rm -f us_arm_decision_test
+
+# Host test for the pure ADR-0004 decision helper (no kernel headers, no board).
+CC ?= cc
+us_arm_decision_test: us_arm_decision_test.c us_arm_decision.h
+	$(CC) -std=c11 -Wall -Wextra -Werror -I. -o $@ $<
+
+check: us_arm_decision_test
+	./us_arm_decision_test
 
 CPP ?= cpp
 DTC ?= dtc
@@ -42,5 +51,5 @@ us_beamformer.dtbo: us_beamformer.dts
 	$(DTC) -@ -Wno-avoid_unnecessary_addr_size -I dts -O dtb -o $@ $@.tmp
 	@rm -f $@.tmp
 
-.PHONY: all clean dtbo
+.PHONY: all clean dtbo check
 endif
