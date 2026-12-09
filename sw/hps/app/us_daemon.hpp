@@ -47,9 +47,14 @@
 
 #include <sys/socket.h>
 
+#include <array>
+#include <atomic>
+#include <condition_variable>
 #include <cstddef>
 #include <cstdint>
+#include <mutex>
 #include <string>
+#include <thread>
 #include <vector>
 
 #include "core1_boot.h"		/* struct core1_shared: 'USBF' + halt_reason */
@@ -263,7 +268,8 @@ public:
 	{
 		if (transport_ == Transport::Udp)
 			return udp_fd_;
-		return client_fd_ >= 0 ? client_fd_ : listen_fd_;
+		int c = client_fd_.load();
+		return c >= 0 ? c : listen_fd_;
 	}
 	uint16_t port() const { return port_; }
 	bool tcp() const { return transport_ == Transport::Tcp; }
@@ -288,12 +294,20 @@ private:
 	bool write_all(const void *data, size_t len, std::string *err);
 	bool ensure_peer(std::string *err);
 
+	/* The loop thread writes control ACKs while the export worker writes a
+	 * 192 KiB frame on the same TCP stream. Without this lock an ACK can
+	 * land between the frame header and its payload. Held across a whole
+	 * record, so control waits for the record, never interleaves into it. */
+	std::mutex tcp_write_mu_;
+
 	Transport transport_ = Transport::Tcp;
 	int listen_fd_ = -1;
-	int client_fd_ = -1;
+	/* Written by the loop thread (accept/close) and read by the export
+	 * worker during a send, so the fd and the close flag are atomic. */
+	std::atomic<int> client_fd_ { -1 };
 	int udp_fd_ = -1;
 	uint16_t port_ = 0;
-	bool peer_closed_ = false;
+	std::atomic<bool> peer_closed_ { false };
 
 	/* TCP control framing: recv() can return any prefix of the 80-byte
 	 * packet, so keep a byte accumulator instead of assuming one read. */
@@ -323,7 +337,7 @@ public:
 	};
 
 	struct Stats {
-		uint64_t frames_exported = 0;
+		uint64_t frames_exported = 0;	/* accepted into the export mailbox */
 		uint64_t frames_skipped = 0;
 		uint64_t frames_calibration = 0;	/* C1: FRAME_SEQ == 1 */
 		uint64_t bytes_exported = 0;
@@ -337,6 +351,7 @@ public:
 		uint64_t rf_frames_complete = 0;	/* ingest liveness */
 		uint64_t rf_lag_warnings = 0;
 		uint64_t frames_stale = 0;	/* exported on stale DDR */
+		uint64_t frames_export_dropped = 0;	/* superseded before the send */
 		uint64_t arms = 0;		/* accepted US_IOCTL_ARM calls */
 		uint64_t frames_arm_refused = 0;	/* -EINVAL parity refusals */
 		bool arm_gate = false;		/* ADR-0004 gate active */
@@ -344,6 +359,10 @@ public:
 
 	Daemon(Config cfg, Beamformer &bf, UdpRfReceiver &rf, SharedTelemetry &shm,
 	       FrameLink &link);
+	~Daemon();
+
+	Daemon(const Daemon &) = delete;
+	Daemon &operator=(const Daemon &) = delete;
 
 	/* One pass: service the link, one RF batch, one frame if ready.
 	 * Returns 1 if a frame was exported, 0 otherwise, -1 on a fatal error. */
@@ -355,15 +374,24 @@ public:
 	const Stats &stats() const { return stats_; }
 	bool stop_requested() const;
 
+	/* Block until the export worker has sent (or dropped) every queued
+	 * frame, or the timeout expires. Used at shutdown and by the tests,
+	 * which otherwise race the worker for the last record. Returns true
+	 * when the worker is idle. */
+	bool flush_exports(int timeout_ms = 2000);
+
+	/* True while the export worker is inside a send. */
+	bool export_busy() const;
+
 	/* Exposed for the test: apply one control packet exactly as the wire
 	 * path does, returning the ACK packet (host byte order). */
 	bool apply_control(const struct us_disp_ctrl &in, struct us_disp_ctrl *ack);
 
 private:
-	/* Non-blocking RF drain before a 196 KiB export (see us_daemon.cpp).
+	/* Non-blocking RF liveness check before an export (see us_daemon.cpp).
 	 * Always returns true so it can sit in a condition without changing the
 	 * export decision. */
-	bool did_drain_before_export();
+	bool note_rf_lag();
 
 	bool export_frame(const us_frame_info &fi, bool armed);
 	bool handle_control(const struct us_disp_ctrl &in);
@@ -377,8 +405,7 @@ private:
 	 * daemon loop calls on the same thread - no locking needed for the
 	 * counters, and the driver owns the cross-context state. */
 	bool arm_at_start();
-	void arm_for_ingest(uint32_t frame_seq);
-	void gate_unsupported(const std::string &why);
+	void arm_for_ingest(uint32_t frame_seq);	void gate_unsupported(const std::string &why);
 	void gate_error(const std::string &why);
 
 	Config cfg_;
@@ -390,6 +417,16 @@ private:
 	Stats stats_{};
 	uint32_t last_seq_ = 0;
 	bool have_last_seq_ = false;
+
+	/* The RF callback fires once per completed frame. A duplicate or
+	 * re-delivered completion must not buy a second ARM: under the gate
+	 * the second one names the bank the fabric is already reading (TORN)
+	 * and would stop a clean stream teardown. */
+	uint32_t last_rf_arm_seq_ = 0;
+	bool have_last_rf_arm_ = false;
+	bool resync_skip_ = false;
+	bool resync_discard_ = false;
+	uint64_t rf_arm_duplicates_ = 0;
 
 	/* RF completeness at the previous export, for the stale-DDR gate. */
 	uint64_t rf_complete_at_export_ = 0;
@@ -410,9 +447,26 @@ private:
 	bool arm_gate_ok_ = false;
 	bool arm_fatal_ = false;
 
-	/* Reused cached snapshot of the completed pixel bank. Sized once in the
-	 * constructor, so the export path never allocates. */
-	std::vector<uint8_t> pix_snapshot_;
+	/* Decoupled export. The loop thread only copies the selected uncached
+	 * bank into the staging slot and returns; CRC and the blocking socket
+	 * write happen on `exp_thread_`. With two slots and the worker busy on
+	 * one, the next frame overwrites the unsent back-buffer (drop-oldest)
+	 * instead of stalling the loop, the RF drain or the ARM cadence. */
+	int queue_export(const struct us_disp_frame_hdr &hdr, const uint8_t *pix);
+	void export_worker();
+
+	std::array<std::vector<uint8_t>, 2> exp_snap_;
+	mutable std::mutex exp_mu_;
+	std::condition_variable exp_cv_;
+	std::thread exp_thread_;
+	bool exp_stop_ = false;
+	bool exp_staged_ = false;
+	int exp_staged_idx_ = -1;
+	int exp_send_idx_ = -1;
+	int exp_wr_ = 0;
+	struct us_disp_frame_hdr exp_hdr_ {};
+	std::atomic<uint64_t> exp_link_errors_ { 0 };
+	std::atomic<bool> exp_link_lost_ { false };
 
 	/* Display state mirrored from the last accepted control packet. */
 	uint32_t n_pw_ = 1;

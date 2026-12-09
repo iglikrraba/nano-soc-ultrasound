@@ -52,6 +52,7 @@
 #include <unistd.h>
 
 #include <cerrno>
+#include <chrono>
 #include <cstring>
 #include <utility>
 
@@ -649,9 +650,17 @@ FrameLink::~FrameLink()
 
 void FrameLink::close_client()
 {
+	/* The export worker may be mid-record on this fd. Taking the write
+	 * lock makes the close wait for the record to finish instead of
+	 * swapping the fd under it (which would splice payload onto a new
+	 * connection). Bounded by the accepted socket's 2 s SO_SNDTIMEO. */
+	std::lock_guard<std::mutex> g(tcp_write_mu_);
+
 	if (client_fd_ >= 0) {
-		::close(client_fd_);
-		client_fd_ = -1;
+		int fd = client_fd_.exchange(-1);
+
+		if (fd >= 0)
+			::close(fd);
 	}
 	ctrl_len_ = 0;
 }
@@ -901,6 +910,7 @@ bool FrameLink::send_ctrl(const struct us_disp_ctrl &ctrl, std::string *err)
 				*err = "no TCP client";
 			return false;
 		}
+		std::lock_guard<std::mutex> g(tcp_write_mu_);
 		return write_all(&wire, sizeof(wire), err);
 	}
 
@@ -947,6 +957,9 @@ bool FrameLink::send_frame(const struct us_disp_frame_hdr &hdr,
 				*err = "no TCP client";
 			return false;
 		}
+		/* Header and payload are one record: hold the write lock across
+		 * both so a control ACK cannot land between them. */
+		std::lock_guard<std::mutex> g(tcp_write_mu_);
 		if (!write_all(&wire, sizeof(wire), err))
 			return false;
 		return write_all(payload, len, err);
@@ -1020,10 +1033,27 @@ Daemon::Daemon(Config cfg, Beamformer &bf, UdpRfReceiver &rf,
 	       SharedTelemetry &shm, FrameLink &link)
 	: cfg_(cfg), bf_(bf), rf_(rf), shm_(shm), link_(link)
 {
-	/* Allocate the export snapshot once. The vector is never resized in the
-	 * frame path, so exporting cannot fault in pages while the fabric is
-	 * counting down the other bank's write. */
-	pix_snapshot_.resize(US_DISP_PIX_BYTES);
+	/* Two export slots, allocated once: one may be in the socket write
+	 * while the other is being staged. */
+	exp_snap_[0].resize(US_DISP_PIX_BYTES);
+	exp_snap_[1].resize(US_DISP_PIX_BYTES);
+	exp_thread_ = std::thread([this] { export_worker(); });
+}
+
+Daemon::~Daemon()
+{
+	/* One bounded chance to send a staged frame, then stop. A viewer that
+	 * stopped reading can still hold a blocking send, which the service's
+	 * TimeoutStopSec bounds; do not hang the destructor on a new frame. */
+	flush_exports(500);
+	{
+		std::lock_guard<std::mutex> g(exp_mu_);
+
+		exp_stop_ = true;
+	}
+	exp_cv_.notify_all();
+	if (exp_thread_.joinable())
+		exp_thread_.join();
 }
 
 void Daemon::log(const char *fmt, ...) const
@@ -1143,6 +1173,45 @@ void Daemon::arm_for_ingest(uint32_t frame_seq)
 		return;
 	if (arm_gate_probed_ && !arm_gate_ok_)
 		return;			/* legacy driver, already reported */
+
+	/* One completed RF frame buys exactly one ARM. A duplicate callback
+	 * (retried frame end, final datagram re-delivered during teardown)
+	 * would arm the bank the fabric is already reading and the driver
+	 * would refuse it as TORN, killing an otherwise clean stop. */
+	if (have_last_rf_arm_ && frame_seq == last_rf_arm_seq_) {
+		rf_arm_duplicates_++;
+		return;
+	}
+
+	/* A backwards jump is a sender restart (a new stream starts at seq
+	 * 1). The fabric may still be running the previous stream's last
+	 * armed frame, so arming the new seq through it would name the bank
+	 * being read and the driver would refuse it as TORN. STOP/START at a
+	 * clean boundary and drop this one completion; the next one realigns
+	 * through the driver's idle skip. */
+	if (have_last_rf_arm_ && frame_seq < last_rf_arm_seq_) {
+		std::string e;
+
+		if (bf_.stop() && bf_.start(&e)) {
+			arms_outstanding_ = 0;
+			have_last_rf_arm_ = false;
+			resync_skip_ = true;
+			resync_discard_ = true;
+			(void)arm_at_start();
+			log("RF stream restarted at frame %u: fabric re-armed\n",
+			    frame_seq);
+		}
+	}
+
+	if (resync_skip_) {
+		resync_skip_ = false;
+		last_rf_arm_seq_ = frame_seq;
+		have_last_rf_arm_ = true;
+		return;
+	}
+
+	last_rf_arm_seq_ = frame_seq;
+	have_last_rf_arm_ = true;
 
 	memset(&req, 0, sizeof(req));
 	req.frame_seq = frame_seq;
@@ -1316,14 +1385,110 @@ bool Daemon::handle_control(const struct us_disp_ctrl &in)
 	return true;
 }
 
+/*
+ * Copy the committed bank into the staging slot and hand the CRC + send to the
+ * export worker.
+ *
+ * Returns 0 when nothing was queued, 1 when the frame was staged without
+ * losing an older one, and 2 when it replaced a staged-but-unsent frame (the
+ * worker was busy, so the oldest frame is dropped rather than stalling the
+ * loop). The copy runs under exp_mu_ so the worker can never pick up a
+ * half-written slot; 192 KiB of cached memory is sub-millisecond.
+ */
+int Daemon::queue_export(const struct us_disp_frame_hdr &hdr, const uint8_t *pix)
+{
+	std::lock_guard<std::mutex> g(exp_mu_);
+
+	if (exp_stop_)
+		return 0;
+
+	int idx;
+
+	if (exp_send_idx_ >= 0)
+		idx = 1 - exp_send_idx_;
+	else if (exp_staged_)
+		idx = exp_staged_idx_;
+	else
+		idx = exp_wr_;
+
+	bool replaced = exp_staged_;
+
+	std::memcpy(exp_snap_[idx].data(), pix, US_DISP_PIX_BYTES);
+	exp_hdr_ = hdr;
+	exp_staged_idx_ = idx;
+	exp_staged_ = true;
+	exp_wr_ = 1 - idx;
+	exp_cv_.notify_one();
+	return replaced ? 2 : 1;
+}
+
+void Daemon::export_worker()
+{
+	for (;;) {
+		struct us_disp_frame_hdr hdr;
+		int idx;
+
+		{
+			std::unique_lock<std::mutex> lk(exp_mu_);
+
+			exp_cv_.wait(lk, [this] {
+				return exp_stop_ || exp_staged_;
+			});
+			if (exp_stop_)
+				return;
+			hdr = exp_hdr_;
+			idx = exp_staged_idx_;
+			exp_send_idx_ = idx;
+			exp_staged_ = false;
+		}
+
+		hdr.payload_crc32 =
+			us_disp_crc32(exp_snap_[idx].data(), US_DISP_PIX_BYTES);
+
+		std::string e;
+
+		if (!link_.send_frame(hdr, exp_snap_[idx].data(),
+				      US_DISP_PIX_BYTES, &e)) {
+			exp_link_errors_++;
+			/* Close on the loop thread: FrameLink is not otherwise
+			 * thread-safe, and the loop must not block behind a
+			 * stalled socket write. */
+			exp_link_lost_ = true;
+			log("frame send failed: %s\n", e.c_str());
+		}
+
+		{
+			std::lock_guard<std::mutex> g(exp_mu_);
+
+			exp_send_idx_ = -1;
+		}
+		exp_cv_.notify_all();
+	}
+}
+
+bool Daemon::flush_exports(int timeout_ms)
+{
+	std::unique_lock<std::mutex> lk(exp_mu_);
+
+	return exp_cv_.wait_for(lk, std::chrono::milliseconds(timeout_ms),
+				[this] {
+					return !exp_staged_ && exp_send_idx_ < 0;
+				});
+}
+
+bool Daemon::export_busy() const
+{
+	std::lock_guard<std::mutex> g(exp_mu_);
+
+	return exp_send_idx_ >= 0 || exp_staged_;
+}
+
 bool Daemon::export_frame(const us_frame_info &fi, bool armed)
 {
 	const uint8_t *pix;
-	const uint8_t *snap;
 	struct us_tracker_telemetry tel;
 	bool tel_valid;
 	struct us_disp_frame_hdr h;
-	std::string e;
 
 	if (!link_.can_send())
 		return false;
@@ -1338,16 +1503,6 @@ bool Daemon::export_frame(const us_frame_info &fi, bool armed)
 	pix = bf_.pixel_bank(fi.frame_seq);
 	if (pix == nullptr)
 		return false;
-
-	if (pix_snapshot_.size() != US_DISP_PIX_BYTES)
-		return false;
-
-	/* Snapshot the uncached bank once, immediately after selecting it.
-	 * Both the CRC and the socket write below read this cached copy, so the
-	 * header always describes the bytes that are actually sent even if the
-	 * fabric starts rewriting the bank while send() is still draining. */
-	std::memcpy(pix_snapshot_.data(), pix, US_DISP_PIX_BYTES);
-	snap = pix_snapshot_.data();
 
 	memset(&tel, 0, sizeof(tel));
 	tel_valid = shm_.read(&tel);
@@ -1384,7 +1539,10 @@ bool Daemon::export_frame(const us_frame_info &fi, bool armed)
 	h.telemetry_frame_seq = tel_valid ? tel.frame_seq : 0u;
 	h.scan_us = tel_valid ? tel.scan_us : 0u;
 	h.flags = us_disp_frame_status(&h, tel_valid ? 1 : 0);
-	h.payload_crc32 = us_disp_crc32(snap, US_DISP_PIX_BYTES);
+
+	/* The CRC covers the staged copy and is computed on the export worker,
+	 * together with the send: the loop thread's only payload cost is the
+	 * one 192 KiB copy into the staging slot. */
 
 	/* Stale-DDR gate, and with the arm gate it is a breach detector.
 	 * ADR-0004: a frame only runs after the daemon named a completed RF
@@ -1429,16 +1587,18 @@ bool Daemon::export_frame(const us_frame_info &fi, bool armed)
 	if (arm_gate_ok_)
 		h.flags |= US_DISP_FLAG_ARM_GATE;
 
-	if (!link_.send_frame(h, snap, US_DISP_PIX_BYTES, &e)) {
-		stats_.link_errors++;
-		log("frame send failed: %s\n", e.c_str());
-		link_.close_client();
+	int queued = queue_export(h, pix);
+
+	if (queued == 0) {
+		stats_.frames_export_dropped++;
 		return false;
 	}
+	if (queued == 2)
+		stats_.frames_export_dropped++;
 
 	stats_.frames_exported++;
 	stats_.bytes_exported += US_DISP_RECORD_BYTES;
-	log("frame %u exported (%u B, telemetry %s)\n", fi.frame_seq,
+	log("frame %u queued (%u B, telemetry %s)\n", fi.frame_seq,
 	    static_cast<unsigned>(US_DISP_RECORD_BYTES),
 	    tel_valid ? "valid" : "missing");
 	return true;
@@ -1450,14 +1610,13 @@ bool Daemon::export_frame(const us_frame_info &fi, bool armed)
  * frame's datagrams queue behind the export and overflow a clamped SO_RCVBUF.
  * Draining here is non-blocking and bounded.
  */
-bool Daemon::did_drain_before_export()
+bool Daemon::note_rf_lag()
 {
-	if (rf_.socket_fd() >= 0 && rf_.drain(kRfDrainBatches) < 0)
-		log("pre-export drain: %s\n", errno_text(errno));
-
 	/* Liveness: a sender that is ahead of the export is normal for one
 	 * frame (double buffering); being several frames ahead means the
-	 * export cannot keep up and frames are being overwritten. */
+	 * export cannot keep up and frames are being overwritten. There is no
+	 * pre-export drain any more: the loop only stages 192 KiB and returns,
+	 * so the regular per-iteration drain keeps the RF socket empty. */
 	if (rf_.stats().frames_complete > stats_.frames_exported + kRfLagWarn &&
 	    stats_.rf_lag_warnings++ < 10u)
 		log("RF ingest is %llu frames ahead of export (%llu exported): "
@@ -1482,6 +1641,14 @@ int Daemon::run_once(int timeout_ms)
 
 	if (arm_fatal_)
 		return -1;
+
+	/* Fold in the export worker's out-of-band results. The worker never
+	 * touches the socket state or the stats itself: a failed send sets a
+	 * flag and the loop applies the close, so the two threads never race
+	 * on FrameLink's fd bookkeeping. */
+	stats_.link_errors += exp_link_errors_.exchange(0);
+	if (exp_link_lost_.exchange(false))
+		link_.close_client();
 
 	link_ready = false;
 
@@ -1586,13 +1753,21 @@ int Daemon::run_once(int timeout_ms)
 			 * an image. The driver's auto_peak only latches a
 			 * non-zero FRAME_PEAK_ENV, so exactly this one frame is
 			 * affected. Drop it before it reaches the wire. */
-			if (frame_is_calibration(fi.frame_seq)) {
+			if (resync_discard_) {
+				/* The frame STOP/START just armed has no ARM
+				 * behind it in the new stream's accounting;
+				 * export it as fresh would be the one false
+				 * STALE_RF at every restart. Drop one. */
+				resync_discard_ = false;
+				stats_.frames_skipped++;
+				log("frame %u is the first after a stream restart; "
+				    "discarded\n", fi.frame_seq);
+			} else if (frame_is_calibration(fi.frame_seq)) {
 				stats_.frames_calibration++;
 				log("frame %u is the LOG_REF_PEAK=0 calibration "
 				    "frame; discarded\n",
 				    fi.frame_seq);
-			} else if (did_drain_before_export() &&
-				   export_frame(fi, armed)) {
+			} else if (note_rf_lag() && export_frame(fi, armed)) {
 				exported = true;
 			} else {
 				stats_.frames_skipped++;
@@ -1633,6 +1808,13 @@ int Daemon::run()
 			return 1;
 	}
 
+	/* Discard anything that arrived before START. A service restart during
+	 * an active stream leaves completed (or partial) RF frames queued in
+	 * the socket; replaying them after START would name banks the fabric
+	 * never armed for. Bounded so a flooded socket cannot spin here. */
+	for (int i = 0; i < 256 && rf_.drain(64) > 0; i++)
+		;
+
 	install_rf_callback();
 
 	while (!stop_requested()) {
@@ -1644,6 +1826,10 @@ int Daemon::run()
 		    stats_.frames_exported >= static_cast<uint64_t>(cfg_.frames))
 			break;
 	}
+
+	/* Let the worker finish the last staged frame before the Daemon (and
+	 * the FrameLink it borrows) go away. */
+	flush_exports(2000);
 
 	return stats_.frames_exported > 0 || cfg_.frames == 0 ? 0 : 1;
 }

@@ -66,12 +66,12 @@ MODULE_PARM_DESC(auto_peak,
  * the open, whether or not this parameter was set. `arm_gate=1` starts in
  * armed-on-demand mode: START still arms the calibration frame (index 0), and
  * every later frame needs an explicit ARM. A standalone driver test that just
- * wants frames can set arm_gate=0, which is the default.
+ * wants frames can set arm_gate=0.
  */
-static bool arm_gate;
+static bool arm_gate = true;
 module_param(arm_gate, bool, 0644);
 MODULE_PARM_DESC(arm_gate,
-		 "start in ADR-0004 armed-on-demand mode (default 0: legacy cadence until US_IOCTL_ARM is used)");
+		 "start in ADR-0004 armed-on-demand mode (default 1: the fabric runs only frames named by US_IOCTL_ARM)");
 
 #define US_DRV_NAME		"us_beamformer"
 #define US_N_PW_MIN		1u
@@ -328,10 +328,13 @@ static irqreturn_t us_bf_irq(int irq, void *data)
 	 * have drifted and arming through it would read a bank ingest is still
 	 * writing. Legacy mode (no ARM ever seen) keeps the old cadence. */
 	if (frame_done) {
-		/* The START calibration handshake expires with the first
-		 * completion; from here on only caller req.frame_seq values
-		 * are in the idempotency namespace. */
-		bf->start_retry_armed = false;
+		/* Do not expire the START token here. A stale or pending
+		 * FRAME_DONE edge from a previous run can arrive between
+		 * START and the daemon's immediate retry with FRAME_SEQ
+		 * unchanged; expiring on that edge made the retry look like
+		 * a torn bank. The token is consumed by the retry itself,
+		 * cleared by STOP, or retired when a caller frame is
+		 * accepted below. */
 		if (!bf->arm_on_demand) {
 			us_bf_arm_frame(bf);
 		} else if (bf->arm_pending) {
@@ -699,7 +702,26 @@ static long us_bf_ioctl(struct file *filp, unsigned int cmd, unsigned long arg)
 		spin_lock_irqsave(&bf->lock, flags);
 		memset(&ast, 0, sizeof(ast));
 		ast.started = bf->started;
-		ast.idle = (us_bf_rd(bf, US_CSR_STATUS) & US_STATUS_IDLE) != 0u;
+		/* STATUS.IDLE and FRAME_SEQ must describe the same fabric state.
+		 * A completion between the two reads would leave `idle` stale
+		 * (busy seen as idle) and the decision could ARM_NOW a frame
+		 * the ISR just queued, stepping the parity relationship. The
+		 * fabric increments FRAME_SEQ at every completion, so read it
+		 * on both sides and retry until the pair is consistent. */
+		{
+			u32 seq_before;
+			u32 status;
+			u32 seq_after;
+
+			do {
+				seq_before = us_bf_rd(bf, US_CSR_FRAME_SEQ);
+				status = us_bf_rd(bf, US_CSR_STATUS);
+				seq_after = us_bf_rd(bf, US_CSR_FRAME_SEQ);
+			} while (seq_before != seq_after);
+
+			ast.idle = (status & US_STATUS_IDLE) != 0u;
+			ast.fabric_seq = seq_before;
+		}
 		ast.have_last_arm = bf->have_last_arm;
 		ast.arm_pending = bf->arm_pending;
 		ast.start_retry_armed = bf->start_retry_armed;
@@ -709,7 +731,6 @@ static long us_bf_ioctl(struct file *filp, unsigned int cmd, unsigned long arg)
 		ast.pending_bank = bf->pending_bank;
 		ast.start_retry_seq = bf->start_retry_seq;
 		ast.start_retry_bank = bf->start_retry_bank;
-		ast.fabric_seq = us_bf_rd(bf, US_CSR_FRAME_SEQ);
 
 		decision = us_arm_decide(&areq, &ast);
 		if (decision == US_ARM_INVALID) {
@@ -732,7 +753,10 @@ static long us_bf_ioctl(struct file *filp, unsigned int cmd, unsigned long arg)
 			break;
 		case US_ARM_ARM_NOW:
 			/* An idle fabric cannot still be running the queued
-			 * frame; this call supersedes it. */
+			 * frame; this call supersedes it. A caller frame also
+			 * retires the START calibration token: from here on the
+			 * idempotency namespace is the caller's frame_seq. */
+			bf->start_retry_armed = false;
 			bf->arm_pending = false;
 			bf->have_last_arm = true;
 			bf->last_arm_seq = req.frame_seq;
@@ -745,6 +769,7 @@ static long us_bf_ioctl(struct file *filp, unsigned int cmd, unsigned long arg)
 			spin_unlock_irqrestore(&bf->lock, flags);
 			return 1;
 		case US_ARM_QUEUE:
+			bf->start_retry_armed = false;
 			bf->pending_seq = req.frame_seq;
 			bf->pending_bank = req.bank;
 			bf->arm_pending = true;
@@ -754,10 +779,11 @@ static long us_bf_ioctl(struct file *filp, unsigned int cmd, unsigned long arg)
 		default:
 			bf->arm_refused++;
 			dev_err_ratelimited(bf->dev,
-					    "ARM refused: torn bank %u (frame %u, FRAME_SEQ %u, pending %u/%u)\n",
+					    "ARM refused: torn bank %u (frame %u, FRAME_SEQ %u, pending %u/%u, last %u/%u/%u)\n",
 					    req.bank, req.frame_seq,
 					    ast.fabric_seq, bf->arm_pending,
-					    bf->pending_bank);
+					    bf->pending_bank, ast.have_last_arm,
+					    ast.last_arm_seq, ast.last_arm_bank);
 			spin_unlock_irqrestore(&bf->lock, flags);
 			return -EINVAL;
 		}

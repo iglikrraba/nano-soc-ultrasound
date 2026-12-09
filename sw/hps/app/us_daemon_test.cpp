@@ -2087,6 +2087,197 @@ void test_arm_gate_refusal_is_fatal(void)
 
 }  // namespace
 
+/*
+ * The export worker must never make the loop wait on TCP. With a client that
+ * stops reading, the socket fills; the loop keeps staging completed frames and
+ * overwrites the unsent back-buffer instead of stalling, draining RF or missing
+ * an ARM. This is the software half of the Release-First path: the 108.2 ms
+ * compounding cadence is not allowed to also pay a blocking 192 KiB write.
+ */
+void test_export_worker_drops_instead_of_blocking(void)
+{
+	MockBeamformer bf;
+	std::string e;
+	std::vector<uint8_t> shared(US_CORE1_SHARED_SIZE, 0);
+	us::SharedTelemetry shm;
+	us::UdpRfReceiver rx;
+	us::FrameLink link;
+	us::FrameLink::Config lcfg;
+
+	printf("== export worker: busy socket drops the back-buffer, never the loop\n");
+
+	CHECK(bf.open(&e));
+	shm.attach(shared.data(), shared.size());
+
+	lcfg.transport = us::FrameLink::Transport::Tcp;
+	lcfg.bind_addr = "127.0.0.1";
+	lcfg.port = 0;
+	CHECK(link.open(lcfg, &e));
+
+	/* A tiny send buffer is inherited by the accepted socket, so the very
+	 * first 192 KiB record blocks the worker instead of sitting in the
+	 * kernel. */
+	int small = 4096;
+	(void)setsockopt(link.fd(), SOL_SOCKET, SO_SNDBUF, &small, sizeof(small));
+
+	us::Daemon::Config cfg = one_frame_cfg();
+
+	cfg.frames = 0;
+	us::Daemon daemon(cfg, bf, rx, shm, link);
+
+	int cli = connect_tcp(link.port());
+	CHECK(cli >= 0);
+	(void)setsockopt(cli, SOL_SOCKET, SO_RCVBUF, &small, sizeof(small));
+
+	/* Enough frames that a busy worker must coexist with staged frames. */
+	const int kFrames = 8;
+
+	/* A slow reader keeps the worker in a send for ~240 ms per frame, so
+	 * the loop necessarily stages while the socket is busy. This is the
+	 * condition a real viewer on a slow link creates. */
+	std::atomic<bool> reader_stop(false);
+	std::thread reader([&] {
+		std::vector<uint8_t> b(4096);
+
+		while (!reader_stop.load()) {
+			ssize_t n = ::recv(cli, b.data(), b.size(), 0);
+
+			if (n <= 0)
+				break;
+			std::this_thread::sleep_for(std::chrono::milliseconds(5));
+		}
+	});
+
+	for (int k = 0; k < kFrames; k++) {
+		us_frame_info fi;
+		uint32_t seq = static_cast<uint32_t>(2 + 2 * k);
+
+		memset(&fi, 0, sizeof(fi));
+		fi.frame_seq = seq;
+		fi.n_pw = 1;
+		fi.angle_mask = 1;
+		bf.fill_pixels(seq, static_cast<uint8_t>(0x10 + k));
+		bf.signal_frame(fi);
+
+		/* The mock keeps only the last pending frame, so hand each one
+		 * to the loop before signalling the next. */
+		for (int i = 0; i < 200; i++) {
+			(void)daemon.run_once(5);
+			if (daemon.stats().frames_exported >=
+			    static_cast<uint64_t>(k + 1))
+				break;
+		}
+	}
+
+	CHECK(daemon.stats().frames_export_dropped >= 1);
+	/* The loop staged every completed frame; it did not block on the write. */
+	CHECK_EQ(daemon.stats().frames_exported,
+		 static_cast<uint64_t>(kFrames));
+	CHECK(daemon.export_busy());
+
+	/* Let the slow reader drain the worker, then stop it. */
+	CHECK(daemon.flush_exports(10000));
+	reader_stop = true;
+	(void)::shutdown(cli, SHUT_RDWR);
+	reader.join();
+	close(cli);
+}
+
+/*
+ * A service restart during an active stream leaves completed RF frames queued
+ * in the socket. They were never armed by this daemon, so they must be
+ * discarded before the callback exists; otherwise the first FRAME_DONE after
+ * START arms a bank the fabric is not reading (the torn-bank class ADR-0004
+ * exists to prevent).
+ */
+void test_startup_drain_discards_prestart_rf(void)
+{
+	MockBeamformer bf;
+	std::string e;
+	std::vector<uint8_t> shared(US_CORE1_SHARED_SIZE, 0);
+	us::SharedTelemetry shm;
+	us::UdpRfReceiver rx;
+	us::FrameLink link;
+	us::FrameLink::Config lcfg;
+	us::UdpRfReceiver::Config rcfg;
+	std::atomic<int> rc(-99);
+	struct us_disp_frame_hdr h;
+	us_frame_info cur;
+	us_frame_info fi;
+
+	printf("== startup drain discards RF completed before START\n");
+
+	bf.support_arm(true);
+	memset(&cur, 0, sizeof(cur));
+	cur.frame_seq = 0;
+	cur.n_pw = 1;
+	bf.set_current(cur);
+	CHECK(bf.open(&e));
+	shm.attach(shared.data(), shared.size());
+
+	lcfg.transport = us::FrameLink::Transport::Tcp;
+	lcfg.bind_addr = "127.0.0.1";
+	lcfg.port = 0;
+	CHECK(link.open(lcfg, &e));
+
+	rcfg.bind_addr = "127.0.0.1";
+	rcfg.port = 0;
+	rcfg.rcvbuf = us::kRcvbufFloor;
+	rcfg.realtime_priority = 0;
+	CHECK(rx.open(rcfg, &e));
+	rx.attach_arena(bf.rf_bank(0), bf.rf_bank(1));
+
+	uint16_t local_port = 0;
+	int rf_sock = udp_client(&local_port);
+	CHECK(rf_sock >= 0);
+
+	/* A whole frame is queued before the daemon exists. */
+	send_rf_angle(rf_sock, rx.port(), 1, 1, 0);
+	kick_next_frame(rf_sock, rx.port(), 2);
+	std::this_thread::sleep_for(std::chrono::milliseconds(20));
+
+	us::Daemon daemon(one_frame_cfg(), bf, rx, shm, link);
+	std::thread runner([&] { rc = daemon.run(); });
+
+	int cli = connect_tcp(link.port());
+	CHECK(cli >= 0);
+
+	/* arm_at_start (the idempotent retry on the START-armed frame) is the
+	 * only recorded arm: the stale completion was drained before the
+	 * callback was installed, so it never reached arm_for_ingest(). */
+	CHECK(wait_for([&] { return bf.arm_calls() >= 1; }, 5000));
+	std::this_thread::sleep_for(std::chrono::milliseconds(100));
+	CHECK_EQ(bf.arm_calls(), 1u);
+	CHECK_EQ(daemon.stats().frames_exported, 0u);
+
+	/* A fresh completion drives the normal cadence and the export. */
+	send_rf_angle(rf_sock, rx.port(), 2, 1, 0);
+	kick_next_frame(rf_sock, rx.port(), 3);
+	CHECK(wait_for([&] { return bf.arm_calls() >= 2; }, 5000));
+
+	memset(&fi, 0, sizeof(fi));
+	fi.frame_seq = 1;
+	fi.n_pw = 1;
+	fi.angle_mask = 1;
+	bf.signal_frame(fi);
+
+	memset(&fi, 0, sizeof(fi));
+	fi.frame_seq = 2;
+	fi.n_pw = 1;
+	fi.angle_mask = 1;
+	bf.fill_pixels(2, 0x33);
+	bf.signal_frame(fi);
+
+	CHECK(read_exact(cli, &h, sizeof(h)));
+	us_disp_frame_hdr_ntoh(&h);
+	CHECK_EQ(h.frame_seq, 2u);
+
+	runner.join();
+	CHECK_EQ(rc.load(), 0);
+	close(cli);
+	close(rf_sock);
+}
+
 int main(void)
 {
 	printf("us_daemon loopback test\n");
@@ -2106,6 +2297,8 @@ int main(void)
 	test_arm_gate_stale_counts_arms();
 	test_arm_gate_skipped_arm_is_not_outstanding();
 	test_arm_gate_refusal_is_fatal();
+	test_export_worker_drops_instead_of_blocking();
+	test_startup_drain_discards_prestart_rf();
 
 	if (failures != 0) {
 		printf("FAILED us_daemon: %d failure(s) in %d checks\n", failures,
