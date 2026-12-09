@@ -117,6 +117,7 @@ struct us_bf {
 	struct mutex ioctl_lock;
 
 	bool started;
+	bool stopping;		/* STOP in progress: do not re-arm on FRAME_DONE */
 	u32 n_pw;
 	u32 drops;
 
@@ -232,6 +233,34 @@ static void us_bf_arm_frame(struct us_bf *bf)
 	us_bf_wr(bf, US_CSR_CONTROL, ctrl);
 }
 
+/*
+ * STOP disables the frame engine through CONTROL, but the sequencer samples
+ * `enable` only in IDLE: a frame already running finishes. START likewise
+ * pulses `start`, which is ignored unless the sequencer is in IDLE. Wait for
+ * the in-flight frame to drain before returning from STOP, and before pulsing
+ * START, or the START pulse is lost and the fabric sits idle forever.
+ *
+ * Must be called outside bf->lock: the FRAME_DONE IRQ runs the handler that
+ * wakes this queue. Bounded so a dead fabric cannot wedge the ioctl with
+ * IRQs enabled for longer than the caller's patience.
+ */
+#define US_IDLE_TIMEOUT_MS 200u
+
+static int us_bf_wait_idle(struct us_bf *bf)
+{
+	long rc;
+
+	rc = wait_event_interruptible_timeout(
+		bf->wait,
+		(us_bf_rd(bf, US_CSR_STATUS) & US_STATUS_IDLE) != 0u,
+		msecs_to_jiffies(US_IDLE_TIMEOUT_MS));
+	if (rc < 0)
+		return rc;			/* -ERESTARTSYS */
+	if (rc == 0)
+		return -ETIMEDOUT;
+	return 0;
+}
+
 /* ------------------------------------------------------------------------- */
 /* Interrupt                                                                 */
 /* ------------------------------------------------------------------------- */
@@ -327,7 +356,7 @@ static irqreturn_t us_bf_irq(int irq, void *data)
 	 * the frame FRAME_SEQ now names - otherwise the sender and the fabric
 	 * have drifted and arming through it would read a bank ingest is still
 	 * writing. Legacy mode (no ARM ever seen) keeps the old cadence. */
-	if (frame_done) {
+	if (frame_done && !bf->stopping) {
 		/* Do not expire the START token here. A stale or pending
 		 * FRAME_DONE edge from a previous run can arrive between
 		 * START and the daemon's immediate retry with FRAME_SEQ
@@ -707,17 +736,26 @@ static long us_bf_ioctl(struct file *filp, unsigned int cmd, unsigned long arg)
 		 * (busy seen as idle) and the decision could ARM_NOW a frame
 		 * the ISR just queued, stepping the parity relationship. The
 		 * fabric increments FRAME_SEQ at every completion, so read it
-		 * on both sides and retry until the pair is consistent. */
+		 * on both sides and retry until the pair is consistent. Bounded:
+		 * this runs under spin_lock_irqsave, and a fabric that never
+		 * gives a stable pair must not spin forever with IRQs off. */
 		{
 			u32 seq_before;
-			u32 status;
+			u32 status = 0;
 			u32 seq_after;
+			int tries;
 
-			do {
+			for (tries = 0; tries < 8; tries++) {
 				seq_before = us_bf_rd(bf, US_CSR_FRAME_SEQ);
 				status = us_bf_rd(bf, US_CSR_STATUS);
 				seq_after = us_bf_rd(bf, US_CSR_FRAME_SEQ);
-			} while (seq_before != seq_after);
+				if (seq_before == seq_after)
+					break;
+			}
+			if (seq_before != seq_after) {
+				spin_unlock_irqrestore(&bf->lock, flags);
+				return -EBUSY;
+			}
 
 			ast.idle = (status & US_STATUS_IDLE) != 0u;
 			ast.fabric_seq = seq_before;
@@ -796,8 +834,20 @@ static long us_bf_ioctl(struct file *filp, unsigned int cmd, unsigned long arg)
 		unsigned long flags;
 
 		mutex_lock(&bf->ioctl_lock);
-		spin_lock_irqsave(&bf->lock, flags);
 		if (cmd == US_IOCTL_START) {
+			/* The sequencer samples `start` only in IDLE. A previous
+			 * STOP may have left a frame in flight (CONTROL=0 does not
+			 * abort it); wait for it to drain or the START pulse is
+			 * silently lost. Outside bf->lock, because the FRAME_DONE
+			 * IRQ must run to wake us. */
+			ret = us_bf_wait_idle(bf);
+			if (ret) {
+				mutex_unlock(&bf->ioctl_lock);
+				return ret;
+			}
+
+			spin_lock_irqsave(&bf->lock, flags);
+			bf->stopping = false;
 			/* Refresh the published sequence from the fabric: after a
 			 * module reload the cached value can be stale, and the
 			 * daemon uses GET_FRAME right after START to name the
@@ -819,14 +869,29 @@ static long us_bf_ioctl(struct file *filp, unsigned int cmd, unsigned long arg)
 				US_BANK_FROM_FRAME_SEQ(bf->frame.frame_seq);
 			bf->have_last_arm = false;
 			us_bf_arm_frame(bf);
+			spin_unlock_irqrestore(&bf->lock, flags);
 		} else {
+			spin_lock_irqsave(&bf->lock, flags);
+			bf->stopping = true;
 			bf->started = false;
 			bf->arm_pending = false;
 			bf->have_last_arm = false;
 			bf->start_retry_armed = false;
 			us_bf_wr(bf, US_CSR_CONTROL, 0u);
+			spin_unlock_irqrestore(&bf->lock, flags);
+
+			/* Let the frame already in flight finish before the
+			 * ioctl returns. The next START then sees IDLE and its
+			 * pulse is not lost. */
+			ret = us_bf_wait_idle(bf);
+			if (ret) {
+				mutex_unlock(&bf->ioctl_lock);
+				return ret;
+			}
+			spin_lock_irqsave(&bf->lock, flags);
+			bf->stopping = false;
+			spin_unlock_irqrestore(&bf->lock, flags);
 		}
-		spin_unlock_irqrestore(&bf->lock, flags);
 		mutex_unlock(&bf->ioctl_lock);
 		break;
 	}
@@ -851,8 +916,26 @@ static int us_bf_open(struct inode *inode, struct file *filp)
 
 static int us_bf_release(struct inode *inode, struct file *filp)
 {
+	struct us_bf *bf = filp->private_data;
+	unsigned long flags;
+
 	(void)inode;
-	(void)filp;
+	if (bf == NULL)
+		return 0;
+
+	/* A closing daemon must not leave an ARM queued for the next open.
+	 * Stop the engine and leave CONTROL safe; IRQ_ENABLE is deliberately
+	 * untouched so Core 1's bit 0 (and its level line) survives. */
+	mutex_lock(&bf->ioctl_lock);
+	spin_lock_irqsave(&bf->lock, flags);
+	bf->stopping = true;
+	bf->started = false;
+	bf->arm_pending = false;
+	bf->have_last_arm = false;
+	bf->start_retry_armed = false;
+	us_bf_wr(bf, US_CSR_CONTROL, 0u);
+	spin_unlock_irqrestore(&bf->lock, flags);
+	mutex_unlock(&bf->ioctl_lock);
 	return 0;
 }
 

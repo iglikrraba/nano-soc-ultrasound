@@ -116,6 +116,27 @@ int main(void)
 	CHECK(us_arm_decide(&(struct us_arm_request){0, 0, 1}, &st) ==
 	      US_ARM_INVALID);
 
+	/* 9. FRAME_SEQ wrap 0xFFFF -> 0. The next frame after 0xFFFF reads
+	 * bank 0, not bank 1; the decision must use the incremented value,
+	 * not a wider comparison that pins at 0x10000. */
+	st = base_state();
+	st.fabric_seq = 0xFFFFu;
+	st.idle = false;
+	st.have_last_arm = false;
+	CHECK(us_arm_decide(&(struct us_arm_request){1, 1, 0}, &st) ==
+	      US_ARM_TORN);	/* bank 1 is the bank being read */
+	CHECK(us_arm_decide(&(struct us_arm_request){2, 0, 1}, &st) ==
+	      US_ARM_QUEUE);	/* bank 0 is the next frame */
+	st.idle = true;
+	CHECK(us_arm_decide(&(struct us_arm_request){1, 1, 0}, &st) ==
+	      US_ARM_ARM_NOW);	/* current frame reads bank 1 */
+	CHECK(us_arm_decide(&(struct us_arm_request){2, 0, 1}, &st) ==
+	      US_ARM_SKIP);	/* opposite bank waits */
+	/* After the wrap the idle frame is seq 0 / bank 0. */
+	st.fabric_seq = 0;
+	CHECK(us_arm_decide(&(struct us_arm_request){2, 0, 1}, &st) ==
+	      US_ARM_ARM_NOW);
+
 	if (failures != 0) {
 		printf("FAIL us_arm_decision: %d failure(s) in %d checks\n",
 		       failures, checks);

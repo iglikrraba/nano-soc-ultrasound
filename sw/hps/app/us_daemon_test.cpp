@@ -22,6 +22,10 @@
  */
 #include "us_daemon.hpp"
 
+/* The strict mock below runs the driver's own ARM decision, so a restart
+ * test can observe a TORN refusal instead of a permissive "always Armed". */
+#include "us_arm_decision.h"
+
 #include <arpa/inet.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -212,12 +216,43 @@ public:
 	}
 	bool start(std::string *) override
 	{
+		std::lock_guard<std::mutex> g(mu_);
+
+		if (fail_start_)
+			return false;
 		started_ = true;
+		start_calls_++;
+		if (strict_) {
+			/* START arms the frame FRAME_SEQ names. The fabric may
+			 * still be running the previous stream's frame (STOP
+			 * does not reset the counter), so `busy` stays true
+			 * either way. */
+			strict_started_ = true;
+			strict_pending_ = false;
+			strict_have_last_ = false;
+			strict_start_retry_ = true;
+			strict_start_seq_ = fabric_seq_;
+			strict_start_bank_ = fabric_seq_ & 1u;
+			fabric_busy_ = true;
+		}
 		return true;
 	}
 	bool stop() override
 	{
+		std::lock_guard<std::mutex> g(mu_);
+
+		if (fail_stop_)
+			return false;
 		started_ = false;
+		stop_calls_++;
+		if (strict_) {
+			strict_started_ = false;
+			strict_pending_ = false;
+			strict_have_last_ = false;
+			strict_start_retry_ = false;
+			/* CONTROL=0 in the fabric does not reset FRAME_SEQ
+			 * and does not abort the frame already running. */
+		}
 		return true;
 	}
 
@@ -225,6 +260,12 @@ public:
 	{
 		std::lock_guard<std::mutex> g(mu_);
 
+		if (strict_) {
+			memset(fi, 0, sizeof(*fi));
+			fi->frame_seq = fabric_seq_;
+			fi->n_pw = 1;
+			return true;
+		}
 		if (!have_current_)
 			return false;
 		*fi = current_;
@@ -238,6 +279,8 @@ public:
 		arms_.push_back(req);
 		if (!arm_supported_)
 			return ArmResult::Unsupported;
+		if (strict_)
+			return strict_arm(req);
 		/* The driver owns the frame index and the now/next decision; the
 		 * only thing this seam can check is the caller's own parity and
 		 * an injected refusal. */
@@ -313,6 +356,95 @@ public:
 		set_pixels_ready(seq, true);
 	}
 
+	/* ----------------------------------------------------------------- */
+	/* Optional strict fabric model. It runs the driver's own
+	 * us_arm_decision.h, so a test sees QUEUE/SKIP/TORN exactly as the
+	 * kernel does, and it keeps FRAME_SEQ in step with completions.
+	 * Legacy tests leave it off and keep the permissive seam above.     */
+	/* ----------------------------------------------------------------- */
+	void strict_fabric(bool on)
+	{
+		std::lock_guard<std::mutex> g(mu_);
+		strict_ = on;
+	}
+
+	void init_strict_fabric(uint32_t seq, bool busy)
+	{
+		std::lock_guard<std::mutex> g(mu_);
+
+		fabric_seq_ = seq;
+		fabric_busy_ = busy;
+		strict_started_ = false;
+		strict_start_retry_ = false;
+		strict_pending_ = false;
+		strict_have_last_ = false;
+		strict_start_seq_ = strict_start_bank_ = 0;
+		strict_pending_seq_ = strict_pending_bank_ = 0;
+		strict_last_seq_ = strict_last_bank_ = 0;
+		torn_ = 0;
+	}
+
+	/* Deliver one FRAME_DONE: FRAME_SEQ advances, the pending ARM is
+	 * consumed if its bank is the one the new frame reads, and the pixel
+	 * bank of the completed frame is filled. */
+	void complete_frame(uint8_t seed)
+	{
+		us_frame_info fi;
+		uint32_t seq;
+
+		memset(&fi, 0, sizeof(fi));
+		{
+			std::lock_guard<std::mutex> g(mu_);
+
+			seq = strict_advance();
+			fi.frame_seq = seq;
+			fi.n_pw = 1;
+			fi.angle_mask = 1;
+		}
+		fill_pixels(seq, seed);
+		signal_frame(fi);
+	}
+
+	/* Advance FRAME_SEQ as if a completion fired but the daemon never saw
+	 * the event (a lost GET_FRAME / a wrap through seq 0). */
+	void lose_frame()
+	{
+		std::lock_guard<std::mutex> g(mu_);
+
+		(void)strict_advance();
+	}
+
+	bool fabric_busy()
+	{
+		std::lock_guard<std::mutex> g(mu_);
+		return fabric_busy_;
+	}
+	uint32_t torn_refusals()
+	{
+		std::lock_guard<std::mutex> g(mu_);
+		return torn_;
+	}
+	size_t start_calls()
+	{
+		std::lock_guard<std::mutex> g(mu_);
+		return start_calls_;
+	}
+	size_t stop_calls()
+	{
+		std::lock_guard<std::mutex> g(mu_);
+		return stop_calls_;
+	}
+	void fail_start(bool on)
+	{
+		std::lock_guard<std::mutex> g(mu_);
+		fail_start_ = on;
+	}
+	void fail_stop(bool on)
+	{
+		std::lock_guard<std::mutex> g(mu_);
+		fail_stop_ = on;
+	}
+
 	us_info info_{};
 	std::vector<uint8_t> rf_a_;
 	std::vector<uint8_t> rf_b_;
@@ -328,6 +460,10 @@ public:
 	size_t n_angles_ = 0;
 	std::array<int32_t, US_ANGLES_MAX> angles_{};
 	bool started_ = false;
+	size_t start_calls_ = 0;
+	size_t stop_calls_ = 0;
+	bool fail_start_ = false;
+	bool fail_stop_ = false;
 
 	/* ADR-0004 arm-gate model. By default the mock behaves like a
 	 * pre-ADR-0004 driver (ENOTTY) so every legacy test keeps the old
@@ -340,7 +476,97 @@ public:
 	bool skip_next_arm_ = false;
 	std::vector<struct us_arm> arms_;
 
+	/* Strict fabric model, off unless strict_fabric(true). */
+	bool strict_ = false;
+	uint32_t fabric_seq_ = 0;
+	bool fabric_busy_ = false;
+	bool strict_started_ = false;
+	bool strict_start_retry_ = false;
+	bool strict_pending_ = false;
+	bool strict_have_last_ = false;
+	uint32_t strict_start_seq_ = 0;
+	uint32_t strict_start_bank_ = 0;
+	uint32_t strict_pending_seq_ = 0;
+	uint32_t strict_pending_bank_ = 0;
+	uint32_t strict_last_seq_ = 0;
+	uint32_t strict_last_bank_ = 0;
+	uint32_t torn_ = 0;
+
 private:
+	/* Caller holds mu_. One FRAME_DONE: FRAME_SEQ advances and the queued
+	 * ARM runs if its bank is the one the new frame reads. */
+	uint32_t strict_advance()
+	{
+		uint32_t seq = ++fabric_seq_;
+
+		fabric_busy_ = false;
+		if (strict_pending_) {
+			strict_pending_ = false;
+			if (strict_pending_bank_ == (seq & 1u)) {
+				strict_have_last_ = true;
+				strict_last_seq_ = strict_pending_seq_;
+				strict_last_bank_ = strict_pending_bank_;
+				fabric_busy_ = true;
+			}
+		}
+		return seq;
+	}
+
+	/* Caller holds mu_. Mirrors the driver's ARM ioctl switch. */
+	Beamformer::ArmResult strict_arm(const struct us_arm &req)
+	{
+		struct us_arm_state st;
+		struct us_arm_request areq;
+
+		memset(&st, 0, sizeof(st));
+		st.started = strict_started_;
+		st.idle = !fabric_busy_;
+		st.have_last_arm = strict_have_last_;
+		st.arm_pending = strict_pending_;
+		st.start_retry_armed = strict_start_retry_;
+		st.last_arm_seq = strict_last_seq_;
+		st.last_arm_bank = strict_last_bank_;
+		st.pending_seq = strict_pending_seq_;
+		st.pending_bank = strict_pending_bank_;
+		st.start_retry_seq = strict_start_seq_;
+		st.start_retry_bank = strict_start_bank_;
+		st.fabric_seq = fabric_seq_;
+
+		areq.frame_seq = req.frame_seq;
+		areq.bank = req.bank;
+		areq.write_bank = req.write_bank;
+
+		switch (us_arm_decide(&areq, &st)) {
+		case US_ARM_START_RETRY:
+			strict_start_retry_ = false;
+			return ArmResult::Armed;
+		case US_ARM_RETRY:
+			return ArmResult::Armed;
+		case US_ARM_ARM_NOW:
+			strict_start_retry_ = false;
+			strict_pending_ = false;
+			strict_have_last_ = true;
+			strict_last_seq_ = req.frame_seq;
+			strict_last_bank_ = req.bank;
+			fabric_busy_ = true;
+			return ArmResult::Armed;
+		case US_ARM_SKIP:
+			return ArmResult::Skipped;
+		case US_ARM_QUEUE:
+			strict_start_retry_ = false;
+			strict_pending_ = true;
+			strict_pending_seq_ = req.frame_seq;
+			strict_pending_bank_ = req.bank;
+			return ArmResult::Armed;
+		case US_ARM_TORN:
+			torn_++;
+			return ArmResult::Error;
+		case US_ARM_INVALID:
+		default:
+			return ArmResult::Error;
+		}
+	}
+
 	int pipe_r_ = -1;
 	int pipe_w_ = -1;
 	us_frame_info pending_{};
@@ -519,6 +745,16 @@ bool read_exact(int fd, void *buf, size_t len)
 		got += static_cast<size_t>(n);
 	}
 	return true;
+}
+
+bool read_frame_record(int fd, struct us_disp_frame_hdr *h,
+		       std::vector<uint8_t> *pix)
+{
+	if (!read_exact(fd, h, sizeof(*h)))
+		return false;
+	us_disp_frame_hdr_ntoh(h);
+	pix->resize(US_DISP_PIX_BYTES);
+	return read_exact(fd, pix->data(), pix->size());
 }
 
 bool send_control_tcp(int fd, const struct us_disp_ctrl &c, bool split)
@@ -1498,6 +1734,71 @@ void test_udp_loopback(void)
 }
 
 /*
+ * The UDP peer is shared by the loop thread (control ACKs) and the export
+ * worker (frames). Hammer both from two threads: without the state lock the
+ * peer/fd can be swapped under a send. The datagrams are allowed to drop on
+ * the peer's small socket buffer; this is a thread-safety test, not a
+ * delivery test.
+ */
+void test_framelink_udp_concurrent(void)
+{
+	us::FrameLink link;
+	us::FrameLink::Config lcfg;
+	std::string e;
+	struct us_disp_frame_hdr h;
+	std::vector<uint8_t> pix(US_DISP_PIX_BYTES, 0x5a);
+	uint16_t peer_port = 0;
+	int peer = udp_client(&peer_port);
+
+	printf("== FrameLink UDP: concurrent frames and control ACKs\n");
+
+	CHECK(peer >= 0);
+	lcfg.transport = us::FrameLink::Transport::Udp;
+	lcfg.bind_addr = "127.0.0.1";
+	lcfg.port = 0;
+	lcfg.peer_addr = "127.0.0.1";
+	lcfg.peer_port = peer_port;
+	CHECK(link.open(lcfg, &e));
+	CHECK(link.can_send());
+
+	memset(&h, 0, sizeof(h));
+	h.magic = US_DISP_MAGIC;
+	h.version = US_DISP_VERSION;
+	h.hdr_len = US_DISP_HDR_LEN;
+	h.frame_seq = 1;
+	h.width = US_DISP_WIDTH;
+	h.height = US_DISP_HEIGHT;
+	h.payload_bytes = US_DISP_PIX_BYTES;
+	h.payload_crc32 = us_disp_crc32(pix.data(), pix.size());
+
+	std::atomic<int> errs(0);
+	std::atomic<bool> go(false);
+	std::thread frames([&] {
+		while (!go.load())
+			;
+		for (int i = 0; i < 8; i++)
+			if (!link.send_frame(h, pix.data(), pix.size(), &e))
+				errs++;
+	});
+	std::thread ctrls([&] {
+		while (!go.load())
+			;
+		for (int i = 0; i < 400; i++)
+			if (!link.send_ctrl(make_control((uint16_t)i, 1), &e))
+				errs++;
+	});
+
+	go = true;
+	frames.join();
+	ctrls.join();
+	CHECK_EQ(errs.load(), 0);
+	CHECK(link.can_send());
+	link.close();
+	CHECK(!link.can_send());
+	close(peer);
+}
+
+/*
  * STALE_RF: the wire flag that distinguishes "the fabric computed this frame
  * from the RF I just sent" from "the fabric recomputed the previous bank".
  *
@@ -2033,6 +2334,290 @@ void test_arm_gate_skipped_arm_is_not_outstanding(void)
 }
 
 /*
+ * A sender restart is a new stream at frame 1, backwards from the old
+ * sequence. The fabric may still be running the previous stream's last frame,
+ * so the daemon STOP/STARTs it instead of arming the new bank through it, and
+ * drops the stale frame START armed. The window that drops that frame must
+ * also suppress new ARMs for its duration: an ARM issued while the restart
+ * frame is still in flight is either a TORN refusal (the bank the driver will
+ * read next does not match) or is queued and then consumes its completion,
+ * leaving the new stream's first real frame to export with a false STALE_RF.
+ */
+void test_arm_gate_stream_restart(void)
+{
+	MockBeamformer bf;
+	std::string e;
+	std::vector<uint8_t> shared(US_CORE1_SHARED_SIZE, 0);
+	us::SharedTelemetry shm;
+	us::UdpRfReceiver rx;
+	us::FrameLink link;
+	us::FrameLink::Config lcfg;
+	std::atomic<int> rc(-99);
+	struct us_disp_ctrl ctrl;
+	struct us_disp_ctrl ack;
+	struct us_disp_frame_hdr h;
+	us_frame_info cur;
+	std::vector<uint8_t> pix;
+	uint16_t local_port = 0;
+
+	printf("== ADR-0004: a backwards frame_seq restarts the stream cleanly\n");
+
+	bf.support_arm(true);
+	bf.strict_fabric(true);
+	/* Idle fabric with four frames already behind it; START arms frame 4. */
+	bf.init_strict_fabric(4, false);
+	memset(&cur, 0, sizeof(cur));
+	cur.frame_seq = 4;
+	cur.n_pw = 1;
+	bf.set_current(cur);
+
+	CHECK(bf.open(&e));
+	shm.attach(shared.data(), shared.size());
+
+	lcfg.transport = us::FrameLink::Transport::Tcp;
+	lcfg.bind_addr = "127.0.0.1";
+	lcfg.port = 0;
+	CHECK(link.open(lcfg, &e));
+
+	us::UdpRfReceiver::Config rcfg;
+
+	rcfg.bind_addr = "127.0.0.1";
+	rcfg.port = 0;
+	rcfg.rcvbuf = us::kRcvbufFloor;
+	rcfg.realtime_priority = 0;
+	/* This test restarts from frame 3 to frame 1 with no idle gap; the
+	 * production default (1024) is for a real sender restart. */
+	rcfg.restart_backjump = 2;
+	CHECK(rx.open(rcfg, &e));
+	rx.attach_arena(bf.rf_bank(0), bf.rf_bank(1));
+
+	us::Daemon::Config cfg = one_frame_cfg();
+
+	cfg.frames = 0;
+	us::Daemon daemon(cfg, bf, rx, shm, link);
+	std::thread runner([&] { rc = daemon.run(); });
+
+	int cli = connect_tcp(link.port());
+	CHECK(cli >= 0);
+
+	ctrl = make_control(51, 1);
+	CHECK(send_control_tcp(cli, ctrl, false));
+	CHECK(read_exact(cli, &ack, sizeof(ack)));
+	us_disp_ctrl_ntoh(&ack);
+	CHECK((ack.flags & US_DISP_ACK_OK) != 0u);
+	CHECK((ack.flags & US_DISP_ACK_ARM_GATE) != 0u);
+
+	int rf_sock = udp_client(&local_port);
+	CHECK(rf_sock >= 0);
+
+	/* Old stream: frames 1..3, each followed by the fabric completion of
+	 * the frame START/the previous ARM started. Ends on FRAME_SEQ 7 (odd)
+	 * with the fabric busy on frame 3. */
+	for (uint32_t s = 1; s <= 3; s++) {
+		send_rf_angle(rf_sock, rx.port(), s, 1, 0);
+		CHECK(wait_for([&] { return rx.stats().frames_complete >= s; },
+			       10000));
+		/* START retry + one ARM per completed RF frame. */
+		CHECK(wait_for([&] { return bf.arm_calls() >= s + 1; }, 10000));
+		bf.complete_frame(static_cast<uint8_t>(0x20 + s));
+		CHECK(read_frame_record(cli, &h, &pix));
+		CHECK_EQ(h.frame_seq, 4u + s);
+		CHECK((h.flags & US_DISP_FLAG_STALE_RF) == 0u);
+	}
+	CHECK_EQ(daemon.stats().frames_exported, 3u);
+
+	/* New stream: frame 1 is backwards. The daemon STOP/STARTs and buys
+	 * the post-START frame one ARM (`arms_outstanding_ = 1`), exactly as
+	 * the initial START does. */
+	send_rf_angle(rf_sock, rx.port(), 1, 1, 0);
+	CHECK(wait_for([&] { return rx.stats().frames_complete >= 4; }, 10000));
+	CHECK(wait_for([&] { return bf.stop_calls() >= 1; }, 10000));
+	CHECK(wait_for([&] { return bf.start_calls() >= 2; }, 10000));
+	CHECK(wait_for([&] { return bf.arm_calls() >= 5; }, 10000));
+	CHECK_EQ(rx.stats().stream_restarts, 1u);
+
+	/* Frame 2 arrives while the post-START frame is still in flight. It
+	 * queues behind that frame and keeps its own ARM credit. */
+	send_rf_angle(rf_sock, rx.port(), 2, 1, 0);
+	CHECK(wait_for([&] { return rx.stats().frames_complete >= 5; }, 10000));
+	CHECK(wait_for([&] { return bf.arm_calls() >= 6; }, 10000));
+
+	/* A second early frame would land on the queued ARM and the driver
+	 * would refuse it as TORN. The daemon skips it instead. */
+	send_rf_angle(rf_sock, rx.port(), 3, 1, 0);
+	CHECK(wait_for([&] { return rx.stats().frames_complete >= 6; }, 10000));
+	CHECK_EQ(bf.arm_calls(), 6u);
+
+	/* The post-START frame completes first. It is stale and dropped, and
+	 * it consumes exactly the one credit START bought, leaving frame 2's
+	 * credit intact. */
+	bf.complete_frame(0x31);
+	CHECK(wait_for([&] { return daemon.stats().frames_skipped >= 1; },
+		       5000));
+	CHECK_EQ(daemon.stats().frames_exported, 3u);
+
+	/* Frame 2's completion is the first real frame of the new stream. It
+	 * must be fresh: pre-fix the stale drop consumed frame 2's credit and
+	 * this export carried a false STALE_RF. */
+	bf.complete_frame(0x32);
+	CHECK(read_frame_record(cli, &h, &pix));
+	CHECK_EQ(h.frame_seq, 9u);
+	CHECK((h.flags & US_DISP_FLAG_STALE_RF) == 0u);
+	CHECK_EQ(daemon.stats().frames_exported, 4u);
+	CHECK_EQ(daemon.stats().frames_stale, 0u);
+
+	/* Frame 4 aliases the last armed bank (frame 2); the fabric's next
+	 * bank is frame 3's, so the daemon skips it instead of TORN. */
+	send_rf_angle(rf_sock, rx.port(), 4, 1, 0);
+	CHECK(wait_for([&] { return rx.stats().frames_complete >= 7; }, 10000));
+	CHECK_EQ(bf.arm_calls(), 6u);
+
+	/* Second restart, with the boundary completion lost. The fabric
+	 * advances past the START frame without the daemon seeing it (the
+	 * wrap through FRAME_SEQ 0 does exactly this); the next completion
+	 * retires the START credit and, with frame 2's ARM behind it, still
+	 * exports fresh. */
+	send_rf_angle(rf_sock, rx.port(), 5, 1, 0);
+	CHECK(wait_for([&] { return rx.stats().frames_complete >= 8; }, 10000));
+	CHECK(wait_for([&] { return bf.arm_calls() >= 7; }, 10000));
+
+	send_rf_angle(rf_sock, rx.port(), 1, 1, 0);
+	CHECK(wait_for([&] { return rx.stats().frames_complete >= 9; }, 10000));
+	CHECK(wait_for([&] { return bf.stop_calls() >= 2; }, 10000));
+	CHECK(wait_for([&] { return bf.start_calls() >= 3; }, 10000));
+	CHECK(wait_for([&] { return bf.arm_calls() >= 8; }, 10000));
+
+	bf.lose_frame();	/* boundary FRAME_SEQ 10 never signalled */
+	send_rf_angle(rf_sock, rx.port(), 2, 1, 0);
+	CHECK(wait_for([&] { return rx.stats().frames_complete >= 10; }, 10000));
+	CHECK(wait_for([&] { return bf.arm_calls() >= 9; }, 10000));
+
+	bf.complete_frame(0x42);	/* FRAME_SEQ 11: boundary missed */
+	CHECK(wait_for([&] { return daemon.stats().frames_exported >= 5; },
+		       5000));
+	CHECK(read_frame_record(cli, &h, &pix));
+	CHECK_EQ(h.frame_seq, 11u);
+	CHECK((h.flags & US_DISP_FLAG_STALE_RF) == 0u);
+	CHECK_EQ(daemon.stats().frames_stale, 0u);
+
+	CHECK_EQ(bf.torn_refusals(), 0u);
+	CHECK_EQ(daemon.stats().frames_arm_refused, 0u);
+	CHECK(daemon.stats().arm_gate);
+
+	us::daemon_request_stop();
+	runner.join();
+	us::daemon_clear_stop();
+	CHECK_EQ(rc.load(), 0);
+	close(cli);
+	close(rf_sock);
+}
+
+/* Drive the old stream to FRAME_SEQ 7, then fail the restart's STOP or
+ * START. The daemon must call gate_error and stop; it must not fall through
+ * to ARM the backwards frame. */
+static void run_restart_failure(bool fail_start)
+{
+	MockBeamformer bf;
+	std::string e;
+	std::vector<uint8_t> shared(US_CORE1_SHARED_SIZE, 0);
+	us::SharedTelemetry shm;
+	us::UdpRfReceiver rx;
+	us::FrameLink link;
+	us::FrameLink::Config lcfg;
+	std::atomic<int> rc(-99);
+	struct us_disp_ctrl ctrl;
+	struct us_disp_ctrl ack;
+	struct us_disp_frame_hdr h;
+	us_frame_info cur;
+	std::vector<uint8_t> pix;
+	uint16_t local_port = 0;
+
+	bf.support_arm(true);
+	bf.strict_fabric(true);
+	bf.init_strict_fabric(4, false);
+	memset(&cur, 0, sizeof(cur));
+	cur.frame_seq = 4;
+	cur.n_pw = 1;
+	bf.set_current(cur);
+
+	CHECK(bf.open(&e));
+	shm.attach(shared.data(), shared.size());
+
+	lcfg.transport = us::FrameLink::Transport::Tcp;
+	lcfg.bind_addr = "127.0.0.1";
+	lcfg.port = 0;
+	CHECK(link.open(lcfg, &e));
+
+	us::UdpRfReceiver::Config rcfg;
+
+	rcfg.bind_addr = "127.0.0.1";
+	rcfg.port = 0;
+	rcfg.rcvbuf = us::kRcvbufFloor;
+	rcfg.realtime_priority = 0;
+	rcfg.restart_backjump = 2;
+	CHECK(rx.open(rcfg, &e));
+	rx.attach_arena(bf.rf_bank(0), bf.rf_bank(1));
+
+	us::Daemon::Config cfg = one_frame_cfg();
+
+	cfg.frames = 0;
+	us::Daemon daemon(cfg, bf, rx, shm, link);
+	std::thread runner([&] { rc = daemon.run(); });
+
+	int cli = connect_tcp(link.port());
+	CHECK(cli >= 0);
+
+	ctrl = make_control(52, 1);
+	CHECK(send_control_tcp(cli, ctrl, false));
+	CHECK(read_exact(cli, &ack, sizeof(ack)));
+	us_disp_ctrl_ntoh(&ack);
+	CHECK((ack.flags & US_DISP_ACK_OK) != 0u);
+
+	int rf_sock = udp_client(&local_port);
+	CHECK(rf_sock >= 0);
+
+	for (uint32_t s = 1; s <= 3; s++) {
+		send_rf_angle(rf_sock, rx.port(), s, 1, 0);
+		CHECK(wait_for([&] { return rx.stats().frames_complete >= s; },
+			       10000));
+		CHECK(wait_for([&] { return bf.arm_calls() >= s + 1; }, 10000));
+		bf.complete_frame(static_cast<uint8_t>(0x50 + s));
+		CHECK(read_frame_record(cli, &h, &pix));
+	}
+
+	size_t arms_before = bf.arm_calls();
+
+	if (fail_start)
+		bf.fail_start(true);
+	else
+		bf.fail_stop(true);
+
+	send_rf_angle(rf_sock, rx.port(), 1, 1, 0);
+	CHECK(wait_for([&] { return rx.stats().frames_complete >= 4; }, 10000));
+
+	bool stopped = wait_for([&] { return rc.load() != -99; }, 5000);
+
+	if (!stopped)
+		us::daemon_request_stop();
+	runner.join();
+	CHECK(stopped);
+	CHECK_EQ(rc.load(), 1);
+	CHECK_EQ(bf.arm_calls(), arms_before);
+	CHECK_EQ(daemon.stats().frames_arm_refused, 1u);
+	CHECK_EQ(daemon.stats().frames_exported, 3u);
+	us::daemon_clear_stop();
+	close(cli);
+	close(rf_sock);
+}
+
+void test_arm_gate_restart_failure_is_fatal(void)
+{
+	printf("== ADR-0004: a failed restart STOP/START stops the run\n");
+	run_restart_failure(false);
+	run_restart_failure(true);
+}
+
+/*
  * A parity disagreement is a sender bug, not a condition to arm through
  * (ADR-0004 §4): the daemon stops instead of falling back to the legacy
  * cadence, and it exports nothing after the refusal.
@@ -2291,11 +2876,14 @@ int main(void)
 	test_tcp_loopback();
 	test_multi_angle_npw3();
 	test_udp_loopback();
+	test_framelink_udp_concurrent();
 	test_stale_rf_flag();
 	test_arm_gate_no_export_without_rf();
 	test_arm_gate_one_arm_per_rf_frame();
 	test_arm_gate_stale_counts_arms();
 	test_arm_gate_skipped_arm_is_not_outstanding();
+	test_arm_gate_stream_restart();
+	test_arm_gate_restart_failure_is_fatal();
 	test_arm_gate_refusal_is_fatal();
 	test_export_worker_drops_instead_of_blocking();
 	test_startup_drain_discards_prestart_rf();

@@ -672,9 +672,16 @@ void FrameLink::close()
 		::close(listen_fd_);
 		listen_fd_ = -1;
 	}
-	if (udp_fd_ >= 0) {
-		::close(udp_fd_);
-		udp_fd_ = -1;
+	{
+		std::lock_guard<std::mutex> g(udp_mu_);
+
+		if (udp_fd_ >= 0) {
+			::close(udp_fd_);
+			udp_fd_ = -1;
+		}
+		have_peer_ = false;
+		peer_len_ = 0;
+		memset(&peer_, 0, sizeof(peer_));
 	}
 }
 
@@ -686,7 +693,6 @@ bool FrameLink::open(const Config &cfg, std::string *err)
 	close();
 	transport_ = cfg.transport;
 	peer_closed_ = false;
-	have_peer_ = cfg.peer_port != 0 && !cfg.peer_addr.empty();
 
 	memset(&sa, 0, sizeof(sa));
 	sa.sin_family = AF_INET;
@@ -722,6 +728,10 @@ bool FrameLink::open(const Config &cfg, std::string *err)
 			return false;
 		}
 	} else {
+		bool want_peer = cfg.peer_port != 0 && !cfg.peer_addr.empty();
+		struct sockaddr_in peer;
+
+		memset(&peer, 0, sizeof(peer));
 		udp_fd_ = ::socket(AF_INET, SOCK_DGRAM | SOCK_CLOEXEC, 0);
 		if (udp_fd_ < 0) {
 			if (err)
@@ -739,10 +749,7 @@ bool FrameLink::open(const Config &cfg, std::string *err)
 			close();
 			return false;
 		}
-		if (have_peer_) {
-			struct sockaddr_in peer;
-
-			memset(&peer, 0, sizeof(peer));
+		if (want_peer) {
 			peer.sin_family = AF_INET;
 			peer.sin_port = htons(cfg.peer_port);
 			if (inet_pton(AF_INET, cfg.peer_addr.c_str(),
@@ -753,8 +760,15 @@ bool FrameLink::open(const Config &cfg, std::string *err)
 				close();
 				return false;
 			}
-			memcpy(&peer_, &peer, sizeof(peer));
-			peer_len_ = sizeof(peer);
+		}
+		{
+			std::lock_guard<std::mutex> g(udp_mu_);
+
+			have_peer_ = want_peer;
+			if (want_peer) {
+				memcpy(&peer_, &peer, sizeof(peer));
+				peer_len_ = sizeof(peer);
+			}
 		}
 	}
 
@@ -770,6 +784,7 @@ bool FrameLink::can_send() const
 {
 	if (transport_ == Transport::Tcp)
 		return client_fd_ >= 0;
+	std::lock_guard<std::mutex> g(udp_mu_);
 	return udp_fd_ >= 0 && have_peer_;
 }
 
@@ -838,6 +853,8 @@ int FrameLink::recv_ctrl(struct us_disp_ctrl *out, std::string *err)
 		socklen_t from_len = sizeof(from);
 		ssize_t n;
 
+		std::lock_guard<std::mutex> g(udp_mu_);
+
 		if (udp_fd_ < 0)
 			return -1;
 		n = ::recvfrom(udp_fd_, buf, sizeof(buf), MSG_DONTWAIT,
@@ -905,34 +922,30 @@ bool FrameLink::send_ctrl(const struct us_disp_ctrl &ctrl, std::string *err)
 	us_disp_ctrl_hton(&wire);
 
 	if (transport_ == Transport::Tcp) {
+		std::lock_guard<std::mutex> g(tcp_write_mu_);
+
+		/* Re-check under the lock: close_client() takes the same lock
+		 * and may have swapped the fd after the fast check above. */
 		if (client_fd_ < 0) {
 			if (err)
 				*err = "no TCP client";
 			return false;
 		}
-		std::lock_guard<std::mutex> g(tcp_write_mu_);
 		return write_all(&wire, sizeof(wire), err);
 	}
 
-	if (!ensure_peer(err))
+	std::lock_guard<std::mutex> g(udp_mu_);
+
+	if (udp_fd_ < 0 || !have_peer_) {
+		if (err)
+			*err = "no UDP peer yet (send a control datagram first)";
 		return false;
+	}
 	if (::sendto(udp_fd_, &wire, sizeof(wire), 0,
 		     reinterpret_cast<sockaddr *>(&peer_), peer_len_) !=
 	    static_cast<ssize_t>(sizeof(wire))) {
 		if (err)
 			*err = "sendto control: " + std::string(errno_text(errno));
-		return false;
-	}
-	return true;
-}
-
-bool FrameLink::ensure_peer(std::string *err)
-{
-	if (transport_ == Transport::Tcp)
-		return client_fd_ >= 0;
-	if (!have_peer_) {
-		if (err)
-			*err = "no UDP peer yet (send a control datagram first)";
 		return false;
 	}
 	return true;
@@ -952,6 +965,10 @@ bool FrameLink::send_frame(const struct us_disp_frame_hdr &hdr,
 	us_disp_frame_hdr_hton(&wire);
 
 	if (transport_ == Transport::Tcp) {
+		std::lock_guard<std::mutex> g(tcp_write_mu_);
+
+		/* Re-check under the lock: close_client() takes the same lock
+		 * and may have swapped the fd after the fast check above. */
 		if (client_fd_ < 0) {
 			if (err)
 				*err = "no TCP client";
@@ -959,14 +976,21 @@ bool FrameLink::send_frame(const struct us_disp_frame_hdr &hdr,
 		}
 		/* Header and payload are one record: hold the write lock across
 		 * both so a control ACK cannot land between them. */
-		std::lock_guard<std::mutex> g(tcp_write_mu_);
 		if (!write_all(&wire, sizeof(wire), err))
 			return false;
 		return write_all(payload, len, err);
 	}
 
-	if (!ensure_peer(err))
+	/* The chunk loop must not race close(): hold the UDP state lock for
+	 * the whole record, so udp_fd_ and the peer cannot be swapped under a
+	 * sendto. */
+	std::lock_guard<std::mutex> g(udp_mu_);
+
+	if (udp_fd_ < 0 || !have_peer_) {
+		if (err)
+			*err = "no UDP peer yet (send a control datagram first)";
 		return false;
+	}
 
 	/* Split the record into MTU-sized datagrams. The chunk header is part
 	 * of the record addressing: byte_offset is relative to the complete
@@ -1108,6 +1132,13 @@ void Daemon::gate_error(const std::string &why)
 		"stopping (ADR-0004)\n", why.c_str());
 }
 
+/* FRAME_SEQ is a 16-bit fabric counter. Compare a two-frame restart window
+ * with serial-number arithmetic so a wrap does not leave the window open. */
+static int seq_delta16(uint32_t a, uint32_t b)
+{
+	return static_cast<int16_t>(static_cast<uint16_t>(a - b));
+}
+
 /*
  * Enable the gate before the first frame can complete. START has just armed
  * the calibration frame (index FRAME_SEQ); arming the same frame again is
@@ -1123,6 +1154,18 @@ bool Daemon::arm_at_start()
 	if (!bf_.peek_frame(&fi, &e)) {
 		log("arm gate: GET_FRAME failed: %s\n", e.c_str());
 		return true;		/* legacy path, retried per ingest */
+	}
+
+	/* A stream restart is dropping completions until the frame this START
+	 * armed is done. FRAME_SEQ is a completed-frame count, so that frame
+	 * completes at FRAME_SEQ + 1; a completion still pending from before
+	 * STOP names FRAME_SEQ and is dropped first. START does not reset the
+	 * counter: seq_cnt clears only on rst_n (cpcw_sequencer.vhd) and the
+	 * driver re-reads US_CSR_FRAME_SEQ in US_IOCTL_START. */
+	if (resync_seq_pending_) {
+		resync_until_seq_ = fi.frame_seq + 1u;
+		have_resync_until_ = true;
+		resync_seq_pending_ = false;
 	}
 
 	memset(&req, 0, sizeof(req));
@@ -1186,27 +1229,72 @@ void Daemon::arm_for_ingest(uint32_t frame_seq)
 	/* A backwards jump is a sender restart (a new stream starts at seq
 	 * 1). The fabric may still be running the previous stream's last
 	 * armed frame, so arming the new seq through it would name the bank
-	 * being read and the driver would refuse it as TORN. STOP/START at a
-	 * clean boundary and drop this one completion; the next one realigns
-	 * through the driver's idle skip. */
-	if (have_last_rf_arm_ && frame_seq < last_rf_arm_seq_) {
+	 * being read and the driver would refuse it as TORN. STOP (which now
+	 * waits for the in-flight frame to drain) then START at a clean
+	 * boundary, and buy the post-START frame one ARM exactly as the
+	 * initial START does. The stale completion(s) are dropped later; an
+	 * early s+1 ARM queued behind the post-START frame keeps its own
+	 * credit. A re-delivered frame inside an open window is not a second
+	 * restart. */
+	if (!resync_discard_ && have_last_rf_arm_ &&
+	    frame_seq < last_rf_arm_seq_) {
 		std::string e;
 
-		if (bf_.stop() && bf_.start(&e)) {
-			arms_outstanding_ = 0;
-			have_last_rf_arm_ = false;
-			resync_skip_ = true;
-			resync_discard_ = true;
-			(void)arm_at_start();
-			log("RF stream restarted at frame %u: fabric re-armed\n",
-			    frame_seq);
+		if (!bf_.stop()) {
+			gate_error("restart STOP failed");
+			return;
 		}
-	}
-
-	if (resync_skip_) {
-		resync_skip_ = false;
+		if (!bf_.start(&e)) {
+			gate_error("restart START failed: " + e);
+			return;
+		}
+		arms_outstanding_ = 1;
+		have_last_rf_arm_ = false;
+		have_last_armed_ = false;
+		resync_discard_ = true;
+		resync_seq_pending_ = true;
+		bool ok = arm_at_start();
+		resync_seq_pending_ = false;
+		if (!ok || arm_fatal_)
+			return;
+		if (!have_resync_until_) {
+			gate_error("restart GET_FRAME failed");
+			return;
+		}
+		log("RF stream restarted at frame %u: fabric re-armed at "
+		    "FRAME_SEQ %u\n", frame_seq, resync_until_seq_ - 1u);
+		/* The triggering frame is the one whose completion STOP/START
+		 * invalidated; it does not buy an ARM. The next completed RF
+		 * frame may queue behind the post-START frame. */
 		last_rf_arm_seq_ = frame_seq;
 		have_last_rf_arm_ = true;
+		return;
+	}
+
+	/* The driver has one pending-ARM slot. If the fabric is already
+	 * running one frame and an ARM is queued behind it, a second ARM would
+	 * be refused as TORN (the ingest has overwritten the queued bank).
+	 * Skip this completed frame instead; the next RF frame after a
+	 * completion buys again. This also covers the restart window's one
+	 * early follower. */
+	if (arm_gate_ok_ && arms_outstanding_ > 1) {
+		last_rf_arm_seq_ = frame_seq;
+		have_last_rf_arm_ = true;
+		stats_.frames_skipped++;
+		log("frame %u skipped: one ARM already queued\n", frame_seq);
+		return;
+	}
+
+	/* The last accepted ARM names the bank the fabric is reading (or has
+	 * just finished). A completed frame with the same bank is two frames
+	 * ahead because the intermediate frame was skipped; the driver would
+	 * refuse it as TORN. Skip until the parity flips back. */
+	if (arm_gate_ok_ && have_last_armed_ &&
+	    ((frame_seq ^ last_armed_seq_) & 1u) == 0u) {
+		last_rf_arm_seq_ = frame_seq;
+		have_last_rf_arm_ = true;
+		stats_.frames_skipped++;
+		log("frame %u skipped: same bank as the last ARM\n", frame_seq);
 		return;
 	}
 
@@ -1229,6 +1317,8 @@ void Daemon::arm_for_ingest(uint32_t frame_seq)
 		}
 		stats_.arms++;
 		arms_outstanding_++;
+		last_armed_seq_ = frame_seq;
+		have_last_armed_ = true;
 		break;
 	case Beamformer::ArmResult::Skipped:
 		/* The driver discarded this completed frame to realign
@@ -1737,40 +1827,93 @@ int Daemon::run_once(int timeout_ms)
 		if (bf_.get_frame(&fi, &e) && frame_seq_valid(fi.frame_seq) &&
 		    (!have_last_seq_ || fi.frame_seq != last_seq_)) {
 			bool armed = false;
+			bool resync = false;
 
 			have_last_seq_ = true;
 			last_seq_ = fi.frame_seq;
-			/* Consume the ARM that bought this completion before
-			 * deciding what to do with the frame: a calibration or
-			 * skipped frame still used its ARM. */
-			if (arm_gate_ok_ && arms_outstanding_ > 0) {
-				arms_outstanding_--;
-				armed = true;
-			}
-			/* C1: the fabric latched LOG_REF_PEAK = 0 when it started
-			 * this frame and has no in-frame fallback, so every pixel
-			 * is saturated and the frame is a calibration frame, not
-			 * an image. The driver's auto_peak only latches a
-			 * non-zero FRAME_PEAK_ENV, so exactly this one frame is
-			 * affected. Drop it before it reaches the wire. */
+
 			if (resync_discard_) {
-				/* The frame STOP/START just armed has no ARM
-				 * behind it in the new stream's accounting;
-				 * export it as fresh would be the one false
-				 * STALE_RF at every restart. Drop one. */
-				resync_discard_ = false;
-				stats_.frames_skipped++;
-				log("frame %u is the first after a stream restart; "
-				    "discarded\n", fi.frame_seq);
-			} else if (frame_is_calibration(fi.frame_seq)) {
-				stats_.frames_calibration++;
-				log("frame %u is the LOG_REF_PEAK=0 calibration "
-				    "frame; discarded\n",
-				    fi.frame_seq);
-			} else if (note_rf_lag() && export_frame(fi, armed)) {
-				exported = true;
-			} else {
-				stats_.frames_skipped++;
+				/* A stream restart drops the stale completion(s):
+				 * one still pending from before STOP (FRAME_SEQ)
+				 * and the frame STOP/START armed (FRAME_SEQ+1).
+				 * START bought that post-START frame one ARM, so
+				 * the credit is consumed here, never at the
+				 * pre-START latch. An early s+1 ARM queued
+				 * behind it keeps its own credit. */
+				int delta = have_resync_until_
+						    ? seq_delta16(fi.frame_seq,
+								  resync_until_seq_)
+						    : 0;
+
+				if (delta < 0) {
+					/* A completion latched before STOP. It
+					 * is not the frame START bought and
+					 * must not consume that credit. */
+					resync = true;
+					stats_.frames_skipped++;
+					log("frame %u completed before the "
+					    "restart frame; discarded\n",
+					    fi.frame_seq);
+				} else {
+					/* delta == 0 is the post-START frame;
+					 * delta > 0 means its completion was
+					 * missed. Either way the one START
+					 * credit is now spent. */
+					if (arms_outstanding_ > 0)
+						arms_outstanding_--;
+					resync_discard_ = false;
+					have_resync_until_ = false;
+					if (delta == 0) {
+						resync = true;
+						stats_.frames_skipped++;
+						log("frame %u is the frame "
+						    "after a restart; "
+						    "discarded\n",
+						    fi.frame_seq);
+					} else if (arms_outstanding_ == 0) {
+						/* The boundary was missed
+						 * and no early ARM is behind
+						 * this frame: drop it rather
+						 * than export a false
+						 * STALE_RF. */
+						resync = true;
+						stats_.frames_skipped++;
+						log("frame %u completed past "
+						    "the restart window with "
+						    "no ARM; discarded\n",
+						    fi.frame_seq);
+					}
+				}
+			}
+
+			if (!resync) {
+				/* Consume the ARM that bought this completion
+				 * before deciding what to do with the frame: a
+				 * calibration or skipped frame still used its
+				 * ARM. */
+				if (arm_gate_ok_ && arms_outstanding_ > 0) {
+					arms_outstanding_--;
+					armed = true;
+				}
+				/* C1: the fabric latched LOG_REF_PEAK = 0 when it
+				 * started this frame and has no in-frame
+				 * fallback, so every pixel is saturated and the
+				 * frame is a calibration frame, not an image.
+				 * The driver's auto_peak only latches a non-zero
+				 * FRAME_PEAK_ENV, so exactly this one frame is
+				 * affected. Drop it before it reaches the
+				 * wire. */
+				if (frame_is_calibration(fi.frame_seq)) {
+					stats_.frames_calibration++;
+					log("frame %u is the LOG_REF_PEAK=0 "
+					    "calibration frame; discarded\n",
+					    fi.frame_seq);
+				} else if (note_rf_lag() &&
+					   export_frame(fi, armed)) {
+					exported = true;
+				} else {
+					stats_.frames_skipped++;
+				}
 			}
 		} else if (!rf_ready && !link_ready &&
 			   (pfd[bf_slot].revents & POLLIN) != 0) {

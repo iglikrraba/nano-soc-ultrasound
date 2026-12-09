@@ -12,7 +12,7 @@ CXXFLAGS ?= -std=c++20 -O2 -g -Wall -Wextra -Wpedantic -Werror
 # -I../../core1 puts core1_boot.h (struct core1_shared) on the path for every
 # target: the daemon reads halt_reason out of the same frozen block, and the
 # loader already needs the OCRAM layout from it.
-CPPFLAGS += -I. -I../../include -I../../core1
+CPPFLAGS += -I. -I../../include -I../../core1 -I../driver
 LDFLAGS  +=
 LDLIBS   += -pthread
 

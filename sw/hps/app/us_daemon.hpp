@@ -266,8 +266,10 @@ public:
 
 	int fd() const
 	{
-		if (transport_ == Transport::Udp)
+		if (transport_ == Transport::Udp) {
+			std::lock_guard<std::mutex> g(udp_mu_);
 			return udp_fd_;
+		}
 		int c = client_fd_.load();
 		return c >= 0 ? c : listen_fd_;
 	}
@@ -292,13 +294,18 @@ public:
 
 private:
 	bool write_all(const void *data, size_t len, std::string *err);
-	bool ensure_peer(std::string *err);
 
 	/* The loop thread writes control ACKs while the export worker writes a
 	 * 192 KiB frame on the same TCP stream. Without this lock an ACK can
 	 * land between the frame header and its payload. Held across a whole
 	 * record, so control waits for the record, never interleaves into it. */
 	std::mutex tcp_write_mu_;
+
+	/* UDP has no per-client fd: the peer is learned from the first control
+	 * datagram and then used by both the loop thread (ACKs) and the export
+	 * worker (frames). close() must not close udp_fd_ under a send, so the
+	 * fd and peer state share this mutex. */
+	mutable std::mutex udp_mu_;
 
 	Transport transport_ = Transport::Tcp;
 	int listen_fd_ = -1;
@@ -424,8 +431,23 @@ private:
 	 * and would stop a clean stream teardown. */
 	uint32_t last_rf_arm_seq_ = 0;
 	bool have_last_rf_arm_ = false;
-	bool resync_skip_ = false;
+	/* Last sender frame the driver actually accepted an ARM for. A completed
+	 * frame with the same bank parity is two frames ahead of the fabric's
+	 * running frame (the intermediate frame was skipped), and the driver
+	 * would refuse it as TORN; skip it until the parity flips back. */
+	uint32_t last_armed_seq_ = 0;
+	bool have_last_armed_ = false;
+	/* A backwards RF frame_seq is a new stream. STOP/START re-arms the
+	 * frame FRAME_SEQ names and buys that post-START frame exactly one
+	 * ARM (`arms_outstanding_ = 1`, as at the initial START).
+	 * `resync_discard_` drops the stale completion(s) up to that frame
+	 * (a pre-START latch, then the START frame) and consumes that one
+	 * credit at the START frame, so an early s+1 ARM queued behind it
+	 * keeps its own credit and its completion exports fresh. */
 	bool resync_discard_ = false;
+	bool resync_seq_pending_ = false;
+	bool have_resync_until_ = false;
+	uint32_t resync_until_seq_ = 0;
 	uint64_t rf_arm_duplicates_ = 0;
 
 	/* RF completeness at the previous export, for the stale-DDR gate. */
