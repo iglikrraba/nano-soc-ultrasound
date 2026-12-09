@@ -252,6 +252,14 @@ def run_mode(args: argparse.Namespace, npw: int) -> ModeResult:
             with socket.create_connection((args.host, args.port),
                                           timeout=5.0) as sock:
                 sock.settimeout(0.5)
+                # Raise the receive buffer to 4 MiB so a parser pause does
+                # not close the TCP window and throttle the daemon. The
+                # kernel caps it at net.core.rmem_max.
+                try:
+                    sock.setsockopt(socket.SOL_SOCKET,
+                                    socket.SO_RCVBUF, 4 << 20)
+                except OSError:
+                    pass
                 sock.sendall(ctrl.to_bytes())
                 ack = proto.ControlPacket.from_bytes(
                     check_ref._recv_exact(sock, proto.CTRL_LEN))

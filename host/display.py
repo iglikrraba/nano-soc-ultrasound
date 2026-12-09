@@ -465,6 +465,14 @@ class TcpDisplay:
                  timeout: float = 5.0) -> None:
         self._sock = socket.create_connection((host, port), timeout=timeout)
         self._sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+        # One 196,800-byte record is larger than the default 208 KiB receive
+        # buffer, so a parser that pauses for a millisecond closes the TCP
+        # window and throttles the daemon. Ask for 4 MiB; the kernel caps it
+        # at net.core.rmem_max (see host/README.md).
+        try:
+            self._sock.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 4 << 20)
+        except OSError:
+            pass
         self.reader = RecordReader()
 
     @property
