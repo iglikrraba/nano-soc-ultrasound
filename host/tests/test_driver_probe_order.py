@@ -52,3 +52,49 @@ def test_arm_path_uses_shared_decision_helper():
     assert "us_arm_decide(" in body
     assert "(bf->last_arm_seq & 0xFFFFu) == (seq & 0xFFFFu)" not in body
     assert "(bf->last_arm_seq & 0xFFFFu) == seq" not in body
+
+
+def test_stop_and_start_wait_for_idle_outside_the_spinlock():
+    """STOP leaves the in-flight frame running; START's pulse needs IDLE.
+
+    A bounded wait outside bf->lock is the only place the FRAME_DONE IRQ can
+    run and wake the ioctl. Spinning under spin_lock_irqsave would deadlock.
+    """
+    src = DRIVER.read_text()
+
+    helper_at = src.index("static int us_bf_wait_idle(")
+    helper_end = src.index("\nstatic ", helper_at + 1)
+    helper = src[helper_at:helper_end]
+    assert "US_STATUS_IDLE" in helper
+    assert "wait_event_interruptible_timeout(" in helper
+    assert "US_IDLE_TIMEOUT_MS" in helper
+    assert "spin_lock" not in helper
+
+    start = src.index("case US_IOCTL_START:")
+    end = src.index("default:", start)
+    body = src[start:end]
+
+    start_wait = body.index("us_bf_wait_idle(")
+    stop_wait = body.index("us_bf_wait_idle(", start_wait + 1)
+    first_lock = body.index("spin_lock_irqsave")
+    first_unlock = body.index("spin_unlock_irqrestore")
+
+    assert start_wait < first_lock, "START must wait before taking bf->lock"
+    assert stop_wait > first_unlock, "STOP must wait after releasing bf->lock"
+
+
+def test_release_clears_arm_state_and_leaves_control_safe():
+    """A new open must not inherit a queued ARM or the START token."""
+    src = DRIVER.read_text()
+    start = src.index("static int us_bf_release(")
+    end = src.index("\nstatic ", start + 1)
+    body = src[start:end]
+
+    assert "arm_pending = false" in body
+    assert "start_retry_armed = false" in body
+    assert "have_last_arm = false" in body
+    assert "stopping = true" in body
+    assert "US_CSR_CONTROL, 0u" in body
+    # Core 1 owns bit 0 of IRQ_ENABLE; release must leave the whole register
+    # alone rather than mask the tracker's level line.
+    assert "US_CSR_IRQ_ENABLE" not in body

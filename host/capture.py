@@ -10,12 +10,13 @@ What it asserts (each one is a wire fact, not an opinion):
 
 freshness   every frame captured *while RF is streaming* has ``STALE_RF == 0``.
             After the sender stops, exactly one of two things must happen:
-            with the ADR-0004 arm gate on (frame flag ``ARM_GATE``) **no
-            frame arrives at all** - a gated frame can only run after the
-            ingest names a completed RF frame, so an idle sender means an
-            idle display, not an old image; without the gate the daemon must
-            export one ``STALE_RF == 1`` frame, which is the C3 detection.
-            Either way a frame after the stop while gated is a gate breach.
+            with the ADR-0004 arm gate on (frame flag ``ARM_GATE``) the frames
+            the fabric had already armed still complete, so at most
+            ``--allow-post-stop`` (default 3) in-flight records are allowed and
+            every one of them must be fresh; a gated frame beyond that bound,
+            or any post-stop ``STALE_RF``, is a gate breach. Without the gate
+            the driver keeps re-arming and the daemon must export one
+            ``STALE_RF == 1`` frame, which is the C3 detection.
 integrity   ``crc_ok`` on every frame, ``drops == 0``, ``frames_missed == 0``
             in the header that Core 0 fills from the fabric.
 image       1:1 mm aspect (38.1 x 30.0 mm), the actual pixel bank, with the
@@ -48,21 +49,24 @@ ROI_LEGACY = (120, 151, 143, 280)
 
 def _collect(host: str, port: int, ctrl: proto.ControlPacket,
              src: check_ref.RFSource, *, frames: int, idle_timeout: float,
-             timeout: float, rf_port: int = 5000) -> dict:
+             timeout: float, rf_port: int = 5000,
+             allow_post_stop: int = 3) -> dict:
     """One connection: control, N fresh frames, then stop the sender.
 
     What "stopped" must look like depends on the daemon: with the ADR-0004
-    arm gate on, a stopped sender produces **no** frame at all, so a record
-    arriving after the stop is a gate breach. Without the gate the driver
-    keeps re-arming and the daemon must export one ``STALE_RF`` frame.
+    arm gate on, the frames the fabric had already armed still complete
+    after the sender stops (the sign-off's post-stop 3/2/2). They are
+    in-flight, not stale, so a bounded number is allowed and every one of
+    them must be fresh. Without the gate the driver keeps re-arming and the
+    daemon must export one ``STALE_RF`` frame.
     """
     import socket
 
     reader = proto.RecordReader()
     fresh: list[proto.FrameRecord] = []
     fresh_t: list[float] = []
+    post_stop: list[proto.FrameRecord] = []
     stale: proto.FrameRecord | None = None
-    late: proto.FrameRecord | None = None
     gated = False
     sender = None
     with socket.create_connection((host, port), timeout=5.0) as sock:
@@ -73,6 +77,9 @@ def _collect(host: str, port: int, ctrl: proto.ControlPacket,
         if not ack.ack_ok:
             raise RuntimeError(f"control rejected: {ack.acks()}")
 
+        # RfSender paces every angle at probe.silicon_angle_period_ns(n_pw),
+        # the measured A4 slot (18.0 / 21.8 / 22.5 ms), never the 15.73 ms
+        # compute floor: a sender faster than the fabric is the C3 failure.
         sender = check_ref.RfSender(host, rf_port, src)
         sender.start()
         deadline = time.monotonic() + timeout
@@ -99,9 +106,9 @@ def _collect(host: str, port: int, ctrl: proto.ControlPacket,
             sender.stop()
             sender.join(timeout=2.0)
             sender = None
-            # Gated: *any* record after the stop is a C3 breach. Legacy: the
-            # driver keeps re-arming, so wait for the one STALE_RF record
-            # (a queued pre-stop frame is not it, and is ignored).
+            # Gated: the already-armed frames still complete; require every
+            # post-stop record to be fresh and the count to stay within the
+            # in-flight bound. Legacy: wait for the one STALE_RF record.
             t_idle = time.monotonic() + idle_timeout
             while time.monotonic() < t_idle:
                 try:
@@ -112,12 +119,14 @@ def _collect(host: str, port: int, ctrl: proto.ControlPacket,
                     break
                 for rec in reader.feed(data):
                     if gated:
-                        late = rec
-                        break
-                    if rec.header.stale_rf:
+                        post_stop.append(rec)
+                        if len(post_stop) > allow_post_stop:
+                            break
+                    elif rec.header.stale_rf:
                         stale = rec
                         break
-                if (gated and late is not None) or stale is not None:
+                if ((gated and len(post_stop) > allow_post_stop)
+                        or stale is not None):
                     break
         finally:
             if sender is not None:
@@ -126,20 +135,26 @@ def _collect(host: str, port: int, ctrl: proto.ControlPacket,
 
     span = fresh_t[-1] - fresh_t[0] if len(fresh_t) > 1 else 0.0
     fps = (len(fresh) - 1) / span if span > 0 else 0.0
-    return {"fresh": fresh, "stale": stale, "late": late, "gated": gated,
-            "fps": fps}
+    return {"fresh": fresh, "stale": stale, "post_stop": post_stop,
+            "gated": gated, "fps": fps}
 
 
-def validate(result: dict, n_pw: int) -> tuple[bool, dict]:
+def validate(result: dict, n_pw: int,
+             allow_post_stop: int = 3) -> tuple[bool, dict]:
     fresh, stale = result["fresh"], result["stale"]
-    late = result.get("late")
+    post_stop = result.get("post_stop", [])
     gated = bool(result.get("gated", False))
     hdr = fresh[-1].header
     crc_bad = sum(0 if r.crc_ok else 1 for r in fresh)
     stale_during = sum(1 for r in fresh if r.header.stale_rf)
+    post_stop_stale = sum(1 for r in post_stop if r.header.stale_rf)
     drops = hdr.drops
     missed = hdr.frames_missed
-    idle_ok = (stale is None and late is None) if gated else stale is not None
+    if gated:
+        idle_ok = (len(post_stop) <= allow_post_stop and
+                   post_stop_stale == 0)
+    else:
+        idle_ok = stale is not None
     ok = (crc_bad == 0 and stale_during == 0 and idle_ok
           and drops == 0 and hdr.n_pw == n_pw)
     stats = {
@@ -147,7 +162,9 @@ def validate(result: dict, n_pw: int) -> tuple[bool, dict]:
         "stale_during_stream": stale_during,
         "stale_when_idle": stale is not None,
         "arm_gate": gated,
-        "idle_export": late is not None,
+        "post_stop": len(post_stop),
+        "post_stop_stale": post_stop_stale,
+        "idle_export": bool(post_stop),
         "drops": drops, "frames_missed": missed,
         "peak_env": hdr.peak_env, "mean": float(fresh[-1].image().mean()),
         "p1": float(np.percentile(fresh[-1].image(), 1)),
@@ -209,15 +226,17 @@ def run_capture(args, source: str, n_pw: int, out: str,
     print(f"\n== {source} N_pw {n_pw}: {src.description}")
     result = _collect(args.host, args.port, ctrl, src,
                       frames=args.frames, idle_timeout=args.idle_timeout,
-                      timeout=args.timeout, rf_port=args.rf_port)
-    ok, st = validate(result, n_pw)
+                      timeout=args.timeout, rf_port=args.rf_port,
+                      allow_post_stop=args.allow_post_stop)
+    ok, st = validate(result, n_pw, allow_post_stop=args.allow_post_stop)
     print(f"   frames {st['frames']} @ {st['fps']} FPS, "
           f"peak {st['peak_env']}, mean {st['mean']:.2f} "
           f"(p1 {st['p1']:.0f}, p99 {st['p99']:.0f}), drops {st['drops']}, "
           f"missed {st['frames_missed']}, crc_bad {st['crc_bad']}")
     if st["arm_gate"]:
         print(f"   stale: during stream {st['stale_during_stream']}, "
-              f"after stop {st['idle_export']} frame(s) (ADR-0004 gate)  -> "
+              f"post-stop {st['post_stop']} in-flight "
+              f"(stale {st['post_stop_stale']}) (ADR-0004 gate)  -> "
               f"{'PASS' if ok else 'FAIL'}")
     else:
         print(f"   stale: during stream {st['stale_during_stream']}, "
@@ -266,6 +285,9 @@ def parse_args(argv=None):
     ap.add_argument("--frames", type=int, default=24)
     ap.add_argument("--timeout", type=float, default=25.0)
     ap.add_argument("--idle-timeout", type=float, default=3.0)
+    ap.add_argument("--allow-post-stop", type=int, default=3,
+                    help="gated: in-flight frames still allowed after the "
+                         "sender stops (they were armed before it stopped)")
     ap.add_argument("--out", default="", help="B-mode PNG path")
     ap.add_argument("--suite", action="store_true",
                     help="chirp N_pw 1 then carotid N_pw 1/3/5, archived")
@@ -305,9 +327,11 @@ def main(argv=None) -> int:
 
     print("\n== summary")
     for st in suite:
+        idle = (f"post-stop {st['post_stop']}"
+                if st["arm_gate"] else f"stale/idle {st['stale_when_idle']}")
         print(f"   {st['source']:<8} N_pw {st['n_pw']}  peak {st['peak_env']:>6}  "
               f"mean {st['mean']:6.2f}  drops {st['drops']}  "
-              f"stale/idle {st['stale_when_idle']}  "
+              f"{idle}  "
               f"{'PASS' if st['ok'] else 'FAIL'}")
     if len(suite) > 1:
         chirp = next((s for s in suite if s["source"] == "chirp"), None)

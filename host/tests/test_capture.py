@@ -10,6 +10,7 @@ from __future__ import annotations
 import pathlib
 import socket
 
+import numpy as np
 import pytest
 
 from host import capture as cap
@@ -17,8 +18,9 @@ from host import display as proto
 from host.tests.test_check_ref import FakeDisplay, _record
 
 
-def _result(fresh, stale):
-    return {"fresh": fresh, "stale": stale, "fps": 58.0}
+def _result(fresh, stale, post_stop=(), gated=False):
+    return {"fresh": fresh, "stale": stale, "post_stop": list(post_stop),
+            "gated": gated, "fps": 58.0}
 
 
 def test_validate_accepts_a_clean_capture():
@@ -39,27 +41,48 @@ def test_validate_rejects_a_capture_that_never_went_stale():
 
 
 def test_validate_accepts_a_gated_capture_that_goes_quiet():
-    """ADR-0004: with the arm gate on, a stopped sender exports *nothing*."""
+    """ADR-0004: with the arm gate on, a stopped sender exports nothing."""
     fresh = [_record(i, arm_gate=True) for i in range(1, 5)]
-    ok, st = cap.validate({"fresh": fresh, "stale": None, "late": None,
+    ok, st = cap.validate({"fresh": fresh, "stale": None, "post_stop": [],
                            "gated": True, "fps": 58.0}, 1)
     assert ok and st["arm_gate"] is True
-    assert st["stale_when_idle"] is False and st["idle_export"] is False
+    assert st["stale_when_idle"] is False and st["post_stop"] == 0
 
 
-def test_validate_rejects_a_gated_frame_after_the_sender_stopped():
-    """A gated daemon exporting after the stop is the C3 gate breach."""
+def test_validate_allows_the_gated_in_flight_frames_after_stop():
+    """The frames the fabric had already armed still complete (sign-off 3/2/2).
+
+    They are fresh records, not stale ones: the gate proves it by keeping the
+    post-stop count bounded instead of requiring immediate silence.
+    """
     fresh = [_record(i, arm_gate=True) for i in range(1, 5)]
-    ok, st = cap.validate({"fresh": fresh, "stale": None,
-                           "late": _record(5, arm_gate=True),
+    post = [_record(i, arm_gate=True) for i in range(5, 8)]
+    ok, st = cap.validate({"fresh": fresh, "stale": None, "post_stop": post,
                            "gated": True, "fps": 58.0}, 1)
-    assert not ok and st["idle_export"] is True
+    assert ok and st["post_stop"] == 3 and st["post_stop_stale"] == 0
+
+
+def test_validate_rejects_excess_gated_post_stop_frames():
+    """A gated daemon that keeps exporting after the stop is the C3 breach."""
+    fresh = [_record(i, arm_gate=True) for i in range(1, 5)]
+    post = [_record(i, arm_gate=True) for i in range(5, 9)]
+    ok, st = cap.validate({"fresh": fresh, "stale": None, "post_stop": post,
+                           "gated": True, "fps": 58.0}, 1)
+    assert not ok and st["post_stop"] == 4
+
+
+def test_validate_rejects_a_stale_gated_post_stop_frame():
+    fresh = [_record(i, arm_gate=True) for i in range(1, 5)]
+    post = [_record(5, arm_gate=True, stale=True)]
+    ok, st = cap.validate({"fresh": fresh, "stale": None, "post_stop": post,
+                           "gated": True, "fps": 58.0}, 1)
+    assert not ok and st["post_stop_stale"] == 1
 
 
 def test_validate_rejects_a_gated_shape_without_the_flag():
     fresh = [_record(1)]
-    ok, _ = cap.validate({"fresh": fresh, "stale": None,
-                          "late": None, "gated": False, "fps": 58.0}, 1)
+    ok, _ = cap.validate({"fresh": fresh, "stale": None, "post_stop": [],
+                          "gated": False, "fps": 58.0}, 1)
     assert not ok        # legacy daemon must still expose a stale frame
 
 
@@ -80,6 +103,29 @@ def test_save_bmode_writes_a_png(tmp_path):
     blob = pathlib.Path(path).read_bytes()
     assert blob.startswith(b"\x89PNG\r\n\x1a\n")
     assert len(blob) > 5000
+
+
+def test_capture_paces_at_the_silicon_angle_slot():
+    """`capture --suite` must use the measured A4 slot, not the compute floor.
+
+    RfSender is what `_collect()` constructs for every suite run. Its default
+    has to be probe.silicon_angle_period_ns(n_pw); the old 15.73 ms
+    ANGLE_PERIOD_NS and the 17.2 ms ceiling both send faster than the fabric
+    can consume, which is exactly the C3 torn/stale-bank failure ADR-0004
+    exists to prevent.
+    """
+    from host import check_ref, probe
+
+    base = check_ref.build_source("chirp", 1)
+    for n_pw, want_ns in ((1, 18_000_000), (3, 21_800_000),
+                          (5, 22_500_000)):
+        src = check_ref.RFSource(
+            ds=base.ds, samples=np.repeat(base.samples, n_pw, axis=0),
+            angles_deg=[0.0] * n_pw, description="pacing")
+        sender = check_ref.RfSender("127.0.0.1", 9, src)
+        assert sender.angle_ms * 1e6 == want_ns
+        assert want_ns == probe.silicon_angle_period_ns(n_pw)
+        assert want_ns != probe.ANGLE_PERIOD_NS
 
 
 def test_align_t0_is_the_default_and_roi_follows_it():
