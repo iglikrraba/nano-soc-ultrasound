@@ -257,3 +257,29 @@ Release plan (all phases done in this change except the live sign-off):
 - TRM 09 (Cortex-A9 MPU subsystem) for the bank/`FRAME_SEQ` phase is cited in
   ADR-0003 §6; the arm register is `US_CSR_CONTROL` in the fabric CSR map
   (`docs/architecture/cpcw-datapath.md`).
+
+## Amendment — 2026-12-09: sign-off at the measured ceiling, decoupled export
+
+The arm gate itself is unchanged. Four operational facts were settled on the
+way to the live sign-off:
+
+1. **Pacing.** The 10-minute window runs at the measured A4 compounding ceiling
+   — 58.11 / 16.01 / 9.24 FPS (17.21 / 62.46 / 108.2 ms) — not the
+   63.6 / 21.2 / 12.7 FPS DAS compute floor. ADR-0002 Amendment 6 is the
+   authority: the 768 KiB accumulator cannot fit the 337.5 KiB M10K budget, so
+   each angle pays an `F2S` round trip. The gate fails below 90 % of the
+   measured figure.
+2. **Stop allowance.** Up to **3** already-armed frames may drain after the
+   sender stops (`--allow-post-stop 3`, previously 0). None may carry
+   `STALE_RF`, and no frame may arrive after them. The fabric genuinely holds
+   three armed frames in flight under the gate, so a zero allowance failed a
+   clean stop.
+3. **Restart safety.** The daemon drains the RF socket *before* installing the
+   completion callback, discarding datagrams that arrived before `START`. A
+   service restart during an active stream therefore cannot arm a bank from a
+   frame the fabric never armed for.
+4. **Decoupled export.** CRC and the blocking 192 KiB display write run on an
+   export worker with a two-slot mailbox. A busy viewer makes the daemon drop
+   the unsent back-buffer (`frames_export_dropped`) instead of delaying the
+   loop, the RF drain or `US_IOCTL_ARM`; a skipped ARM is still counted only
+   when the driver says so.

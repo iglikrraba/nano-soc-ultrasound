@@ -95,7 +95,11 @@ Constraints that shaped the decision:
    is not a completion point. At 5 angles / 12.72 FPS the total is **111.67 MB/s**,
    ~23 % of one port's sustainable bandwidth.
 7. **Timing budget.** 100 MHz fabric clock. `N_pw ∈ {1, 3, 5}` → 63.6 / 21.2 / 12.7 FPS
-   at 256 × 768. The frame rate is derived from the lane count, never assumed.
+   at 256 × 768 is the **raw DAS compute floor** (one 15.73 ms angle slot, no
+   compounding round trip). On the A4 the physical ceiling is lower: the 768 KiB
+   accumulator does not fit the 337.5 KiB M10K budget, so DDR3 `F2S` round trips
+   are mandatory and the measured ceiling is 58.11 / 16.01 / 9.24 FPS
+   (Amendment 6). The frame rate is derived from the lane count, never assumed.
 8. **Host ingest.** The probe emulator and the real front end send MTU-1500 UDP
    (1,472 B of application data: a 32 B header plus 1,440 B of RF). The HPS receiver
    uses `recvmmsg()` over a preallocated `mmsghdr` batch; no jumbo frames, no
@@ -114,7 +118,9 @@ Constraints that shaped the decision:
 The resource budget closes with margin:
 
 - **DAS.** 25.17 M sample-channels per angle. 16 lanes × 100 MHz × 1 channel = 1.6 G/s
-  → 15.73 ms/angle → 63.6 FPS (1 PW), 21.2 FPS (3 angles), 12.7 FPS (5 angles).
+  → 15.73 ms/angle → 63.6 FPS (1 PW), 21.2 FPS (3 angles), 12.7 FPS (5 angles) is
+  the raw compute floor; the A4 compounding ceiling is 58.11 / 16.01 / 9.24 FPS
+  (Amendment 6).
   DSP: 80 lane multipliers in `18×18`/`18×19` mode = 40 of 84 blocks; the shared
   steering (2 × `18×25`), Hilbert (4) and envelope (1) bring the total to 47, leaving
   37. Logic: the 16 `sqrt` pipes are ≈20 k registers against a **60,376-FF** device
@@ -378,3 +384,39 @@ a preference. No interface changes.
 Decision: **keep 64-bit** for all three masters. Revisit only with a measured
 latency bound, and then as a new ADR because it changes the RTL data path.
 
+
+## Amendment 6 — 2026-12-09: the A4 is DDR3-bound, not DAS-bound
+
+The 63.6 / 21.2 / 12.7 FPS in §7 and *Consequences* is the **raw DAS compute
+floor**: 16 lanes × 100 MHz / 128 channels = 12.5 Mpix/s, one beamformed pixel
+per 8 clocks, 15.73 ms per angle. It assumes the compounded accumulator stays
+on chip.
+
+It cannot on this part. `ACC_POOL` for 256 × 768 is 768 KiB (int32) against
+**337.5 KiB** of M10K (270 × 10 Kb). The accumulator therefore lives in DDR3,
+and every angle pays an `F2S_1` read and an `F2S_2` write round trip with the
+`BVALID` barrier between angles (invariant 3). The extra time is real memory
+cost, not scheduling loss: 108.2 ms at `N_pw` 5 is 21.64 ms/angle, 5.9 ms above
+the 15.73 ms compute slot.
+
+Measured and GHDL-verified on the deployed bitstream:
+
+| `N_pw` | per frame | FPS | per angle |
+| --- | --- | --- | --- |
+| 1 | 17.21 ms | 58.11 | 17.21 ms |
+| 3 | 62.46 ms | 16.01 | 20.82 ms |
+| 5 | 108.2 ms | 9.24 | 21.64 ms |
+
+`us_daemon` spends 11.09 / 24.7 / 39.9 ms of CPU per frame on export and is now
+decoupled from the fabric cadence (export worker, two-slot drop-oldest mailbox),
+so it is not on this critical path. The host pacing uses 18.0 / 21.8 / 22.5 ms
+per angle, 3–5 % above the measured slot.
+
+Consequences:
+
+- Any FPS target in a pacing or sign-off tool is the measured table, not the
+  compute floor. `host/probe.py` `SILICON_ANGLE_PERIOD_NS` and
+  `silicon_n_pw_fps()` are the single source.
+- Recovering the compute floor needs the accumulator on chip: a larger M10K
+  budget, a shorter external round trip, or fewer/larger pixels per angle. That
+  is a new ADR, not a tuning change. ADR-0002 A5 remains correct for the width.

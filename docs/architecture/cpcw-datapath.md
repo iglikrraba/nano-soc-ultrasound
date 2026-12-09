@@ -465,6 +465,11 @@ Per angle: 256 × 768 × 128 = **25.17 M sample-channels**.
 | 3 (CPWC) | 47.19 ms | 21.2 |
 | 5 (CPWC) | 78.64 ms | 12.7 |
 
+These are the **raw DAS compute floor** (no compounding round trip). On the A4 the
+768 KiB int32 accumulator cannot fit the 337.5 KiB M10K budget, so each angle pays
+an `F2S` read plus write: the measured ceiling is **58.11 / 16.01 / 9.24 FPS**
+(17.21 / 62.46 / 108.2 ms). ADR-0002 Amendment 6 is the authority for pacing.
+
 (Beware the older reading "one output sample per lane per clock": it implies eight
 channel contributions per lane per clock, 640 multipliers and 320 DSP blocks, and does
 not fit. The 16-to-1 tree is what makes the budget close.)

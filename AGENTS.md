@@ -106,8 +106,11 @@ Interfaces are frozen. Changing any of these is an ADR first (see ADR-0002).
    angle only**, through a 16-row × 256-column × 32-bit M10K line buffer. No floating
    point anywhere in the fabric. Accumulators are int32: per-angle **Q26.6**,
    compounded **Q28.4**.
-7. **Compounding depth is `N_pw ∈ {1, 3, 5}`**, a CSR field: 63.6 / 21.2 / 12.7 FPS at
-   256 × 768 on 16 lanes. The frame rate is derived, never assumed.
+7. **Compounding depth is `N_pw ∈ {1, 3, 5}`**, a CSR field. 63.6 / 21.2 / 12.7 FPS
+   (15.73 ms/angle) is the **raw DAS compute floor**; the 768 KiB accumulator does
+   not fit the 337.5 KiB M10K budget, so compounding is DDR3-bound and the measured
+   ceiling is **58.11 / 16.01 / 9.24 FPS (17.21 / 62.46 / 108.2 ms)**. Sign-off and
+   pacing tools use the measured ceiling, never the compute floor.
 8. **Interrupts:** `f2h_irq0[0]` → GIC 72 → CPU1, `f2h_irq0[1]` → GIC 73 → CPU0.
    The source is a **W1C** status register and the GIC line is **level-sensitive**, so
    software clears the source to drop the line. Never configure these as edge-triggered.

@@ -296,8 +296,8 @@ md.l 0xFFD040C0 1     # SDR PLL vco: denom = bits [21:16], numer = bits [15:3]
 md.l 0xFFD040C8 1     # SDR PLL ddrdqsclk: cnt = bits [8:0]
 ```
 
-Expected after the preloader runs: `0x000000F9` (denom 0, numer 31, PLL enabled)
-and `ddrdqsclk = 1`, i.e. `25 MHz × 32 / 2 = 400 MHz`. `0x000400F9` would mean
+Expected after the preloader runs: `0x000000FA` (denom 0, numer 31, PLL enabled)
+and `ddrdqsclk = 1`, i.e. `25 MHz × 32 / 2 = 400 MHz`. `0x000400FA` would mean
 80 MHz and a DDR3 problem — that value no longer exists in any artifact this
 tree produces.
 
@@ -436,7 +436,7 @@ no arguments runs fully unprivileged in one step.
 Console is `ttyS0` at 115200 8N1. In order:
 
 ```sh
-# 1. Preloader + SDR PLL: must be 0x000000F9 and ddrdqsclk 1 (400 MHz).
+# 1. Preloader + SDR PLL: must be 0x000000FA and ddrdqsclk 1 (400 MHz).
 #    Do this in U-Boot *and* again once Linux is up (same physical registers).
 md.l 0xFFD040C0 1
 md.l 0xFFD040C8 1
@@ -576,7 +576,7 @@ so a wrong architecture or a dynamic link is visible before the container runs.
 
 ```sh
 # Preloader accepted the SDR PLL: 400 MHz, not the old 80 MHz solution.
-md.l 0xFFD040C0 1                  # 0x000000F9
+md.l 0xFFD040C0 1                  # 0x000000FA
 md.l 0xFFD040C8 1                  # ddrdqsclk 1
 
 # The bitstream is configured and the bridges are up.
@@ -672,7 +672,7 @@ cat /sys/class/us_beamformer/us_beamformer/{frames,irq_count,spurious_irq,fifo_o
 | Signal | Where | Pass |
 | --- | --- | --- |
 | `FRAME_SEQ` | `0xFF200018` | completed-frame count: increments once per angle set, wraps at 65,536; the published frame is `FRAME_SEQ − 1` |
-| Frame rate | `ΔFRAME_SEQ / Δt` | **63.6 / 21.2 / 12.7 FPS** for `N_pw` 1/3/5 → 15.73 / 47.2 / 78.7 ms; a *derived* number, not a target |
+| Frame rate | `ΔFRAME_SEQ / Δt` | measured A4 ceiling **58.11 / 16.01 / 9.24 FPS** for `N_pw` 1/3/5 → 17.21 / 62.46 / 108.2 ms; the 63.6 / 21.2 / 12.7 FPS (15.73 ms/angle) figure is the raw DAS compute floor, not a target (ADR-0002 Amendment 6) |
 | `FRAME_COUNT` | `0xFF20005C` | equals sysfs `frames` equals `irq_count` (one IRQ per frame) |
 | `FRAME_PEAK_ENV` | `0xFF20009C` | **non-zero** and within a few percent of the previous frame; 18-bit |
 | `LOG_REF_PEAK` | `0xFF200098` | equals the *previous* frame's `FRAME_PEAK_ENV` once `auto_peak=1` is re-arming |
@@ -717,7 +717,8 @@ the runbook below is what the settled contract means in practice.
    - number RF datagram frames `s = 1, 2, 3, …` and never renumber or restart the
      sequence while the fabric runs: datagram frame `s` lands in bank `s & 1`;
    - keep the sender at or above the fabric's frame rate — one compounded frame
-     per RF frame ingested, 15.73 / 47.2 / 78.7 ms at `N_pw` 1/3/5;
+     per RF frame ingested, 17.21 / 62.46 / 108.2 ms at `N_pw` 1/3/5 (the measured
+     A4 ceiling; the 15.73 ms/angle DAS floor is not reachable with DDR3 compounding);
    - that gives one whole frame of slack: bank 1 is filled by `s = 1` before the
      fabric starts frame 1, bank 0 by `s = 2` before frame 2, and so on. Frame 0
      reads a bank that is still being written and is the discarded calibration
@@ -743,13 +744,13 @@ It runs the ADR's 10-minute window per `N_pw` and fails on the first:
 - `STALE_RF` while the sender is streaming, or a frame lacking `ARM_GATE`;
 - payload CRC error, `drops` or `frames_missed` moving;
 - a frame after the sender stops (gated must export nothing);
-- FPS below 90 % of 63.6 / 21.2 / 12.7;
+- FPS below 90 % of the measured 58.11 / 16.01 / 9.24;
 - `check_ref` parity not 0 LSB against `host/ref_fixed.py`.
 
 Use `--seconds 30 --modes 1` for a quick smoke, `--no-check-ref` to skip the
-parity half, and `--allow-post-stop 1` only if a known in-flight frame is
-expected. The JSON is `host/out/arm_gate_signoff.json`. When all three modes
-pass, flip `arm_gate=1` as the module default and repeat once from a cold boot.
+parity half, and `--allow-post-stop 3` (the default) for the already-armed
+in-flight frames. The JSON is `host/out/arm_gate_signoff.json`. When all three modes
+pass, the module default is already `arm_gate=1`; confirm once more from a cold boot.
 
 ## Verification performed on the built artifacts
 
