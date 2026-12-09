@@ -703,13 +703,15 @@ gates row launch, `row_geom_table` supplies `z`, `inv_z`, `row_min` and
 (`xp_tx` selects the next pixel during beats 4..7), matching `tx_steer`.
 
 The accumulator path is a genuine read-modify-write: `F2S_1` reads one 1 KiB
-row (128 x 64-bit beats) into a 128 x 64-bit row buffer, the DAS pixel
-`>> 2` is added, and `F2S_2` writes the row back. Every write waits for its
-final `BRESP` before the next angle's read is issued. The final angle instead
-adds into the line buffer, runs the centred 15-tap Hilbert, the envelope and
-the `log2` LUT, and writes 256 B pixel rows. Seven zero input rows (768..774)
-flush the last seven output rows; `FRAME_DONE` is registered from the final
-pixel `BRESP`.
+row (128 x 64-bit beats) into one of two ping-pong 128-beat banks, the DAS
+pixel `>> 2` is added, and `F2S_2` writes the row back from the other bank
+(ADR-0002 Amendment 7). Row z+1's read and row z's write run under row z's
+DAS compute; only the inter-angle `BVALID` barrier is serialised — every
+`ACC_POOL` write of angle *a* must see its final `BRESP` before angle *a+1*'s
+first read. The final angle instead adds the running compound into the line
+buffer, runs the centred 15-tap Hilbert, the envelope and the `log2` LUT, and
+writes 256 B pixel rows. Seven zero input rows (768..774) flush the last seven
+output rows; `FRAME_DONE` is registered from the final pixel `BRESP`.
 
 `row_geom_table` is 768 x 96 bit: the ratified 80-bit word plus a 16-bit Q1.15
 row `z_gain` in `[95:80]`, which is what lets the row window be expanded in 64
