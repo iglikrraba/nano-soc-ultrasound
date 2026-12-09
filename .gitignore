@@ -35,6 +35,7 @@ sim_build/
 results.xml
 host/out/
 host/rf_send
+sw/hps/driver/us_arm_decision_test
 *.fst
 *.vcd
 *.ghw
