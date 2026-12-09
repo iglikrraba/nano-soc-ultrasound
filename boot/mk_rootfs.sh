@@ -496,8 +496,11 @@ say "mmdebstrap $SUITE/$ARCH -> $TARBALL"
 say "Verify"
 tar -tf "$TARBALL" | sed 's|^\./||' > "$TARBALL.list"
 missing=0
+# trixie is merged-/usr: /lib is a symlink to usr/lib, so the firmware copy
+# lands at usr/lib/firmware/core1.bin in the tarball. The running board's
+# /lib/firmware path resolves through the same symlink.
 for p in boot/us_beamformer.ko boot/us_beamformer.dtbo boot/core1.bin \
-	 boot/core1_stub.bin lib/firmware/core1.bin \
+	 boot/core1_stub.bin usr/lib/firmware/core1.bin \
 	 usr/local/bin/core1_loader usr/local/bin/udp_ingest \
 	 usr/local/bin/us_daemon root/c1_peek usr/local/bin/c1_peek \
 	 root/install_on_board.sh \

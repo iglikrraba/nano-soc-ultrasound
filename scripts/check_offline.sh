@@ -31,6 +31,9 @@ say "Core 1"
 uv run make -C sw/core1/test
 uv run make -C sw/core1
 
+say "driver"
+uv run make -C sw/hps/driver check
+
 say "HPS app"
 uv run make -C sw/hps/app check
 uv run make -C sw/hps/app check-cross
