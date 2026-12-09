@@ -26,8 +26,7 @@
   runs `0x2d56490b`). Fit: 11,926 ALM (75 %), 21,524 FF, 177 M10K, 79/84 DSP,
   WNS +0.223, WHS +0.209, Fmax 102.28 MHz. GHDL full 256x768 parity 5/5
   (2026-11-26, RTL unchanged); scaled 5/5 2026-12-06; full re-run not completed.
-- Offline 2026-12-06: `host/rf_send.c`, arm-gate sign-off (incl. `check_ref`),
-  docs guard, `check_offline.sh`; pytest 189. ADR-0002 A5 closed (64-bit F2S).
+- Offline: `host/rf_send.c`, arm-gate sign-off, docs guard, `check_offline.sh`; pytest 189; ADR-0002 A5 (64-bit F2S).
 
 ## Known gaps (Milestone C)
 
@@ -39,7 +38,8 @@
 
 ## Next three tasks
 
-1. Apply `soc-build/boot/install_on_board.sh`; run the sign-off above.
+1. Copy `core1_loader` into `soc-build/boot` (the bundle lacks it, so the
+   script aborts), apply `install_on_board.sh`, run the sign-off above.
 2. Deploy `core1.bin` (`0x8d91556a`); confirm `frames_missed` 0 across a wrap.
 3. Flip the `arm_gate=1` module default after that evidence; then `capture
    --suite` with `host/rf_send` for true N_pw 3/5 FPS.
