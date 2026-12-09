@@ -17,9 +17,11 @@
 #   0xFFFFFCC0  Core 1 GO word       sw/core1/core1_boot.h (CORE1_GO_WORD_ADDR)
 #   0xFFD05010  rstmgr.mpumodrst     TRM 03 p.4-17 (offset table), p.4-24/25 (fields)
 #
-# The five DDR staging addresses are ours; they are spread 16 MiB apart so a
-# wrong size shows up as a load failure instead of silent overlap, and all of
-# them sit below the 0x3F000000 pool carve-out.
+# The five DDR staging addresses are ours. fpgadata (0x04000000), stubaddr
+# (0x03000000), kernel_addr_r (0x02000000) and fdt_addr_r (0x01000000) are
+# 16 MiB apart; overlayaddr (0x00F00000) is only 1 MiB below the base DTB, so
+# the dtbo is bounded by that window below, not by a 16 MiB gap. All of them
+# sit below the 0x3F000000 pool carve-out.
 
 echo "== CPWC: 1/6 FPGA bitstream"
 setenv fpgadata  0x04000000
@@ -33,13 +35,19 @@ dcache flush
 fpga load 0 ${fpgadata} ${filesize}
 if test $? -ne 0; then echo "FATAL: fpga load failed (SW10 MSEL must select FPP)"; exit 1; fi
 
-# `bridge enable` restores what socfpga_load() cleared: SYSMGR_FPGAINFGRP_MODULE,
-# the SDRAM FPGAPORTRST handoff register plus an APPLYCFG pulse
-# (socfpga_sdram_apply_static_cfg(), misc_gen5.c), BRGMODRST and the NIC-301
-# remap. APPLYCFG requires that nothing is accessing SDRAM while it is written
-# - true here because the fabric has just been configured and no F2S master has
-# been started yet. Mask 0x7 = H2F (bit 0) + LWH2F (bit 1) + F2H (bit 2); F2S is
-# not a bridge bit, it is the FPGAPORTRST above.
+# `bridge enable` is do_bridge_reset(1, mask) in
+# arch/arm/mach-socfpga/misc_gen5.c: it restores SYSMGR_FPGAINFGRP_MODULE,
+# writes back the preloader's SDRAM FPGAPORTRST handoff and pulses
+# SDR_CTRLGRP_STATICCFG.APPLYCFG, then releases BRGMODRST and re-applies the
+# NIC-301 remap. The APPLYCFG store is executed from one i-cache line
+# (socfpga_sdram_apply_static_cfg()) because the CPU must not read SDRAM around
+# it; the script's half of that contract is that no FPGA master is using SDRAM
+# yet, true here because the fabric was just configured and no F2S master has
+# been started. FPGAPORTRST and APPLYCFG are only touched when the preloader
+# handed off a non-zero value, which it does (0x311 for this board,
+# CFG_HPS_SDR_CTRLCFG_FPGAPORTRST in board/terasic/de0-nano-soc/qts/
+# sdram_config.h). Mask 0x7 = H2F (bit 0) + LWH2F (bit 1) + F2H (bit 2); F2S is
+# not a bridge bit, it is the FPGAPORTRST reset above.
 echo "== CPWC: 2/6 bridges on, DDR idle"
 bridge enable 0x7
 
@@ -47,6 +55,12 @@ echo "== CPWC: 3/6 Core 1 release stub"
 setenv stubaddr 0x03000000
 fatload mmc 0:2 ${stubaddr} core1_stub.bin
 if test $? -ne 0; then echo "FATAL: core1_stub.bin not loaded"; exit 1; fi
+# ${filesize} is a bare hex string (env_set_hex uses "%lx"), so it has to be
+# prefixed for `test`: without 0x, a value like "300" is read as decimal 300.
+if test 0x${filesize} -gt 0x200; then
+	echo "FATAL: core1_stub.bin is 0x${filesize} B; the stub window is 0x200"
+	exit 1
+fi
 cp.b ${stubaddr} 0xFFFFFE00 ${filesize}
 # Zero the GO word first: unwritten OCRAM is undefined, and a random 0x434F5245
 # would send CPU1 into 0xFFFF0000 before the Linux loader has put an image
@@ -65,13 +79,19 @@ echo "== CPWC: 4/6 CPU1 trampoline and release"
 mw.l 0x00000000 0xE51FF004
 mw.l 0x00000004 0xFFFFFE00
 dcache flush
-# rstmgr.mpumodrst (0xFFD05010): bit 1 holds CPU1 in reset and is 0x1 at cold
-# and warm reset; writing 0 releases CPU1 ("This holds CPU1 in reset until
-# software is ready to release CPU1 from reset by writing 0 to this field",
-# TRM 03 p.4-25). Bits 0 (CPU0), 2 (wds), 3 (scuper) and 4 (l2) are 0 at this
-# point - CPU0 is the core running this script - so a full-word write of 0
-# cannot put anything else in reset.
-mw.l 0xFFD05010 0x00000000
+# rstmgr.mpumodrst (0xFFD05010) holds five independent module resets (TRM 03
+# p.4-24/25): bit 0 cpu0, bit 1 cpu1, bit 2 wds, bit 3 scuper (SCU, interrupt
+# controller, global timer, both private timers, watchdogs), bit 4 l2. Only
+# cpu1 is reset by a warm reset, so after a warm reboot bits 2-4 can still be
+# holding what the previous life asserted; writing 0 to the whole word would
+# then de-assert the SCU, GIC and L2 before software has re-initialised them.
+# Clear bit 1 alone instead: setexpr's `*addr` operand reads the register into
+# a variable, the mask drops only cpu1, and mw puts every other field back
+# verbatim. setexpr and mw are both default-y in U-Boot and the DE0-Nano
+# defconfig disables neither.
+setexpr mpumodrst *0xFFD05010
+setexpr mpumodrst ${mpumodrst} '&' 0xFFFFFFFD
+mw.l 0xFFD05010 ${mpumodrst}
 
 echo "== CPWC: 5/6 kernel, DTB, overlay"
 setenv kernel_addr_r 0x02000000
@@ -84,6 +104,12 @@ fatload mmc 0:2 ${fdt_addr_r} socfpga_cyclone5_de0_nano_soc.dtb
 if test $? -ne 0; then echo "FATAL: dtb not loaded"; exit 1; fi
 fatload mmc 0:2 ${overlayaddr} us_beamformer.dtbo
 if test $? -ne 0; then echo "FATAL: us_beamformer.dtbo not loaded"; exit 1; fi
+# overlayaddr (0x00F00000) to fdt_addr_r (0x01000000) is 1 MiB. A dtbo at or
+# past that would be overwritten by the base DTB before `fdt apply` reads it.
+if test 0x${filesize} -ge 0x100000; then
+	echo "FATAL: us_beamformer.dtbo is 0x${filesize} B; the overlay window is 0x100000"
+	exit 1
+fi
 fdt addr ${fdt_addr_r}
 fdt resize 8192
 if fdt apply ${overlayaddr}; then
