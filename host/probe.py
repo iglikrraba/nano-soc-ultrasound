@@ -379,6 +379,30 @@ def n_pw_fps(n_angles: int) -> float:
     return 1e9 / (n_angles * ANGLE_PERIOD_NS)
 
 
+#: Per-angle pacing that matches the physical A4 ceiling (ADR-0002). The
+#: 15.73 ms slot is the raw DAS compute floor; on the A4 the 768 KiB
+#: accumulator does not fit in 337.5 KiB of M10K, so every compounded angle
+#: pays an F2S DDR3 round trip. Measured: 58.11 / 16.01 / 9.24 FPS
+#: (17.21 / 62.46 / 108.2 ms per compounded frame), i.e. 17.21 / 20.82 /
+#: 21.64 ms per angle. These slots sit 3-5 % above that so the sender is not
+#: the bottleneck.
+SILICON_ANGLE_PERIOD_NS = {1: 18_000_000, 3: 21_800_000, 5: 22_500_000}
+
+
+def silicon_angle_period_ns(n_angles: int) -> int:
+    """Per-angle pacing at the measured A4 compounding ceiling."""
+    try:
+        return SILICON_ANGLE_PERIOD_NS[int(n_angles)]
+    except KeyError:
+        raise ValueError(
+            f"N_pw must be one of {N_PW_MODES}, got {n_angles}") from None
+
+
+def silicon_n_pw_fps(n_angles: int) -> float:
+    """Compounded frame rate at the silicon per-angle slot, not the compute floor."""
+    return 1e9 / (n_angles * silicon_angle_period_ns(n_angles))
+
+
 @dataclass
 class PacerStats:
     """Jitter record of one stream: absolute lateness of every slot."""

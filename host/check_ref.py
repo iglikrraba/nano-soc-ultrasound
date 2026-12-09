@@ -49,7 +49,9 @@ from host import ref_fp64 as fp
 
 GRID_X, GRID_Z = 256, 768
 X0_MM, X1_MM, Z0_MM, Z1_MM = -19.05, 19.05, 5.0, 35.0
-ANGLE_MS = 17.2
+#: Per-angle pacing comes from ``probe.silicon_angle_period_ns``: the measured
+#: A4 slot (18.0 / 21.8 / 22.5 ms), not the 15.73 ms DAS compute floor.
+ANGLE_MS = 18.0
 MIN_FRAMES = 6
 
 
@@ -121,12 +123,14 @@ class RfSender(threading.Thread):
     """Stream one fixed RF frame forever (until stop()) at the real pace."""
 
     def __init__(self, host: str, port: int, source: RFSource,
-                 seq0: int = 1, angle_ms: float = ANGLE_MS) -> None:
+                 seq0: int = 1, angle_ms: float | None = None) -> None:
         super().__init__(daemon=True, name="rf-sender")
         self.host = host
         self.port = port
         self.source = source
         self.seq0 = seq0
+        if angle_ms is None:
+            angle_ms = probe.silicon_angle_period_ns(source.n_pw) / 1e6
         self.angle_ms = angle_ms
         self.sent = 0
         self.error: str | None = None

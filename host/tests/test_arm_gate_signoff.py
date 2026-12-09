@@ -64,13 +64,16 @@ def test_stale_frame_is_a_failure() -> None:
     assert any("STALE_RF" in f for f in result.failures)
 
 
-def test_post_stop_frame_is_a_failure_by_default() -> None:
-    result = signoff.evaluate(1, _agg(post_stop=1), _ack())
+def test_post_stop_allowance_and_stale() -> None:
+    # The fabric holds three already-armed frames under the gate: they may
+    # drain cleanly, but no more, and none may carry STALE_RF.
+    assert signoff.evaluate(1, _agg(post_stop=3), _ack()).ok
+    result = signoff.evaluate(1, _agg(post_stop=4), _ack())
     assert not result.ok
     assert any("after the sender stopped" in f for f in result.failures)
-    # ... and is allowed when the caller knows one frame was in flight.
-    assert signoff.evaluate(
-        1, _agg(post_stop=1), _ack(), allow_post_stop=1).ok
+    stale = signoff.evaluate(1, _agg(post_stop=2, post_stop_stale=1), _ack())
+    assert not stale.ok
+    assert any("STALE_RF" in f for f in stale.failures)
 
 
 def test_crc_drops_and_missed_are_failures() -> None:
@@ -94,7 +97,7 @@ def test_check_ref_failure_is_a_failure() -> None:
 
 def test_low_frame_rate_is_a_failure() -> None:
     slow = _agg(frames=10)
-    slow.t_first, slow.t_last = 0.0, 0.5      # 18 FPS, below 90% of 63.6
+    slow.t_first, slow.t_last = 0.0, 0.5      # 18 FPS, below 90% of 55.5
     result = signoff.evaluate(1, slow, _ack())
     assert not result.ok
     assert any("FPS" in f for f in result.failures)

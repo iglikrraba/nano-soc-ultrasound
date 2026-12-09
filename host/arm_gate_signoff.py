@@ -10,16 +10,18 @@ the gate.
 For each ``N_pw`` in 1, 3, 5 it:
 
 1. streams a fixed RF source with ``host/rf_send`` -- the C sender, because the
-   Python probe cannot pace a 3/5-angle frame at the fabric's 21.2 / 12.7 FPS;
+   Python probe cannot pace a 3/5-angle frame at the measured A4 ceiling of
+   15.3 / 8.9 FPS;
 2. sends one ``US_DISP_CTRL_SET`` with the exact steered angle table and the
    aligned carotid ROI, and requires the control ACK to carry ``ARM_GATE``;
 3. reads fresh display frames for ``--seconds`` and checks, per frame:
    ``STALE_RF`` never set, ``ARM_GATE`` always set, CRC ok, no ``drops`` and no
    ``frames_missed`` delta;
 4. stops the sender and requires the stream to go quiet without exporting a
-   stale image (at most ``--allow-post-stop`` in-flight records, default 0);
-5. reports the observed FPS against the derived 63.6 / 21.2 / 12.7 and fails
-   below ``--min-fps-ratio`` 0.90;
+   stale image (at most ``--allow-post-stop`` in-flight records, default 3:
+   the frames the fabric had already armed);
+5. reports the observed FPS against the measured 55.5 / 15.3 / 8.9 ceiling and
+   fails below ``--min-fps-ratio`` 0.90;
 6. runs ``check_ref`` against the same source and requires **0 LSB** parity, so
    the ADR's "parity unchanged" half is evidence too (``--no-check-ref`` skips
    it for a dry run).
@@ -60,12 +62,18 @@ REPO = Path(__file__).resolve().parents[1]
 SENDER = REPO / "host" / "rf_send"
 ROI_ALIGNED = (120, 151, 135, 295)          # check_ref / display defaults
 ANGLE_PERIOD_NS = probe.ANGLE_PERIOD_NS
+ANGLE_PERIOD_NS = probe.ANGLE_PERIOD_NS
 MODES = (1, 3, 5)
 
 
 def expected_fps(n_pw: int) -> float:
-    """Derived frame rate: one 15.73 ms angle slot per plane wave."""
-    return 1e9 / (n_pw * ANGLE_PERIOD_NS)
+    """Compounded FPS at the measured A4 per-angle slot (ADR-0002).
+
+    15.73 ms/angle is the raw DAS compute floor. The 768 KiB accumulator does
+    not fit the A4's 337.5 KiB of M10K, so each compounded angle pays an F2S
+    DDR3 round trip: the measured ceiling is 58.11 / 16.01 / 9.24 FPS.
+    """
+    return probe.silicon_n_pw_fps(n_pw)
 
 
 def write_raw(samples: np.ndarray, path: Path) -> None:
@@ -175,7 +183,7 @@ class ModeResult:
 
 
 def evaluate(n_pw: int, agg: Aggregate, ack: proto.ControlPacket, *,
-             allow_post_stop: int = 0,
+             allow_post_stop: int = 3,
              min_fps_ratio: float = 0.90,
              check_ref_ok: bool | None = None) -> ModeResult:
     """Apply every ADR-0004 gate to one run.  Pure: no sockets, no timing."""
@@ -228,7 +236,8 @@ def _sender_argv(args: argparse.Namespace, raw: Path, npw: int,
         "--nax", str(samples.shape[1]), "--nel", str(samples.shape[2]),
         "--host", args.host, "--port", str(args.rf_port),
         "--repeat", "0", "--seq0", "1",
-        "--angle-us", str(ANGLE_PERIOD_NS // 1000), "--quiet",
+        "--angle-us", str(probe.silicon_angle_period_ns(npw) // 1000),
+        "--quiet",
     ]
 
 
@@ -338,7 +347,7 @@ def _stop(proc: subprocess.Popen) -> None:
 def _self_test() -> int:
     """Prove the gate logic offline: one clean run and the six ways to fail."""
     good = Aggregate(frames=60, gate_frames=60, telemetry=60,
-                     t_first=0.0, t_last=59 / 63.6,
+                     t_first=0.0, t_last=59 / expected_fps(1),
                      drops_first=0, drops_last=0,
                      missed_first=0, missed_last=0)
     ack = proto.ControlPacket(type=proto.CTRL_ACK,
@@ -352,7 +361,7 @@ def _self_test() -> int:
         "parity": (good, ack, {"check_ref_ok": False}),
         "no gate": (good, proto.ControlPacket(type=proto.CTRL_ACK,
                                               flags=proto.ACK_OK), {}),
-        "post-stop": (Aggregate(frames=2, gate_frames=2, post_stop=1,
+        "post-stop": (Aggregate(frames=2, gate_frames=2, post_stop=4,
                                 t_first=0.0, t_last=0.016), ack, {}),
         "drops": (Aggregate(frames=2, gate_frames=2, drops_first=0,
                             drops_last=3, t_first=0.0, t_last=0.016), ack, {}),
@@ -381,7 +390,9 @@ def _parse_args(argv=None) -> argparse.Namespace:
                    help="measuring window per mode (ADR-0004: 10 min)")
     p.add_argument("--idle-seconds", type=float, default=3.0,
                    help="window after the sender stops")
-    p.add_argument("--allow-post-stop", type=int, default=0)
+    p.add_argument("--allow-post-stop", type=int, default=3,
+                   help="in-flight records still allowed after the sender stops "
+                        "(the fabric has 3 already-armed frames; default 3)")
     p.add_argument("--min-fps-ratio", type=float, default=0.90)
     p.add_argument("--check-ref", dest="check_ref", action="store_true",
                    default=True,

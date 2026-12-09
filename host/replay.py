@@ -320,8 +320,9 @@ def parse_args(argv=None):
     ap.add_argument("--display-port", type=int, default=7000)
     ap.add_argument("--source", choices=("chirp", "carotid"), default="carotid")
     ap.add_argument("--n-pw", type=int, choices=(1, 3, 5), default=1)
-    ap.add_argument("--angle-ms", type=float, default=17.2,
-                    help="per-angle pacing period (17.2 ms -> ~58 FPS at N_pw=1)")
+    ap.add_argument("--angle-ms", type=float, default=None,
+                    help="per-angle pacing period (default: the measured A4 "
+                         "slot, 18.0 / 21.8 / 22.5 ms for N_pw 1/3/5)")
     ap.add_argument("--frames", type=int, default=0,
                     help="frames to send (0 = one pass, or forever with --loop)")
     ap.add_argument("--loop", action="store_true",
@@ -350,6 +351,8 @@ def parse_args(argv=None):
 
 def main(argv=None) -> int:
     args = parse_args(argv)
+    if args.angle_ms is None:
+        args.angle_ms = probe.silicon_angle_period_ns(args.n_pw) / 1e6
     if args.roi is None:
         args.roi = ROI_DEFAULT if args.align_t0 else ROI_LEGACY
     if len(args.roi) != 4:
