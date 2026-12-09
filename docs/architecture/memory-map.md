@@ -79,11 +79,18 @@ it.
 | --- | --- | --- |
 | `0xFFFF0000`–`0xFFFF03FF` | 1 KiB | `.text.boot`: reset entry, initial `WFE`/GO handshake |
 | `0xFFFF0400`–`0xFFFF07FF` | 1 KiB | `.vectors` (VBAR, 32-byte aligned) |
-| `0xFFFF0800`–`0xFFFFFBFF` | ~61 KiB | `.text`, `.rodata`, `.data`, `.bss`; loader window |
-| `0xFFFFFC00`–`0xFFFFFCBF` | 192 B | Core 1 stack, growing down from `__stack_top = 0xFFFFFC00` |
+| `0xFFFF0800`–`0xFFFFEBFF` | ~57 KiB | `.text`, `.rodata`, `.data`, `.bss`; the image must stop below `__stack_bottom` |
+| `0xFFFFEC00`–`0xFFFFFBFF` | 4 KiB | exception-mode stacks, sliced by `boot_trampoline.S` |
+| `0xFFFFFC00`–`0xFFFFFCBF` | 192 B | guard gap above `__stack_top = 0xFFFFFC00`; nothing grows into it |
 | `0xFFFFFCC0`–`0xFFFFFCFF` | 64 B | `CORE1_GO_WORD` (`0xFFFFFCC0`, magic `'CORE'`) |
 | `0xFFFFFD00`–`0xFFFFFDFF` | 256 B | gap, outside the image |
 | `0xFFFFFE00`–`0xFFFFFFFF` | 512 B | immutable release stub, entered by CPU1 at reset |
+
+The 4 KiB stack window is sliced by `boot_trampoline.S`, which points every
+banked exception-mode `SP` at its own slice before the GO handshake: `SVC` 2 KiB
+(`0xFFFFF400`–`0xFFFFFBFF`) for the boot and kernel stack, then `IRQ`, `FIQ`,
+`Abort` and `Undef` 512 B each down to `0xFFFFEC00`. No mode runs on a reset
+value, and an overrun hits the image-end `ASSERT` instead of the GO word.
 
 The loader writes only `0xFFFF0000`–`0xFFFFFBFF`, then `DSB`, then publishes
 `CORE1_GO_MAGIC` at `0xFFFFFCC0` and executes `SEV`. The stub performs
