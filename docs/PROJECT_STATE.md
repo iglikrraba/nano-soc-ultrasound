@@ -2,7 +2,7 @@
 
 > Injected into every session; keep under ~40 lines. Details belong in ADRs.
 
-**Updated:** 2026-12-09 (state correction)
+**Updated:** 2026-12-09 (deployed 0x8d91556a + fixed ARM driver/daemon)
 
 ## Verified working
 
@@ -12,34 +12,30 @@
   3.94/3.89/3.92 mm at N_pw 1/3/5; wall/lumen contrast 21.2/20.3/19.7 dB.
 - Tracker defaults retuned to the aligned geometry: x 120..151, z 135..295,
   ant 135..178, post 195..255, span 40..160. 2.57 ms scan vs 2.90 ms guard.
-  Mirrored in display.py, the four host tools and test_wall_tracker (675).
-- ADR-0004 **accepted + implemented**: `US_IOCTL_ARM` (cmd 14, 16 B), driver
-  queues a busy ARM and never re-arms on FRAME_DONE when gated; daemon arms
-  once per completed RF frame, `ENOTTY` → legacy, `-EINVAL` → stop.
-  `ARM_GATE` frame/ACK bits added; daemon tests 1987.
-- Appliance packaging: `mk_rootfs.sh` installs `us-beamformer.service`
-  (modprobe, cold-boot core1_loader + c1_peek --release, us_daemon),
-  `interfaces.d` end0/eth0, sysctl rmem 8/4 MiB. `soc-build/boot/
-  install_on_board.sh` re-applies all of it to a running rootfs.
-- Core 1 live: flags 0x23, lumen ~3 mm, scan_us ~1.1 ms. Freeze root cause
-  fixed (CCSIDR opc1=1); wrap fix crc32 `0x8d91556a` (**not deployed**; board
-  runs `0x2d56490b`). Fit: 11,926 ALM (75 %), 21,524 FF, 177 M10K, 79/84 DSP,
-  WNS +0.223, WHS +0.209, Fmax 102.28 MHz. GHDL full 256x768 parity 5/5
-  (2026-11-26, RTL unchanged); scaled 5/5 2026-12-06; full re-run not completed.
-- Offline: `host/rf_send.c`, arm-gate sign-off, docs guard, `check_offline.sh`; pytest 189; ADR-0002 A5 (64-bit F2S).
+- ADR-0004 deployed: `US_IOCTL_ARM` (cmd 14, 16 B) through the host-tested
+  `us_arm_decision.h` (14 checks). Busy ARM queued, no re-arm on FRAME_DONE
+  when gated, skip returns `+1`, `START`/`seq0` is a one-time token, torn bank
+  → `-EINVAL`. Probe maps the CSR window before its first register read.
+- Core 1 live: `0x8d91556a` deployed and alive through a wrap; `c1_peek`
+  reports it, `0xFFD040C0 = 0x000000FA`, flags 0x23, lumen ~3 mm,
+  scan_us ~1.1 ms. Free-running ceiling 58.11 / 16.01 / 9.24 FPS at
+  N_pw 1/3/5 (17.21 / 62.46 / 108.2 ms per compounded frame); `us_daemon`
+  CPU 11.09 / 24.7 / 39.9 ms.
+- Fit: 11,926 ALM (75 %), 21,524 FF, 177 M10K, 79/84 DSP; `divclk` WNS
+  +0.223 (85 °C) / +0.185 ns (0 °C), Fmax 102.28 MHz. Worst setup paths are
+  `das_array` lane 11, not the sequencer.
+- Offline: `check_offline.sh` green, pytest 192, `make -C sw/hps/driver check`
+  14/14; GHDL 256x768 parity 5/5 (2026-11-26) + scaled 5/5 (2026-12-06).
 
 ## Known gaps (Milestone C)
 
-- **Arm-gate live sign-off open**: the host NIC/board link dropped before this
-  revision could be deployed. The driver now exists:
-  `make -C host && uv run python -m host.arm_gate_signoff --host
-  192.168.10.2` (10 min per N_pw, gate/no-stale/CRC/drops/FPS). Redeploy
-  `core1.bin` + the ADR-0004 `us_daemon`/`us_beamformer.ko` set first.
+- Arm-gate live sign-off (`host.arm_gate_signoff --host 192.168.10.2`) is the
+  remaining board step: 10 min per N_pw (gate/no-stale/CRC/drops/FPS).
 
-## Next three tasks
+## Next decision (Step 4 handoff, Path A vs B)
 
-1. Copy `core1_loader` into `soc-build/boot` (the bundle lacks it, so the
-   script aborts), apply `install_on_board.sh`, run the sign-off above.
-2. Deploy `core1.bin` (`0x8d91556a`); confirm `frames_missed` 0 across a wrap.
-3. Flip the `arm_gate=1` module default after that evidence; then `capture
-   --suite` with `host/rf_send` for true N_pw 3/5 FPS.
+- **Path A**: overlap the sequencer's serialized `F2S_1`/`F2S_2` waits and the
+  384-clk `ACC_LOAD` cadence in RTL (new ALM/FF, needs an ADR if any frozen
+  interface moves).
+- **Path B**: freeze RTL and align the sign-off pacing to the measured
+  58.11 / 16.01 / 9.24 FPS ceiling.

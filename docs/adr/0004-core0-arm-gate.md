@@ -65,8 +65,9 @@ Semantics:
   `STATUS.IDLE` what to do with the bank it was given.
 - `STATUS.IDLE` set and `bank == FRAME_SEQ & 1`: arm `FRAME_SEQ` now.
 - `STATUS.IDLE` set and `bank != FRAME_SEQ & 1`: the completed frame is the one
-  *after* the fabric's next frame. **Skip** it (return 0, count `arm_skipped`)
-  and leave the fabric idle; at most one completed frame is discarded at the
+  *after* the fabric's next frame. **Skip** it (return `+1`, count
+  `arm_skipped`) and leave the fabric idle; at most one completed frame is
+  discarded at the
   start of a stream, and the next completion has the matching parity.
 - A frame in flight and `bank == (FRAME_SEQ + 1) & 1`: **queue** it in
   `arm_pending`; `FRAME_DONE` arms it. `ARM` never returns `-EBUSY`: the
@@ -75,7 +76,10 @@ Semantics:
   bank the fabric is reading right now. That is the torn-bank failure this ADR
   exists to prevent; return `-EINVAL` and let the daemon stop.
 - Arm is idempotent for the frame the driver last armed (including the
-  calibration frame `START` armed): a retry must not restart a frame.
+  calibration frame `START` armed): a retry must not restart a frame. The
+  `START` calibration arm is a one-time token, not part of the caller-sequence
+  idempotency set: a sender that reuses that number must not be mistaken for
+  the retry, or a torn bank is hidden.
 - `STOP` clears the armed and pending state. `START` refreshes the published
   `FRAME_SEQ` from the CSR and arms one frame on the bank it names — the
   calibration frame on a fresh fabric — because no RF has arrived yet.
@@ -108,7 +112,7 @@ and then decides from the fabric's own state (never from `frame_seq`):
 
 ```
 IDLE  && bank == FRAME_SEQ & 1          -> arm FRAME_SEQ now
-IDLE  && bank != FRAME_SEQ & 1          -> skip (return 0, arm_skipped++)
+IDLE  && bank != FRAME_SEQ & 1          -> skip (return +1, arm_skipped++)
 BUSY  && bank == (FRAME_SEQ + 1) & 1    -> queue for FRAME_DONE
 BUSY  && bank == FRAME_SEQ & 1          -> -EINVAL (torn bank: ingest overwrote
                                             the bank being read)
