@@ -174,13 +174,14 @@ SYSCTL
 
 	# ifupdown fragment. The Debian trixie kernel names the SoC EMAC `end0`
 	# (systemd's predictable names); older images and the boot/README runbook
-	# say `eth0`. Configure both with allow-hotplug so ifupdown only touches
-	# the name that actually exists, and a rename cannot strand the board.
+	# say `eth0`. `auto end0` is what ifup -a needs at boot: allow-hotplug
+	# only fires on a udev add event, and the EMAC is already registered by
+	# the time networking.service runs. eth0 stays as the legacy fallback.
 	cat > "$out/interfaces-us-beamformer" <<NET
 # Managed by boot/mk_rootfs.sh. end0 is the trixie predictable name for the
-# Cyclone V EMAC1 (KSZ9031); eth0 is the legacy name. allow-hotplug brings up
-# whichever one the kernel registered, and ignores the other.
-allow-hotplug end0
+# Cyclone V EMAC1 (KSZ9031); eth0 is the legacy name. auto brings end0 up at
+# boot (allow-hotplug alone misses an interface that is already registered).
+auto end0
 iface end0 inet static
 	address $IPADDR/$PREFIXLEN
 	gateway $GATEWAY
@@ -240,9 +241,12 @@ install -D -m 0644 "$HERE/us-beamformer.service" /etc/systemd/system/us-beamform
 install -D -m 0644 "$HERE/99-us-beamformer.conf" /etc/sysctl.d/99-us-beamformer.conf
 install -D -m 0644 "$HERE/interfaces-us-beamformer" /etc/network/interfaces.d/us-beamformer
 
-# ifupdown only reads interfaces.d when the main file sources it. Add the
-# source line once; leave an existing one alone.
+# ifupdown only reads interfaces.d when the main file sources it. Drop any
+# stale `auto eth0` stanza first: the trixie kernel names the EMAC end0, so
+# `ifup -a` would fail on the missing eth0 before it ever reaches the source
+# line. Then add the source line once; leave an existing one alone.
 mkdir -p /etc/network/interfaces.d
+sed -i '/^auto eth0$/,/^$/d' /etc/network/interfaces 2>/dev/null || true
 if ! grep -qs 'interfaces\.d' /etc/network/interfaces; then
 	printf '\nsource /etc/network/interfaces.d/*\n' >> /etc/network/interfaces
 fi
@@ -264,7 +268,10 @@ systemctl restart us-beamformer.service
 systemctl --no-pager --full status us-beamformer.service || true
 
 say "Telemetry"
-[ -f /root/c1_peek ] || install -m 0755 "$HERE/c1_peek" /root/c1_peek
+# Always replace the console copy: a stale /root/c1_peek bakes in the old
+# image fingerprint and then refuses --release on the image it was just given.
+install -D -m 0755 "$HERE/c1_peek" /root/c1_peek
+install -D -m 0644 "$HERE/core1.bin" /root/core1.bin
 /root/c1_peek 2>/dev/null | head -20 || true
 cat /proc/sys/net/core/rmem_max
 INSTALL
@@ -340,6 +347,11 @@ fi
 # customize hook) and the scp-able soc-build/boot directory.
 write_appliance "$STAGE/appliance"
 write_appliance "$ARTIFACTS"
+# install_on_board.sh refuses to run without this, and the bundle is meant to
+# be scp-able on its own. The image gets it from bin/ in the customize hook.
+if [ -f "$STAGE/bin/core1_loader" ]; then
+	cp "$STAGE/bin/core1_loader" "$ARTIFACTS/core1_loader"
+fi
 say "Appliance files staged in $STAGE/appliance and $ARTIFACTS"
 ls -l "$ARTIFACTS/us-beamformer.service" "$ARTIFACTS/install_on_board.sh"
 
