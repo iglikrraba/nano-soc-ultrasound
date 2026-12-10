@@ -23,6 +23,10 @@
 --     own `row_ready` is the launch condition for row z.
 --   * the F2S_1 accumulator read of angle a+1 does not start until the final
 --     ACC_POOL BRESP of angle a returned (`f2s2_done`), the BVALID barrier.
+--   * *intra*-angle, the accumulator round trip is overlapped with the DAS
+--     compute (ADR-0002 Amendment 7): `acc_mem` and the result rows are
+--     ping-ponged, row z+1's F2S_1 read and row z's F2S_2 write run while the
+--     lanes form row z, and only the inter-angle barrier is serialised.
 --   * the last 7 pixel rows come from a zero flush (input rows 768..774), so
 --     output row 767 is a full centred-Hilbert window and FRAME_DONE fires
 --     strictly after its final PIXEL_POOL BRESP.
@@ -173,9 +177,8 @@ end entity cpcw_sequencer;
 architecture rtl of cpcw_sequencer is
 
     type t_state is (
-        IDLE, CLEAR, ANGLE_SETUP, ANGLE_PRE, ANGLE_PRE2, ROW_GEOM, ROW_WAIT, ACC_RD,
-        APOD_LOAD, ROW_RUN, ROW_DRAIN, ACC_LOAD, ACC_LOAD2, ACC_WR, ROW_NEXT,
-        ANGLE_END, ACC_WR_WAIT, FLUSH, FRAME_END
+        IDLE, CLEAR, ANGLE_SETUP, ANGLE_PRE, ANGLE_PRE2, ROW_GEOM, ROW_WAIT,
+        APOD_LOAD, ROW_RUN, ROW_DRAIN, ROW_NEXT, ANGLE_END, FLUSH, FRAME_END
     );
     signal state : t_state := IDLE;
 
@@ -229,34 +232,36 @@ architecture rtl of cpcw_sequencer is
     signal pa_d    : t_acc := (others => '0');
     signal oc_d    : unsigned(7 downto 0) := (others => '0');
 
-    -- Accumulator row buffer: 128 x 64 bit, written by the F2S_1 beat stream
-    -- and read as one Q28.4 int32 per pixel.
-    type t_pair_mem is array (0 to 127) of std_logic_vector(63 downto 0);
+    -- Accumulator row buffer: 256 x 64 bit = two 128-beat banks.  Bank
+    -- `acc_bank` is the row the lanes are compounding; bank `pf_bank` is the
+    -- row F2S_1 is prefetching, so the read round trip runs under the compute.
+    type t_pair_mem is array (0 to 255) of std_logic_vector(63 downto 0);
     signal acc_mem : t_pair_mem := (others => (others => '0'));
     attribute ramstyle : string;
     attribute ramstyle of acc_mem : signal is "M10K";
     signal acc_wr_en   : std_logic := '0';
-    signal acc_wr_addr : unsigned(6 downto 0) := (others => '0');
+    signal acc_wr_addr : unsigned(7 downto 0) := (others => '0');
     signal acc_wr_data : std_logic_vector(63 downto 0) := (others => '0');
-    signal acc_rd_addr : unsigned(6 downto 0) := (others => '0');
+    signal acc_rd_addr : unsigned(7 downto 0) := (others => '0');
     signal acc_rd_q    : std_logic_vector(63 downto 0) := (others => '0');
 
-    -- Per-row int32 result buffer for the ACC_POOL write
-    type t_word_mem is array (0 to 127) of t_acc;
+    -- Per-row int32 result buffer for the ACC_POOL write, one 128-word bank
+    -- per ping-pong phase.  The combine writes bank `acc_bank` while the
+    -- writer drains bank `aw_bank`.
+    type t_word_mem is array (0 to 255) of t_acc;
     signal row_even : t_word_mem := (others => (others => '0'));
     signal row_odd  : t_word_mem := (others => (others => '0'));
     attribute ramstyle of row_even : signal is "M10K";
     attribute ramstyle of row_odd  : signal is "M10K";
     signal rowe_we   : std_logic := '0';
-    signal rowe_addr : unsigned(6 downto 0) := (others => '0');
+    signal rowe_addr : unsigned(7 downto 0) := (others => '0');
     signal rowe_data : t_acc := (others => '0');
     signal rowo_we   : std_logic := '0';
-    signal rowo_addr : unsigned(6 downto 0) := (others => '0');
+    signal rowo_addr : unsigned(7 downto 0) := (others => '0');
     signal rowo_data : t_acc := (others => '0');
-    signal accw_addr : unsigned(6 downto 0) := (others => '0');
+    signal accw_addr : unsigned(7 downto 0) := (others => '0');
     signal rowe_out  : t_acc := (others => '0');
     signal rowo_out  : t_acc := (others => '0');
-    signal accw_data : std_logic_vector(63 downto 0) := (others => '0');
 
     -- Pixel beat FIFO (decouples the free-running log pipeline from AXI)
     type t_beat_fifo is array (0 to 31) of std_logic_vector(63 downto 0);
@@ -277,13 +282,35 @@ architecture rtl of cpcw_sequencer is
     signal pix_din     : std_logic_vector(63 downto 0) := (others => '0');
     signal pix_dvalid  : std_logic := '0';
 
-    -- ACC writer
+    -- ACC writer: streaming feed + intra-angle bank ping-pong
+    type t_aw_state is (AW_IDLE, AW_FEED);
+    type t_res_base is array (0 to 1) of unsigned(31 downto 0);
+    signal aw_state    : t_aw_state := AW_IDLE;
+    signal aw_bank     : unsigned(0 downto 0) := (others => '0');
+    signal aw_next     : unsigned(0 downto 0) := (others => '0');
+    signal aw_rd_cnt   : unsigned(7 downto 0) := (others => '0');
+    signal aw_mv       : std_logic := '0';
+    signal sk0         : std_logic_vector(63 downto 0) := (others => '0');
+    signal sk1         : std_logic_vector(63 downto 0) := (others => '0');
+    signal sk_n        : unsigned(1 downto 0) := (others => '0');
+    signal aw_outstanding : std_logic := '0';
+    signal res_pending : std_logic_vector(1 downto 0) := (others => '0');
+    signal res_base    : t_res_base := (others => (others => '0'));
+    signal res_we      : std_logic := '0';
+    signal res_bank_w  : unsigned(0 downto 0) := (others => '0');
+    signal res_base_w  : unsigned(31 downto 0) := (others => '0');
+    signal acc_bank    : unsigned(0 downto 0) := (others => '0');
+    signal pf_bank     : unsigned(0 downto 0) := (others => '0');
+    signal pf_beat     : unsigned(6 downto 0) := (others => '0');
+    signal pf_done     : std_logic := '0';
+    signal need_rd     : std_logic;
+    signal need_wr     : std_logic;
+
+    -- ACC writer command/feed ports
     signal accw_start  : std_logic := '0';
     signal accw_base   : unsigned(31 downto 0) := (others => '0');
-    signal accw_beat   : unsigned(6 downto 0) := (others => '0');
     signal accw_din    : std_logic_vector(63 downto 0) := (others => '0');
     signal accw_dvalid : std_logic := '0';
-    signal accw_feed   : std_logic := '0';
 
     -- F2S_2 final mux (one driver for the entity outputs)
     signal f2s2_din_m  : std_logic_vector(63 downto 0) := (others => '0');
@@ -304,8 +331,6 @@ architecture rtl of cpcw_sequencer is
 
     -- Generic settle counter
     signal wait_cnt : unsigned(3 downto 0) := (others => '0');
-
-    signal f2s1_wcnt : unsigned(6 downto 0) := (others => '0');
 
     signal err_r : std_logic := '0';
     signal last_rmax : unsigned(16 downto 0) := (others => '0');
@@ -343,8 +368,9 @@ begin
     f2s0_row_max <= g_rmax;
 
     -- Registered accumulator read: address is the column of the pixel that
-    -- will be combined next cycle, so `acc_rd_q` and `oc_d` line up.
-    acc_rd_addr <= out_col(7 downto 1);
+    -- will be combined next cycle, so `acc_rd_q` and `oc_d` line up.  The bank
+    -- is the row being computed, never the row being prefetched.
+    acc_rd_addr <= acc_bank & out_col(7 downto 1);
 
     process (clk)
     begin
@@ -353,17 +379,7 @@ begin
                 acc_mem(to_integer(acc_wr_addr)) <= acc_wr_data;
             end if;
             acc_rd_q <= acc_mem(to_integer(acc_rd_addr));
-        end if;
-    end process;
 
-    acc_word <= signed(acc_rd_q(31 downto 0)) when oc_d(0) = '0' else
-                signed(acc_rd_q(63 downto 32));
-
-    -- Row result buffer read ports (one word per beat, two banks).
-    -- Written on the combine stage, read by the ACC writer.
-    process (clk)
-    begin
-        if rising_edge(clk) then
             if rowe_we = '1' then
                 row_even(to_integer(rowe_addr)) <= rowe_data;
             end if;
@@ -374,6 +390,115 @@ begin
             rowo_out <= row_odd(to_integer(accw_addr));
         end if;
     end process;
+
+    acc_word <= signed(acc_rd_q(31 downto 0)) when oc_d(0) = '0' else
+                signed(acc_rd_q(63 downto 32));
+
+    ---------------------------------------------------------------------------
+    -- Streaming ACC_POOL writer (ADR-0002 Amendment 7).
+    --
+    -- The main FSM publishes a completed result row as a one-cycle `res_we`
+    -- pulse into bank `res_bank_w`.  This process drains banks in row order
+    -- (`aw_next` alternates 0,1,0,... and is reset at each angle setup), one
+    -- 1 KiB F2S_2 run per row.  A 2-entry skid FIFO decouples the registered
+    -- M10K read from the writer's `din_ready`: reads and pushes continue while
+    -- the writer stalls, and a beat is offered every clock whenever the bus
+    -- engine accepts one.  The run is one burst, so `aw_outstanding` is the
+    -- inter-angle BVALID barrier the main FSM waits on in ANGLE_END.
+    ---------------------------------------------------------------------------
+    process (clk)
+        variable n : unsigned(2 downto 0);
+    begin
+        if rising_edge(clk) then
+            if rst_n = '0' or frame_start = '1' then
+                aw_state      <= AW_IDLE;
+                aw_bank       <= (others => '0');
+                aw_next       <= (others => '0');
+                aw_rd_cnt     <= (others => '0');
+                aw_mv         <= '0';
+                sk0           <= (others => '0');
+                sk1           <= (others => '0');
+                sk_n          <= (others => '0');
+                aw_outstanding<= '0';
+                res_pending   <= (others => '0');
+                res_base      <= (others => (others => '0'));
+                accw_start    <= '0';
+                accw_base     <= (others => '0');
+            else
+                accw_start <= '0';
+
+                if state = ANGLE_SETUP then
+                    aw_next <= (others => '0');
+                end if;
+
+                if res_we = '1' then
+                    res_pending(to_integer(res_bank_w)) <= '1';
+                    res_base(to_integer(res_bank_w))    <= res_base_w;
+                end if;
+
+                if f2s2_done = '1' then
+                    aw_outstanding <= '0';
+                end if;
+
+                case aw_state is
+                    when AW_IDLE =>
+                        aw_mv     <= '0';
+                        if aw_outstanding = '0' and
+                           res_pending(to_integer(aw_next)) = '1' then
+                            aw_bank    <= aw_next;
+                            accw_base  <= res_base(to_integer(aw_next));
+                            accw_start <= '1';
+                            aw_next    <= not aw_next;
+                            aw_rd_cnt  <= (others => '0');
+                            sk0        <= (others => '0');
+                            sk1        <= (others => '0');
+                            sk_n       <= (others => '0');
+                            aw_outstanding <= '1';
+                            aw_state   <= AW_FEED;
+                        end if;
+
+                    when AW_FEED =>
+                        n := resize(sk_n, 3);
+                        -- Pop the beat the writer accepted this cycle.
+                        if sk_n > 0 and f2s2_dready = '1' then
+                            sk0 <= sk1;
+                            n   := n - 1;
+                        end if;
+                        -- Push the M10K output whose address was issued last
+                        -- cycle.  A read is only issued when the resulting
+                        -- data is guaranteed a slot, so this never drops.
+                        if aw_mv = '1' then
+                            if n = 0 then
+                                sk0 <= std_logic_vector(rowo_out) &
+                                       std_logic_vector(rowe_out);
+                            else
+                                sk1 <= std_logic_vector(rowo_out) &
+                                       std_logic_vector(rowe_out);
+                            end if;
+                            n := n + 1;
+                        end if;
+                        sk_n <= resize(n, 2);
+                        -- Issue the next beat's read while the FIFO can take
+                        -- its data next cycle.
+                        if aw_rd_cnt < 128 and n < 2 then
+                            aw_rd_cnt <= aw_rd_cnt + 1;
+                            aw_mv     <= '1';
+                        else
+                            aw_mv     <= '0';
+                        end if;
+                        -- All 128 beats issued, none in flight, FIFO drained.
+                        if aw_rd_cnt = 128 and aw_mv = '0' and n = 0 then
+                            res_pending(to_integer(aw_bank)) <= '0';
+                            aw_state  <= AW_IDLE;
+                        end if;
+                end case;
+            end if;
+        end if;
+    end process;
+
+    accw_addr   <= aw_bank & aw_rd_cnt(6 downto 0);
+    accw_din    <= sk0;
+    accw_dvalid <= '1' when aw_state = AW_FEED and sk_n > 0 else '0';
 
     ---------------------------------------------------------------------------
     -- Pixel beat FIFO + writer.  The log pipeline is free-running (one code
@@ -462,20 +587,6 @@ begin
     end process;
 
     ---------------------------------------------------------------------------
-    -- ACC writer feed: stream the 128 x 64-bit row buffer to F2S_2.  This is
-    -- only used on non-final angles; the final angle uses the pixel writer.
-    ---------------------------------------------------------------------------
-    -- One-cycle-prefetch read: addr is beat+1 while beat is presented, so the
-    -- registered output that arrives on the acceptance edge is the next beat.
-    -- Registered read: address is the beat being loaded.  ACC_LOAD waits one
-    -- clock for the M10K output, ACC_LOAD2 captures it, ACC_WR presents it and
-    -- waits for the writer's ready; a 3-clock beat cadence is far inside the
-    -- 2,048-clock row budget and keeps the buffer an inferred block RAM.
-    accw_addr <= accw_beat;
-    accw_din    <= accw_data;
-    accw_dvalid <= accw_feed and f2s2_dready when accw_beat < 128 else '0';
-
-    ---------------------------------------------------------------------------
     -- F2S_2 output mux.  The two writers are mutually exclusive by angle.
     ---------------------------------------------------------------------------
     f2s2_din_m  <= pix_din    when pix_en = '1' else accw_din;
@@ -550,16 +661,18 @@ begin
                 frame_start  <= '0';
                 frame_done   <= '0';
                 pix_en       <= '0';
-                accw_start   <= '0';
-                accw_base    <= (others => '0');
-                accw_beat    <= (others => '0');
-                accw_feed    <= '0';
+                res_we       <= '0';
+                res_bank_w   <= (others => '0');
+                res_base_w   <= (others => '0');
+                acc_bank     <= (others => '0');
+                pf_bank      <= (others => '0');
+                pf_beat      <= (others => '0');
+                pf_done      <= '0';
                 clr_col      <= (others => '0');
                 clr_bank     <= (others => '0');
                 fl_row       <= (others => '0');
                 fl_col       <= (others => '0');
                 wait_cnt     <= (others => '0');
-                f2s1_wcnt    <= (others => '0');
                 apod_i       <= (others => '0');
                 row_gain_l   <= (others => '0');
                 geom_rd_row  <= (others => '0');
@@ -584,7 +697,6 @@ begin
                 f2s0_start <= '0';
                 row_start  <= '0';
                 f2s1_start <= '0';
-                accw_start <= '0';
                 fill_rst   <= '0';
                 frame_start<= '0';
                 frame_done <= '0';
@@ -594,10 +706,14 @@ begin
                 acc_wr_en  <= '0';
                 rowe_we    <= '0';
                 rowo_we    <= '0';
-                accw_feed  <= '0';
+                res_we     <= '0';
 
                 if f2s0_err = '1' or f2s1_err = '1' or f2s2_err = '1' then
                     err_r <= '1';
+                end if;
+
+                if f2s1_done = '1' then
+                    pf_done <= '1';
                 end if;
 
                 -----------------------------------------------------------------
@@ -661,24 +777,26 @@ begin
                     else
                         if oc_d(0) = '0' then
                             rowe_we   <= '1';
-                            rowe_addr <= oc_d(7 downto 1);
+                            rowe_addr <= acc_bank & oc_d(7 downto 1);
                             rowe_data <= comb;
                         else
                             rowo_we   <= '1';
-                            rowo_addr <= oc_d(7 downto 1);
+                            rowo_addr <= acc_bank & oc_d(7 downto 1);
                             rowo_data <= comb;
                         end if;
                     end if;
                 end if;
 
                 -----------------------------------------------------------------
-                -- F2S_1 beat capture during ACC_RD.
+                -- F2S_1 prefetch capture.  The read was issued while the
+                -- previous row computed; its beats land in the other
+                -- accumulator bank, never the one the lanes are reading.
                 -----------------------------------------------------------------
-                if state = ACC_RD and f2s1_dvalid = '1' then
+                if f2s1_dvalid = '1' then
                     acc_wr_en   <= '1';
-                    acc_wr_addr <= f2s1_wcnt;
+                    acc_wr_addr <= pf_bank & pf_beat;
                     acc_wr_data <= f2s1_dout;
-                    f2s1_wcnt   <= f2s1_wcnt + 1;
+                    pf_beat     <= pf_beat + 1;
                 end if;
 
                 -----------------------------------------------------------------
@@ -743,12 +861,24 @@ begin
                         out_count <= (others => '0');
                         pcol    <= (others => '0');
                         pbeat   <= (others => '0');
+                        -- Each angle restarts the ping-pong at bank 0.
+                        acc_bank <= (others => '0');
+                        pf_bank  <= (others => '0');
+                        pf_beat  <= (others => '0');
+                        pf_done  <= '0';
                         -- Drop the watermark to zero *before* the reader
                         -- latches its command, or the previous angle's last
                         -- row_min would look like a non-monotonic regression.
                         g_rmin <= (others => '0');
                         g_rmax <= (others => '0');
                         wait_cnt   <= (others => '0');
+                        -- The previous angle's last ACC_POOL BRESP returned in
+                        -- ANGLE_END, so row 0's accumulator read is safe here;
+                        -- it hides under the geometry/APOD setup.
+                        if angle_i /= 0 then
+                            f2s1_start <= '1';
+                            f2s1_base  <= acc_l;
+                        end if;
                         -- Pixels start leaving the final angle's post chain
                         -- seven rows into that angle, so the writer must be
                         -- live from the angle's start, not from ANGLE_END.
@@ -821,22 +951,14 @@ begin
                     when ROW_WAIT =>
                         -- The reader raises row_ready when write_k has reached
                         -- floor(row_max)+1, i.e. the interpolation partner of
-                        -- the last active tap is resident.
-                        if f2s0_row_ready = '1' then
-                            f2s1_wcnt <= (others => '0');
-                            if angle_i /= 0 then
-                                f2s1_start <= '1';
-                                f2s1_base  <= acc_l + shift_left(resize(row_i, 32), 10);
-                                state      <= ACC_RD;
-                            else
-                                wait_cnt <= (others => '0');
-                                state    <= ROW_RUN;
-                            end if;
-                        end if;
-
-                    when ACC_RD =>
-                        -- Wait for the 128-beat row plus the engine's done.
-                        if f2s1_done = '1' then
+                        -- the last active tap is resident.  A compounded row
+                        -- also waits for its prefetched accumulator bank and
+                        -- for the result bank it is about to overwrite to have
+                        -- been drained by the writer.
+                        if f2s0_row_ready = '1' and
+                           (need_rd = '0' or pf_done = '1') and
+                           (need_wr = '0' or
+                            res_pending(to_integer(acc_bank)) = '0') then
                             wait_cnt <= (others => '0');
                             state    <= ROW_RUN;
                         end if;
@@ -853,6 +975,17 @@ begin
                         out_col   <= (others => '0');
                         out_count <= (others => '0');
                         mask_cnt  <= (others => '0');
+                        -- Prefetch row z+1's compounded accumulator into the
+                        -- other bank while the lanes form row z.
+                        if need_rd = '1' and
+                           row_i /= resize(rows_cfg - 1, C_ROW_DEPTH_AW) then
+                            f2s1_start <= '1';
+                            f2s1_base  <= acc_l +
+                                          shift_left(resize(row_i + 1, 32), 10);
+                            pf_bank    <= not acc_bank;
+                            pf_beat    <= (others => '0');
+                            pf_done    <= '0';
+                        end if;
                         state     <= ROW_DRAIN;
 
                     when ROW_DRAIN =>
@@ -865,55 +998,38 @@ begin
                             if angle_i = npw_l - 1 then
                                 state <= ROW_NEXT;
                             else
-                                accw_start <= '1';
-                                accw_base  <= acc_l + shift_left(resize(row_i, 32), 10);
-                                accw_beat  <= (others => '0');
-                                accw_feed  <= '0';
-                                state      <= ACC_LOAD;
+                                -- Hand the completed result row to the streaming
+                                -- writer; the write itself overlaps the next
+                                -- row's compute (ADR-0002 Amendment 7).
+                                res_we     <= '1';
+                                res_bank_w <= acc_bank;
+                                res_base_w <= acc_l +
+                                              shift_left(resize(row_i, 32), 10);
+                                state      <= ROW_NEXT;
                             end if;
-                        end if;
-
-                    when ACC_LOAD =>
-                        state <= ACC_LOAD2;
-
-                    when ACC_LOAD2 =>
-                        accw_data <= std_logic_vector(rowo_out) &
-                                     std_logic_vector(rowe_out);
-                        accw_feed <= '1';
-                        state     <= ACC_WR;
-
-                    when ACC_WR =>
-                        accw_feed <= '1';
-                        if accw_feed = '1' and f2s2_dready = '1' then
-                            if accw_beat = 127 then
-                                accw_feed <= '0';
-                                state     <= ACC_WR_WAIT;
-                            else
-                                accw_beat <= accw_beat + 1;
-                                accw_feed <= '0';
-                                state     <= ACC_LOAD;
-                            end if;
-                        end if;
-
-                    when ACC_WR_WAIT =>
-                        if f2s2_done = '1' or f2s2_busy = '0' then
-                            state <= ROW_NEXT;
                         end if;
 
                     when ROW_NEXT =>
                         if row_i = resize(rows_cfg - 1, C_ROW_DEPTH_AW) then
                             state <= ANGLE_END;
                         else
-                            row_i   <= row_i + 1;
+                            row_i    <= row_i + 1;
+                            acc_bank <= not acc_bank;
                             out_count <= (others => '0');
                             wait_cnt  <= (others => '0');
                             state     <= ROW_GEOM;
                         end if;
 
                     when ANGLE_END =>
-                        -- The last row's ACC write is complete here; the RF
-                        -- reader has issued all 1792 rows and is draining.
-                        if f2s0_done = '1' or f2s0_busy = '0' then
+                        -- The RF reader has issued every row and is draining.
+                        -- Before another angle may issue its first F2S_1 read,
+                        -- every ACC_POOL write of this angle must have seen its
+                        -- final BRESP: `aw_outstanding` clears on the engine's
+                        -- done pulse (WLAST is not completion) and
+                        -- `res_pending` proves the last row was actually fed.
+                        if (f2s0_done = '1' or f2s0_busy = '0') and
+                           (angle_i = npw_l - 1 or
+                            (aw_outstanding = '0' and res_pending = "00")) then
                             if angle_i = npw_l - 1 then
                                 fl_row <= (others => '0');
                                 fl_col <= (others => '0');
@@ -958,6 +1074,11 @@ begin
     end process;
 
     last_ang <= '1' when angle_i = npw_l - 1 else '0';
+    -- Every angle except the first reads the running compound; every angle
+    -- except the final one writes it back.  The final angle reads it so its
+    -- own DAS can be added before the Hilbert chain (N_pw = 1 is both).
+    need_rd  <= '1' when angle_i /= 0 else '0';
+    need_wr  <= '1' when angle_i /= npw_l - 1 else '0';
 
     frame_seq <= seq_cnt;
     angle_seq <= angle_i;

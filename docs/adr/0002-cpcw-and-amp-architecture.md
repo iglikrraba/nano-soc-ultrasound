@@ -420,3 +420,102 @@ Consequences:
 - Recovering the compute floor needs the accumulator on chip: a larger M10K
   budget, a shorter external round trip, or fewer/larger pixels per angle. That
   is a new ADR, not a tuning change. ADR-0002 A5 remains correct for the width.
+
+
+## Amendment 7 — 2026-12-09: intra-angle accumulator overlap (Path A)
+
+Amendment 6 measured 21.64 ms per angle at `N_pw` 5 against a 15.73 ms DAS
+compute slot. The 5.9 ms gap is **sequencer serialisation, not memory
+bandwidth**: `cpcw_sequencer` stops the 2,048-clock DAS row to read the previous
+compounded row (`F2S_1`), and stops again to write the new one (`F2S_2`) at a
+three-clock beat cadence. Both round trips are one row of 1 KiB in a stream that
+can run while the lanes compute, so the fix is scheduling, not a new interface.
+
+This amendment is an RTL-only change. The CSR map, the wire format, the Q
+formats, the pool geometry and the AXI widths are untouched; `ACC_POOL` still
+holds the running int32 compound and the `BVALID` barrier is unchanged.
+
+### 7.1 Streaming `ACC_WR`
+
+The `ACC_LOAD -> ACC_LOAD2 -> ACC_WR` beat cadence is replaced by a streaming
+feed with a two-entry skid FIFO between the registered M10K read and the bus
+engine's `din_ready`. A beat is offered every clock whenever the writer accepts
+one; the FIFO absorbs the writer's `W_BUILD`/`W_SEND` stalls instead of stalling
+the row FSM, and the sequencer's third clock is gone from every ACC beat. The
+`axi3_dma_write` W-channel still paces the bus at its own rate, which is why the
+saving is realised through §7.2 rather than claimed as bus bandwidth here. On
+its own the feed turns a write that blocked the row FSM into one that runs in
+the background.
+
+### 7.2 Ping-pong accumulator and result rows
+
+`acc_mem` and the per-parity result buffers (`row_even`, `row_odd`) become two
+banks each. For compounded angle `a` and row `z`:
+
+- row `z+1`'s `F2S_1` read is issued when row `z`'s DAS compute starts and is
+  captured into the other `acc_mem` bank while the lanes compute row `z`;
+- row `z`'s `F2S_2` `ACC_POOL` write is issued when its result bank is complete
+  and drains from the other result bank while row `z+1` computes.
+
+The two banks cost **no extra M10K in the fit**: the 64-bit `acc_mem` already
+needed two M10K blocks at 128 deep, and a 256 × 32-bit result bank still fits
+one M10K each. Measured: **177/270 M10K, unchanged**. **DSP count is unchanged**
+— the change is muxes, counters and block RAM, and it does not touch the
+`das_array` lane 11 timing path.
+
+The first row of a compounded angle cannot be prefetched across the angle
+boundary; its `F2S_1` read is issued once the previous angle has drained and is
+hidden under the row geometry/APOD setup. One row per angle remains serialised.
+
+### 7.3 Invariants this amendment does **not** relax
+
+1. **Inter-angle `BVALID` barrier.** Angle `a+1` issues no `F2S_1` read until
+   every `ACC_POOL` write of angle `a` has returned its final `BRESP`
+   (ADR-0003 §5.2). `ANGLE_END` waits for the `F2S_2` engine to be idle and for
+   the sequencer's own outstanding-write flag to clear; `WLAST` is never the
+   completion point. The cocotb check `areads[0] > bwrites[rows-1]` stays
+   strict.
+2. **The per-row `ACC_WR_WAIT` is the only thing removed.** A result bank still
+   may not be reused until its write has been fed to the writer; the bus
+   address/stream switch still happens only at a fully drained boundary.
+3. **`F2S_2` stream ordering.** ACC writes and pixel writes never interleave;
+   the final angle begins only after the last ACC `BRESP`, and `FRAME_DONE`
+   still follows the final pixel `BVALID`.
+4. **`F2S_0` `ANGLE_END` fence and `FLUSH`.** The RF reader still must be
+   drained before the next angle, and the seven zero rows (768..774) still
+   produce the centred Hilbert window; neither is touched.
+5. **Bit-exactness.** Every compounded row is still the same integer sum
+   (`Q26.6` per angle, `Q28.4` compounded) in the same order. `sim/cpcw_top`
+   must stay 0 LSB against `host/ref_fixed.py`; overlap changes when a beat is
+   written, never what is written.
+6. **Debug encoding.** `dbg_state` is `t_state'pos`; removing the five ACC
+   states renumbers it. No repo consumer decodes the number (the tests print
+   it only on a timeout), so this is observability-only, not an interface.
+
+### 7.4 Measured result
+
+Scaled GHDL, same test file against `03be44c` and this change (all bit-exact,
+0 LSB versus `host/ref_fixed.py`):
+
+| fixture | `N_pw` | before | after | delta |
+| --- | --- | --- | --- | --- |
+| 16 × 16 | 1 | 7,648 / 7,638 | 7,648 / 7,638 | none (no ACC traffic) |
+| 16 × 16 | 3 | 58,405 | 43,716 | −14,689 (−25.1 %) |
+| 8 × 32 | 5 | 86,033 | 68,252 | −17,781 (−20.7 %) |
+| 8 × 32 overlap probe | 3 | 0/128 reads in an ACC burst | 42/128 | structural |
+
+Full fit (Quartus 25.1std, `5CSEMA4U23C6`): **11,897 ALMs (75 %), 21,806 FFs,
+177/270 M10K, 79/84 DSP**. `divclk` WNS **+0.344 ns** (Slow 1100 mV 85 °C) /
+**+0.303 ns** (0 °C), WHS **+0.255 / +0.221 ns**, TNS and THS 0.000, Fmax
+**103.56 / 103.12 MHz**. The worst setup paths are still `das_array` lanes 15/9,
+not the sequencer, so the added control did not touch the lane budget.
+
+At 768 rows the 5.9 ms/angle of serialisation collapses to the residual row
+setup (~0.1 ms). The full 256 × 768 × 3-angle `N_pw` 3 GHDL parity run
+(`CPCW_TOP_SLOW=1`, 2026-12-10, 13.0 h) measured **51,360,901 ns = 51.36 ms per
+frame (19.47 FPS)**, down from the pre-overlap **62,772,111 ns** (−11.41 ms,
+−18.2 %), with the same `peak 583` and **0 LSB** against `host/ref_fixed.py`
+over all 7 tests. The 52–54 ms projection was 1–2 ms conservative; on the same
+schedule the `N_pw` 5 frame should land near 86–90 ms. The silicon table is
+still the authority: after deployment the sign-off replays the 2026-11-26 run
+and, if it disagrees, this amendment is revised rather than reinterpreted.

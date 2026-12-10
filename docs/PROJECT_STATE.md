@@ -2,7 +2,7 @@
 
 > Injected into every session; keep under ~40 lines. Details belong in ADRs.
 
-**Updated:** 2026-12-10 (Core 1 hardening merged; ADR-0005)
+**Updated:** 2026-12-10 (Path A overlap: full 256×768 GHDL parity green)
 
 ## Verified working
 
@@ -20,25 +20,26 @@
   credit and exports fresh; extra early frames/aliased banks are skipped, not
   TORN. Six mid-frame N_pw 3 restarts clean.
 - Driver: STOP drains the in-flight frame and START waits for IDLE (200 ms,
-  outside `bf->lock`); bounded STATUS/FRAME_SEQ pair read; release clears arm
-  state and leaves `CONTROL` safe and `IRQ_ENABLE` untouched.
-- FrameLink: TCP fd re-check under `tcp_write_mu_`; UDP peer/fd under
-  `udp_mu_`; concurrent-frame/ACK test.
+  outside `bf->lock`); STATUS/FRAME_SEQ read as a pair; release leaves
+  `CONTROL` safe and `IRQ_ENABLE` untouched. FrameLink re-checks the TCP fd
+  under `tcp_write_mu_`, the UDP peer/fd under `udp_mu_`; ACK test.
 - Core 1 live: `tracker_flags 0x23`, lumen 3.2..4.0 mm, `scan_us` ~1.3 ms,
   `frames_missed 0`; a hung CPU1 recovers with `c1_peek --release`. Exception
   stacks are banked (UND/ABT/FIQ/IRQ/SVC, 4 KiB window) per ADR-0005; IRQ ack
   is monotonic and the ROI guard is fixed.
-- Fit: 11,926 ALM (75 %), 21,524 FF, 177 M10K, 79/84 DSP; `divclk` WNS
-  +0.223 (85 °C) / +0.185 ns (0 °C), Fmax 102.28 MHz.
+- Path A (ADR-0002 A7): intra-angle `F2S_1`/`F2S_2` overlap, bit-exact. Full
+  256×768 N_pw 3 GHDL parity **51.36 ms (19.47 FPS), 0 LSB**, 7/7, from
+  62.77 ms (−18.2 %). Fit 11,897 ALM (75 %), 21,806 FF, 177 M10K, 79/84 DSP;
+  `divclk` WNS +0.344 (85 °C) / +0.303 ns (0 °C), WHS +0.255/+0.221, Fmax
+  103.56/103.12 MHz. Scaled N_pw 3 58,405→43,716, N_pw 5 86,033→68,252.
 - Offline: `check_offline.sh` green, pytest 197, driver 19, `us_daemon`
   2157, core1 crc32 `0x7e617996` (staged, not re-flashed; silicon still
-  `0x8d91556a`); GHDL parity 5/5 (2026-11-26) + scaled 5/5 (2026-12-06).
+  `0x8d91556a`); GHDL parity 7/7 full (2026-12-10) + 7/7 scaled.
 - Golden rootfs: `soc-build/rootfs/debian-trixie-armhf.tar` sha256
   `7252d27b40082d9d693d5ab211700599c7d51e465f2c2926ac14abc54c9d7057`.
 
 ## Next
 
-- **Path A** remains open: overlap the sequencer's serialized `F2S_1`/`F2S_2`
-  waits and the 128×3 `ACC_LOAD` cadence (~8.5–12 ms of the 108.2 ms frame).
-  It does not touch the DAS lane 11 timing path, so it needs no ADR-0003 change.
-  Milestone C sign-off JSON: `host/out/arm_gate_signoff_audit.json`.
+- **Deploy Path A**: build the new `.rbf`, stage `core1.bin` + `boot.scr` +
+  `.rbf`, then re-run the **Milestone C** gate sign-off and record the Path A
+  table (`host/out/arm_gate_signoff_audit.json`); board untouched so far.

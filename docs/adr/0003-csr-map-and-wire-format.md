@@ -502,3 +502,13 @@ is command 14, the driver owns the frame index and never re-arms on `FRAME_DONE`
 when gated, and `us_daemon` arms once per completed RF frame. The cadence above
 remains the legacy fallback for a driver/daemon pair that never arms. The live
 sign-off (§4 of ADR-0004) is the only open step.
+
+## Amendment — 2026-12-09: intra-angle `F2S_1`/`F2S_2` overlap
+
+[ADR-0002](0002-cpcw-and-amp-architecture.md) *Amendment 7* overlaps the
+accumulator round trip with the DAS row compute. §5.4 above is unchanged: the
+two `F2S_2` streams still switch only at a drained boundary and the inter-angle
+`BVALID` barrier still precedes the next angle's first `F2S_1` read. What
+changes is only the *intra-angle* schedule — row `z+1`'s accumulator read and
+row `z`'s accumulator write now run while the lanes compute — and no register,
+offset, pool geometry or wire field moves.

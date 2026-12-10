@@ -491,16 +491,19 @@ class Axi3SlaveBFM:
 
 
 class Rig:
-    def __init__(self, dut, seed: int = 1):
+    def __init__(self, dut, seed: int = 1, p_ready: float = 0.65,
+                 max_b_delay: int = 4, max_r_delay: int = 3):
         self.dut = dut
         self.mem: dict[int, int] = {}
         self.csr = Lwh2fMasterBFM(dut, seed=seed, p_ready=1.0)
         self.rd0 = Axi3SlaveBFM(dut, "f2s_0_", self.mem, seed=seed + 1,
                                 write_channel=False)
         self.rd1 = Axi3SlaveBFM(dut, "f2s_1_", self.mem, seed=seed + 2,
-                                p_ready=0.75, write_channel=False)
+                                p_ready=p_ready, write_channel=False,
+                                max_r_delay=max_r_delay)
         self.rd2 = Axi3SlaveBFM(dut, "f2s_2_", self.mem, seed=seed + 3,
-                                read_channel=False)
+                                read_channel=False, p_ready=p_ready,
+                                max_b_delay=max_b_delay)
         self.clock = None
 
     async def start(self) -> None:
@@ -682,7 +685,14 @@ async def wait_frames(dut, want: int, max_cycles: int) -> None:
 
 async def arm_and_wait(rig: Rig, dut, npw: int, angles_deg: list[float],
                        rf_base: int, pix_base: int, log_ref: int,
-                       rows: int, max_cycles: int) -> tuple[int, int]:
+                       rows: int, max_cycles: int) -> tuple[int, int, int]:
+    """Arm one frame and return (FRAME_PEAK_ENV, FRAME_SEQ, elapsed clocks).
+
+    The clock count spans the CSR_CTRL write to the FRAME_SEQ increment, so it
+    is the arm-to-FRAME_SEQ clock count under whatever AXI3
+    backpressure the rig is driving.  It is the throughput number the Path A
+    budget tests assert on.
+    """
     csr = rig.csr
     for i, deg in enumerate(angles_deg):
         c, s = cos_sin(deg)
@@ -698,13 +708,15 @@ async def arm_and_wait(rig: Rig, dut, npw: int, angles_deg: list[float],
     before = int(dut.dbg_frame_seq.value)
     got_npw = await csr.read(CSR_N_PW)
     assert got_npw == npw, f"N_PW readback {got_npw} != {npw}"
+    t_arm = now_ns()
     await csr.write(CSR_CTRL, CTRL_ARM)
     await wait_frames(dut, before + 1, max_cycles)
     await RisingEdge(dut.clk)
+    t_done = now_ns()
     assert int(dut.dbg_err.value) == 0, "sequencer/DMA error sticky bit is set"
     peak = await csr.read(CSR_FRAME_PEAK)
     seq = await csr.read(CSR_FRAME_SEQ)
-    return peak, seq
+    return peak, seq, (t_done - t_arm) // CLK_PERIOD_NS
 
 
 def read_pixels(mem: dict[int, int], base: int, rows: int,
@@ -724,8 +736,11 @@ def compare(rtl: np.ndarray, display: np.ndarray, cols: int) -> tuple[int, int]:
 async def run_case(dut, rows: int, npw: int, angles_deg: list[float],
                    seed: int, two_frames: bool, z0: float = 5.0,
                    z1: float = 35.0, override: bool = False,
-                   cols: int = 256, cycles: int | None = None) -> dict:
-    rig = Rig(dut, seed=seed)
+                   cols: int = 256, cycles: int | None = None,
+                   p_ready: float = 0.65, max_b_delay: int = 4,
+                   max_r_delay: int = 3) -> dict:
+    rig = Rig(dut, seed=seed, p_ready=p_ready, max_b_delay=max_b_delay,
+              max_r_delay=max_r_delay)
     dut.cfg_rows.value = rows
     dut.cfg_cols.value = cols
     await rig.start()
@@ -767,7 +782,7 @@ async def run_case(dut, rows: int, npw: int, angles_deg: list[float],
     # single-frame case arms with the model peak as the reference instead, so
     # the frame's own pixels are directly comparable and only one frame runs.
     log_ref0 = peak0_model
-    rtl_peak0, seq0 = await arm_and_wait(
+    rtl_peak0, seq0, frame_cycles = await arm_and_wait(
         rig, dut, npw, angles_deg, RF_A, PIX_A, log_ref0, rows, cycles)
     assert seq0 == 1, f"FRAME_SEQ {seq0} != 1"
     # The frame just completed is FRAME_SEQ - 1 and lives in PIX bank
@@ -801,8 +816,8 @@ async def run_case(dut, rows: int, npw: int, angles_deg: list[float],
         load_rf(rig.mem, RF_B, ds1.samples, n_ang, n_ax)
         display1 = fx.log_compress_u8(res1.env_mag, peak=rtl_peak0,
                                       db_per_lsb=fx.DB_PER_LSB)
-        got_peak1, seq1 = await arm_and_wait(rig, dut, npw, angles_deg, RF_B,
-                                             PIX_B, rtl_peak0, rows, cycles)
+        got_peak1, seq1, frame1_cycles = await arm_and_wait(
+            rig, dut, npw, angles_deg, RF_B, PIX_B, rtl_peak0, rows, cycles)
         rtl1 = read_pixels(rig.mem, PIX_B, rows, cols)
         dmax1, nbad1 = compare(rtl1, display1, cols)
         assert seq1 == 2, f"FRAME_SEQ {seq1} != 2"
@@ -816,7 +831,8 @@ async def run_case(dut, rows: int, npw: int, angles_deg: list[float],
             f"frame1 pixels differ: max {dmax1} LSB, {nbad1} over 1 LSB")
         assert abs(got_peak1 - expect1) <= max(4, expect1 // 10), (
             f"frame1 peak {got_peak1} does not scale from model {model_peak1}")
-        out = dict(peak0=rtl_peak0, peak1=got_peak1, dmax=dmax1, nbad=nbad1)
+        out = dict(peak0=rtl_peak0, peak1=got_peak1, dmax=dmax1, nbad=nbad1,
+                   cycles=frame_cycles, cycles1=frame1_cycles)
     else:
         # Single frame: the log reference was the model peak, so the frame's
         # own pixels are directly comparable and its measured envelope peak
@@ -827,10 +843,13 @@ async def run_case(dut, rows: int, npw: int, angles_deg: list[float],
         dmax0, nbad0 = compare(rtl0, display0, cols)
         assert nbad0 == 0 and dmax0 <= 1, (
             f"frame pixels differ: max {dmax0} LSB, {nbad0} over 1 LSB")
-        out = dict(peak0=rtl_peak0, dmax=dmax0, nbad=nbad0)
+        out = dict(peak0=rtl_peak0, dmax=dmax0, nbad=nbad0,
+                   cycles=frame_cycles)
 
     rig.stop()
     rig.assert_ok()
+    out["events_rd1"] = list(rig.rd1.events)
+    out["events_rd2"] = list(rig.rd2.events)
     return out
 
 
@@ -880,8 +899,9 @@ async def npw1_two_frame_lagged_peak(dut):
     out = await run_case(dut, rows=16, npw=1, angles_deg=[0.0], seed=11,
                          two_frames=True, z0=0.5, z1=0.8, override=True,
                          cols=16)
-    dut._log.info("npw1: peaks %d/%d, max %d LSB, %d bad",
-                  out["peak0"], out["peak1"], out["dmax"], out["nbad"])
+    dut._log.info("npw1: peaks %d/%d, max %d LSB, %d bad, %d/%d clocks",
+                  out["peak0"], out["peak1"], out["dmax"], out["nbad"],
+                  out["cycles"], out["cycles1"])
 
 
 @cocotb.test()
@@ -889,8 +909,15 @@ async def npw3_compounded_frame(dut):
     out = await run_case(dut, rows=16, npw=3, angles_deg=[-2.0, 0.0, 2.0],
                          seed=23, two_frames=False, z0=0.8, z1=1.0,
                          override=True, cols=16)
-    dut._log.info("npw3: peak %d, max %d LSB, %d bad",
-                  out["peak0"], out["dmax"], out["nbad"])
+    dut._log.info("npw3: peak %d, max %d LSB, %d bad, %d clocks",
+                  out["peak0"], out["dmax"], out["nbad"], out["cycles"])
+    # Path A throughput gate on this fixture (ADR-0002 Amendment 7).  The
+    # pre-overlap sequencer serialised F2S_1 and F2S_2 per row and measured
+    # well over 55,000 clocks here; 52,000 still leaves 19 % over the measured
+    # overlapped frame.
+    assert out["cycles"] <= NPW3_CYCLE_BUDGET, (
+        f"N_pw=3 frame took {out['cycles']} clocks, over the "
+        f"{NPW3_CYCLE_BUDGET}-clock Path A budget")
 
 
 @cocotb.test()
@@ -950,3 +977,64 @@ async def default_geom_steering_bounds(dut):
     assert f2s0_rows <= 1792, f"row 767 needs {f2s0_rows} samples > 1792"
     dut._log.info("bounds ok: span %d Q6, slack -%d/+%d Q6, row767 rows %d",
                   int(span.max()), worst_lo, worst_hi, f2s0_rows)
+
+
+# --------------------------------------------------------------------- Path A
+# Throughput budgets (ADR-0002 Amendment 7).  The pre-overlap sequencer
+# serialised F2S_1 and F2S_2 per row; the ping-pong schedule hides both under
+# the DAS row.  NPW3 is asserted inside `npw3_compounded_frame` so the suite
+# does not pay for a second 16 x 16 frame.  NPW5 uses the 8 x 32 fixture.
+# Benchmarks are recorded in docs/journal/2026-12-09.md.
+NPW3_CYCLE_BUDGET = 52_000
+NPW5_CYCLE_BUDGET = 78_000
+
+
+def _acc_windows(events_rd2: list[dict]) -> list[tuple[int, int]]:
+    """(AW, B) clock windows of the int32 ACC_POOL bursts, in order."""
+    aws = [e["t"] for e in events_rd2
+           if e["kind"] == "AW" and e["addr"] < PIX_A]
+    bs = [e["t"] for e in events_rd2 if e["kind"] == "B" and e["addr"] < PIX_A]
+    return list(zip(aws, bs))
+
+
+@cocotb.test()
+async def patha_intra_angle_overlap(dut):
+    """A row's F2S_1 read must be in flight during another row's F2S_2 write.
+
+    The pre-overlap sequencer could not issue a read until the previous
+    ACC_POOL BRESP, so no AR was ever inside an AW..B window.  The Path A
+    schedule prefetches row z+1 while row z computes and drains row z's write
+    in the background, so at least one AR must fall inside a burst window.
+    This is structural and holds at any frame size.  `run_case` also enforces
+    the strict inter-angle barrier (`areads[0] > bwrites[rows-1]`) for this
+    N_pw = 3 fixture, so the overlap cannot be bought by breaking the barrier.
+    """
+    out = await run_case(dut, rows=8, npw=3, angles_deg=[-2.0, 0.0, 2.0],
+                         seed=91, two_frames=False, z0=0.8, z1=1.0,
+                         override=True, cols=32, p_ready=0.7,
+                         max_b_delay=3, max_r_delay=3)
+    windows = _acc_windows(out["events_rd2"])
+    areads = [e["t"] for e in out["events_rd1"] if e["kind"] == "AR"]
+    assert windows and areads, "no ACC read/write traffic"
+    inside = [t for t in areads if any(a < t < b for a, b in windows)]
+    assert inside, (
+        "no F2S_1 read overlapped an F2S_2 ACC burst: the accumulator round "
+        "trip is still serialised")
+    dut._log.info("patha overlap: %d/%d reads inside an ACC burst, "
+                  "%d clocks, %d LSB, %d bad",
+                  len(inside), len(areads), out["cycles"], out["dmax"],
+                  out["nbad"])
+
+
+@cocotb.test()
+async def patha_npw5_cycle_budget(dut):
+    out = await run_case(dut, rows=8, npw=5,
+                         angles_deg=[-4.0, -2.0, 0.0, 2.0, 4.0],
+                         seed=93, two_frames=False, z0=0.8, z1=1.0,
+                         override=True, cols=32, p_ready=0.8,
+                         max_b_delay=2, max_r_delay=2)
+    dut._log.info("patha npw5: %d clocks (budget %d), %d LSB, %d bad",
+                  out["cycles"], NPW5_CYCLE_BUDGET, out["dmax"], out["nbad"])
+    assert out["cycles"] <= NPW5_CYCLE_BUDGET, (
+        f"N_pw=5 frame took {out['cycles']} clocks, over the "
+        f"{NPW5_CYCLE_BUDGET}-clock Path A budget")
