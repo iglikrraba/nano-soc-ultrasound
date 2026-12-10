@@ -141,11 +141,26 @@ Type=simple
 ExecStartPre=/sbin/modprobe us_beamformer
 # 2. Core 1, cold boot only. /run is a tmpfs, so the marker disappears at
 #    reboot; on a service restart Core 1 is left alone because rewriting its
-#    OCRAM while CPU1 runs is not safe. c1_peek --release reinstalls and
-#    verifies the page-0 CPU1 trampoline before pulsing mpumodrst[1]
-#    (journal 2026-11-26 §2). Best effort: a board without Core 1 still
-#    streams pixels, with telemetry_valid = 0.
-ExecStartPre=/bin/sh -c 'if [ ! -e /run/us-core1.loaded ]; then /usr/local/bin/core1_loader /boot/core1.bin && /usr/local/bin/c1_peek --release >/dev/null && : > /run/us-core1.loaded || true; fi'
+#    OCRAM while CPU1 runs is not safe.
+#
+#    core1_loader releases CPU1 on its own: it zeroes the loader window, copies
+#    the image, stores the GO word and SEVs, which is exactly one release of a
+#    CPU1 that boot.cmd parked in the release stub. Do NOT add
+#    `c1_peek --release` here. That tool pulses rstmgr.mpumodrst[1] to reset a
+#    wedged CPU1, so running it on a CPU1 that core1_loader has just started
+#    resets the core in the middle of core1_main. A reset that lands inside the
+#    tick handler leaves PPI 29 acknowledged-but-not-EOId (ACTIVE), the GIC
+#    never presents it again, and Core 1 then boots, publishes USBF/USTK and
+#    never ticks - frames_tracked 0, use_lines 0, ROI 0..0. Because boot.cmd
+#    now read-modify-writes mpumodrst so only cpu1 leaves reset (ADR-0005), the
+#    scuper domain - GIC and both private timers - is no longer reset between
+#    boots, so that wedge survives a reboot. Measured on the Path A bitstream:
+#    double release at boot = dead tracker every time; single release = 566
+#    frames tracked, 0 missed, 1212 us scan. `c1_peek --release` stays the
+#    manual recovery tool for a hung CPU1, not part of boot.
+#    Best effort: a board without Core 1 still streams pixels, with
+#    telemetry_valid = 0.
+ExecStartPre=/bin/sh -c 'if [ ! -e /run/us-core1.loaded ]; then /usr/local/bin/core1_loader /boot/core1.bin && : > /run/us-core1.loaded; fi'
 # 3. The daemon. It probes US_IOCTL_ARM (ADR-0004); with the gate on, the
 #    fabric only runs a frame after a completed RF frame, so a stalled sender
 #    produces no new image instead of a stale one.
@@ -262,7 +277,8 @@ say "Service"
 systemctl daemon-reload
 systemctl enable us-beamformer.service
 # A fresh install deploys the new Core 1 image: clear the cold-boot marker so
-# the unit re-runs core1_loader + c1_peek --release once.
+# the unit re-runs core1_loader once (a single release; see the ExecStartPre
+# comment - releasing twice wedges PPI 29).
 rm -f /run/us-core1.loaded
 systemctl restart us-beamformer.service
 systemctl --no-pager --full status us-beamformer.service || true

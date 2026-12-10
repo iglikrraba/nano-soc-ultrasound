@@ -21,18 +21,19 @@
 - Driver: STOP drains the in-flight frame, START waits for IDLE (200 ms, not
   under `bf->lock`); STATUS/FRAME_SEQ read as a pair; release leaves `CONTROL`
   safe and `IRQ_ENABLE` untouched. FrameLink re-checks TCP/UDP fds; ACK test.
-- Core 1 live: `tracker_flags 0x23`, lumen 3.2..4.0 mm, `scan_us` ~1.3 ms,
-  `frames_missed 0`; a hung CPU1 recovers with `c1_peek --release`. Exception
-  stacks are banked (UND/ABT/FIQ/IRQ/SVC, 4 KiB window) per ADR-0005; IRQ ack
-  is monotonic and the ROI guard is fixed.
+- Core 1 live: `tracker_flags 0x23`, lumen 3.2..4.0 mm, `scan_us` ~1.2 ms,
+  `frames_missed 0`. Boot releases CPU1 **once**: chaining `c1_peek --release`
+  after `core1_loader` reset the core mid-run, left PPI 29 ACTIVE and killed
+  the tick until a reboot-safe reset (ADR-0005 A1). Exception stacks are banked
+  (UND/ABT/FIQ/IRQ/SVC, 4 KiB window); IRQ ack monotonic, ROI guard fixed.
 - Path A (ADR-0002 A7): intra-angle `F2S_1`/`F2S_2` overlap, bit-exact. Full
   256×768 N_pw 3 GHDL parity **51.36 ms (19.47 FPS), 0 LSB**, 7/7, from
   62.77 ms (−18.2 %). Fit 11,897 ALM (75 %), 21,806 FF, 177 M10K, 79/84 DSP;
   `divclk` WNS +0.344 (85 °C) / +0.303 ns (0 °C), WHS +0.255/+0.221, Fmax
   103.56/103.12 MHz. Scaled N_pw 3 58,405→43,716, N_pw 5 86,033→68,252.
 - Offline: `check_offline.sh` green, pytest 198, driver 19, `us_daemon`
-  2157, core1 crc32 `0x7e617996` (staged, not re-flashed; silicon still
-  `0x8d91556a`); GHDL parity 7/7 full (2026-12-10) + 7/7 scaled.
+  2157, core1 crc32 `0x7e617996` (flashed, boot-verified); GHDL parity 7/7
+  full (2026-12-10) + 7/7 scaled.
 - Golden rootfs: `soc-build/rootfs/debian-trixie-armhf.tar` sha256
   `7252d27b40082d9d693d5ab211700599c7d51e465f2c2926ac14abc54c9d7057`.
 

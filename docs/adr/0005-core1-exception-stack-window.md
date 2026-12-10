@@ -122,3 +122,43 @@ image's loadable data ends at `__bss_end` below `0xFFFFEC00`.
   separate from these mode stacks.
 - `uv run pytest host/tests/test_docs.py` and `make -C sw/core1/test` are the
   reproducible checks for the documentation and the host-side support code.
+
+## Amendment 1 — 2026-12-10: Core 1 is released exactly once at boot
+
+`core1_loader` is a complete release: it zeroes the `0xFC00` loader window,
+copies the image, stores the GO word and executes `SEV`, which wakes the CPU1
+parked in the release stub that `boot.cmd` pointed it at. The rootfs unit used
+to chain `c1_peek --release` after it. That tool **resets** CPU1 (`rstmgr.mpumodrst[1]`
+pulse) so it can recover a wedged core, so the boot path was starting CPU1 and
+then resetting it again while it executed `core1_main`.
+
+A reset that lands inside the tick handler leaves PPI 29 acknowledged
+(`GICC_IAR` read, which moves the ID to ACTIVE) but never EOId. A
+level-sensitive interrupt that is ACTIVE is not presented again until it is
+deactivated, so the RTOS tick never fires, the tracking task blocks on its
+200 ms timeout forever, and Core 1 shows the exact signature of a dead tracker
+while looking otherwise healthy: `USBF` and `USTK` published, image CRC
+matching, `halt_reason 0`, but `frames_tracked`/`use_lines` 0, ROI `0..0`, and
+the fabric's `IRQ_STATUS[0]` left set because nothing acks it.
+
+This amendment is why the `mpumodrst` read-modify-write in `boot.cmd` matters:
+preserving bits 2-4 across a warm reboot also preserves that wedge, because the
+GIC and both private timers (the `scuper` domain) are no longer reset between
+boots. The symptom therefore looks like an image regression and is not one — the
+pre-ADR-0005 image `0x8d91556a` fails identically when started by the old boot
+chain.
+
+Measured on the Path A bitstream, same boot, same images: double release = dead
+tracker every time; single release = `frames_tracked` advancing, `frames_missed`
+0, `scan_us` ~1.21 ms, `use_lines` 1.
+
+Evidence: the ExecStartPre comment and the corrected chain in
+`boot/mk_rootfs.sh`; `soc-build/boot/us-beamformer.service`. `c1_peek --release`
+remains the documented manual recovery for a hung CPU1 (`/root/c1_peek
+--release`), never part of boot.
+
+Rejected: teaching `core1_bin` to heal itself by deactivating a stale ACTIVE
+ID. `GICC_EOIR` must only be written for an ID that was acknowledged; writing
+an ID that is not active is UNPREDICTABLE, and a silicon test of exactly that
+guard made things worse — every interrupt stopped, not just the tick. The reset
+must not happen in the first place.
