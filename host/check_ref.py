@@ -49,8 +49,9 @@ from host import ref_fp64 as fp
 
 GRID_X, GRID_Z = 256, 768
 X0_MM, X1_MM, Z0_MM, Z1_MM = -19.05, 19.05, 5.0, 35.0
-#: Per-angle pacing comes from ``probe.silicon_angle_period_ns``: the measured
-#: A4 slot (18.0 / 21.8 / 22.5 ms), not the 15.73 ms DAS compute floor.
+#: Per-angle pacing comes from ``probe.silicon_angle_period_ns``: the locked
+#: Path A slot (18.0 / 18.0 / 19.0 ms), not the 15.73 ms DAS compute floor.
+#: ``ANGLE_MS`` is only the N_pw 1 slot, kept for callers that predate the map.
 ANGLE_MS = 18.0
 MIN_FRAMES = 6
 

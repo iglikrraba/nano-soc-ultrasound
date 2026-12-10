@@ -10,8 +10,8 @@ the gate.
 For each ``N_pw`` in 1, 3, 5 it:
 
 1. streams a fixed RF source with ``host/rf_send`` -- the C sender, because the
-   Python probe cannot pace a 3/5-angle frame at the measured A4 ceiling of
-   15.3 / 8.9 FPS;
+   Python probe cannot pace a 3/5-angle frame at the locked Path A slot of
+   18.52 / 10.53 FPS (measured free-running 19.34 / 11.19 FPS);
 2. sends one ``US_DISP_CTRL_SET`` with the exact steered angle table and the
    aligned carotid ROI, and requires the control ACK to carry ``ARM_GATE``;
 3. reads fresh display frames for ``--seconds`` and checks, per frame:
@@ -20,8 +20,9 @@ For each ``N_pw`` in 1, 3, 5 it:
 4. stops the sender and requires the stream to go quiet without exporting a
    stale image (at most ``--allow-post-stop`` in-flight records, default 3:
    the frames the fabric had already armed);
-5. reports the observed FPS against the measured 55.5 / 15.3 / 8.9 ceiling and
-   fails below ``--min-fps-ratio`` 0.90;
+5. reports the observed FPS against the locked 55.56 / 18.52 / 10.53 paced
+   target (measured 57.5 / 19.34 / 11.19) and fails below
+   ``--min-fps-ratio`` 0.90;
 6. runs ``check_ref`` against the same source and requires **0 LSB** parity, so
    the ADR's "parity unchanged" half is evidence too (``--no-check-ref`` skips
    it for a dry run).
@@ -67,11 +68,13 @@ MODES = (1, 3, 5)
 
 
 def expected_fps(n_pw: int) -> float:
-    """Compounded FPS at the measured A4 per-angle slot (ADR-0002).
+    """Compounded FPS at the locked Path A per-angle slot (ADR-0002 A6/A7).
 
     15.73 ms/angle is the raw DAS compute floor. The 768 KiB accumulator does
     not fit the A4's 337.5 KiB of M10K, so each compounded angle pays an F2S
-    DDR3 round trip: the measured ceiling is 58.11 / 16.01 / 9.24 FPS.
+    DDR3 round trip. Path A overlaps that round trip with the DAS row: the
+    deployed bitstream measures 57.5 / 19.34 / 11.19 FPS, and the sender paces
+    at the soak-verified 18.0 / 18.0 / 19.0 ms slot.
     """
     return probe.silicon_n_pw_fps(n_pw)
 

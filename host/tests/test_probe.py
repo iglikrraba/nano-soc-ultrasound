@@ -250,6 +250,31 @@ def test_mode_frame_rates_are_derived_from_the_angle_slot() -> None:
     assert probe.FramePacer(5).fps == pytest.approx(12.7, abs=0.05)
 
 
+def test_silicon_slot_is_the_path_a_soak_verified_table() -> None:
+    """The gated silicon pacing is the Path A table, not the compute floor.
+
+    ADR-0002 A6/A7: the deployed bitstream measures 57.5 / 19.34 / 11.19 FPS
+    (17.4 / 51.7 / 89.4 ms per compounded frame). The locked slots are
+    18.0 / 18.0 / 19.0 ms per angle, each proven by a 180 s gate-on soak with
+    0 arm_refused, 0 stale and 0 drops. A slot below the measured frame time
+    would make the sender emit angles the fabric cannot consume, which is the
+    torn/stale-bank failure ADR-0004 exists to prevent.
+    """
+    measured_ns = {1: 17_400_000, 3: 51_700_000, 5: 89_400_000}
+    locked = {1: 18_000_000, 3: 18_000_000, 5: 19_000_000}
+    locked_fps = {1: 55.56, 3: 18.52, 5: 10.53}
+    for n_pw, period_ns in locked.items():
+        assert probe.silicon_angle_period_ns(n_pw) == period_ns
+        # The sender must never pace an angle faster than the fabric finishes
+        # one: per-angle slot >= measured per-frame time / N_pw.
+        assert period_ns >= measured_ns[n_pw] / n_pw
+        assert probe.silicon_n_pw_fps(n_pw) == pytest.approx(
+            locked_fps[n_pw], abs=0.01)
+        assert probe.silicon_n_pw_fps(n_pw) < probe.n_pw_fps(n_pw)
+    with pytest.raises(ValueError, match="N_pw"):
+        probe.silicon_angle_period_ns(2)
+
+
 def test_pacer_uses_perf_counter_ns_deadlines() -> None:
     """The clock is ``time.perf_counter_ns`` and the deadline is absolute."""
     seen: list[int] = []

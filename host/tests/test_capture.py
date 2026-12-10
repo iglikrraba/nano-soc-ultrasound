@@ -117,8 +117,8 @@ def test_capture_paces_at_the_silicon_angle_slot():
     from host import check_ref, probe
 
     base = check_ref.build_source("chirp", 1)
-    for n_pw, want_ns in ((1, 18_000_000), (3, 21_800_000),
-                          (5, 22_500_000)):
+    for n_pw, want_ns in ((1, 18_000_000), (3, 18_000_000),
+                          (5, 19_000_000)):
         src = check_ref.RFSource(
             ds=base.ds, samples=np.repeat(base.samples, n_pw, axis=0),
             angles_deg=[0.0] * n_pw, description="pacing")

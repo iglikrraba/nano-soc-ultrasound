@@ -23,6 +23,11 @@
  *   ./rf_send --file carotid_npw5.int16 --npw 5 --host 192.168.10.2
  *   ./rf_send --synthetic --npw 1 --repeat 1 --dump /tmp/frame.bin
  *
+ * SIGINT/SIGTERM stop the stream *between frames*, never mid-frame. The
+ * fabric arms a whole frame, so a truncated one leaves it busy on that bank
+ * and the next stream's ARM is refused as TORN (ADR-0004 §4). This matches
+ * the Python `check_ref.RfSender`, which is frame-atomic for the same reason.
+ *
  * Exit status: 0 clean, 2 usage/input, 1 runtime (socket/send).
  */
 
@@ -434,7 +439,11 @@ int main(int argc, char **argv)
 	while (!g_stop && (repeat == 0 || frames < repeat)) {
 		uint32_t seq = (uint32_t)((seq0 + frames) & 0xfffffffful);
 
-		for (int a = 0; a < n_pw && !g_stop; a++) {
+		/* g_stop is deliberately not checked in this loop: a frame the
+		 * fabric has armed needs every angle. Truncating it leaves the
+		 * fabric busy on that bank and the next stream's ARM is refused as
+		 * TORN (ADR-0004 §4), which kills the daemon. */
+		for (int a = 0; a < n_pw; a++) {
 			uint64_t slot = (uint64_t)frames * (uint64_t)n_pw + (uint64_t)a;
 			const uint8_t *raw = (const uint8_t *)samples +
 					     (size_t)a * angle_bytes;

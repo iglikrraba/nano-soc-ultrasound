@@ -379,14 +379,16 @@ def n_pw_fps(n_angles: int) -> float:
     return 1e9 / (n_angles * ANGLE_PERIOD_NS)
 
 
-#: Per-angle pacing that matches the physical A4 ceiling (ADR-0002). The
+#: Per-angle pacing locked by the Path A gate-on soak (ADR-0002 A6/A7). The
 #: 15.73 ms slot is the raw DAS compute floor; on the A4 the 768 KiB
-#: accumulator does not fit in 337.5 KiB of M10K, so every compounded angle
-#: pays an F2S DDR3 round trip. Measured: 58.11 / 16.01 / 9.24 FPS
-#: (17.21 / 62.46 / 108.2 ms per compounded frame), i.e. 17.21 / 20.82 /
-#: 21.64 ms per angle. These slots sit 3-5 % above that so the sender is not
-#: the bottleneck.
-SILICON_ANGLE_PERIOD_NS = {1: 18_000_000, 3: 21_800_000, 5: 22_500_000}
+#: accumulator does not fit in 337.5 KiB of M10K, so every angle pays an F2S
+#: DDR3 round trip. Path A overlaps that round trip with the DAS row, and the
+#: deployed bitstream measures 57.5 / 19.34 / 11.19 FPS (17.4 / 51.7 /
+#: 89.4 ms per compounded frame), i.e. 17.4 / 17.23 / 17.88 ms per angle.
+#: These slots are integer millisecond floors 3-6 % above that, each verified
+#: by a 180 s gate-on soak with 0 arm_refused, 0 stale and 0 drops, so the
+#: sender is never the bottleneck.
+SILICON_ANGLE_PERIOD_NS = {1: 18_000_000, 3: 18_000_000, 5: 19_000_000}
 
 
 def silicon_angle_period_ns(n_angles: int) -> int:

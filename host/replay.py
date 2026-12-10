@@ -321,8 +321,8 @@ def parse_args(argv=None):
     ap.add_argument("--source", choices=("chirp", "carotid"), default="carotid")
     ap.add_argument("--n-pw", type=int, choices=(1, 3, 5), default=1)
     ap.add_argument("--angle-ms", type=float, default=None,
-                    help="per-angle pacing period (default: the measured A4 "
-                         "slot, 18.0 / 21.8 / 22.5 ms for N_pw 1/3/5)")
+                    help="per-angle pacing period (default: the locked Path A "
+                         "slot, 18.0 / 18.0 / 19.0 ms for N_pw 1/3/5)")
     ap.add_argument("--frames", type=int, default=0,
                     help="frames to send (0 = one pass, or forever with --loop)")
     ap.add_argument("--loop", action="store_true",

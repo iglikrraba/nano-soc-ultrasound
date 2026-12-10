@@ -152,6 +152,61 @@ def test_bad_arguments_are_usage_errors(binary, args) -> None:
     assert res.stderr
 
 
+def test_sigterm_completes_the_frame_in_flight(binary) -> None:
+    """A stop request must not truncate a frame.
+
+    The fabric needs every angle of a frame it has armed. ``rf_send`` used to
+    honour ``SIGTERM`` inside the per-angle loop, so the sign-off's measuring
+    window ended with a partially fed frame: the fabric stayed busy on that
+    bank and the next stream's ARM named the same bank, which the driver
+    refuses as TORN (ADR-0004 §4) and the daemon dies. The Python
+    ``check_ref.RfSender`` has always been frame-atomic; the C sender used by
+    the sign-off must be too.
+    """
+    n_pw, n_ax, n_el = 3, 8, 4
+    angle_us = 40_000                       # 40 ms/angle: a frame spans 120 ms
+    frames: dict[int, set[int]] = {}
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as rx:
+        rx.bind(("127.0.0.1", 0))
+        rx.settimeout(5.0)
+        port = rx.getsockname()[1]
+        proc = subprocess.Popen(
+            [str(binary), "--synthetic", "--npw", str(n_pw),
+             "--nax", str(n_ax), "--nel", str(n_el),
+             "--host", "127.0.0.1", "--port", str(port),
+             "--repeat", "0", "--seq0", "1", "--quiet"],
+            stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True)
+        try:
+            # Wait for angle 0 of a frame, then stop mid-frame.
+            while True:
+                dg, _ = rx.recvfrom(2048)
+                hdr = probe.RfPktHdr.unpack(dg)
+                frames.setdefault(hdr.frame_seq, set()).add(hdr.angle)
+                if hdr.angle == 0:
+                    proc.send_signal(subprocess.signal.SIGTERM)
+                    started = hdr.frame_seq
+                    break
+            # Drain what the sender still sends before it exits.
+            while proc.poll() is None:
+                try:
+                    dg, _ = rx.recvfrom(2048)
+                except socket.timeout:
+                    break
+                hdr = probe.RfPktHdr.unpack(dg)
+                frames.setdefault(hdr.frame_seq, set()).add(hdr.angle)
+            assert proc.wait(timeout=5.0) == 0, proc.stderr.read()
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+                proc.wait(timeout=5.0)
+
+    missing = sorted(frames[started] ^ set(range(n_pw)))
+    assert not missing, (
+        f"frame {started} stopped mid-frame: missing angles {missing}; a "
+        f"truncated frame leaves the fabric busy and the next stream is "
+        f"refused as TORN")
+
+
 def test_sends_real_datagrams_over_udp(binary) -> None:
     n_ax, n_el = 16, 8
     with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as rx:
