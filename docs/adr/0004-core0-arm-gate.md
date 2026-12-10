@@ -263,12 +263,13 @@ Release plan (all phases done in this change except the live sign-off):
 The arm gate itself is unchanged. Four operational facts were settled on the
 way to the live sign-off:
 
-1. **Pacing.** The 10-minute window runs at the measured A4 compounding ceiling
-   — 58.11 / 16.01 / 9.24 FPS (17.21 / 62.46 / 108.2 ms) — not the
-   63.6 / 21.2 / 12.7 FPS DAS compute floor. ADR-0002 Amendment 6 is the
-   authority: the 768 KiB accumulator cannot fit the 337.5 KiB M10K budget, so
-   each angle pays an `F2S` round trip. The gate fails below 90 % of the
-   measured figure.
+1. **Pacing.** The 10-minute window runs at the locked Path A slot —
+   **18.0 / 18.0 / 19.0 ms per angle = 55.56 / 18.52 / 10.53 FPS** — not the
+   63.6 / 21.2 / 12.7 FPS DAS compute floor. ADR-0002 Amendment 7.5 is the
+   authority: the deployed bitstream measures 57.5 / 19.34 / 11.19 FPS
+   (17.4 / 51.7 / 89.4 ms), and each slot was verified by a 180 s gate-on soak
+   with 0 `arm_refused`, 0 stale and 0 drops. The gate fails below 90 % of the
+   paced target.
 2. **Stop allowance.** Up to **3** already-armed frames may drain after the
    sender stops (`--allow-post-stop 3`, previously 0). None may carry
    `STALE_RF`, and no frame may arrive after them. The fabric genuinely holds

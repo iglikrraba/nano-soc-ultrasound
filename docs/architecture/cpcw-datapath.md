@@ -467,8 +467,10 @@ Per angle: 256 × 768 × 128 = **25.17 M sample-channels**.
 
 These are the **raw DAS compute floor** (no compounding round trip). On the A4 the
 768 KiB int32 accumulator cannot fit the 337.5 KiB M10K budget, so each angle pays
-an `F2S` read plus write: the measured ceiling is **58.11 / 16.01 / 9.24 FPS**
-(17.21 / 62.46 / 108.2 ms). ADR-0002 Amendment 6 is the authority for pacing.
+an `F2S` read plus write. Path A overlaps that round trip with the DAS row: the
+deployed bitstream measures **57.5 / 19.34 / 11.19 FPS** (17.4 / 51.7 / 89.4 ms)
+and paces at the locked 18.0 / 18.0 / 19.0 ms per angle (55.56 / 18.52 / 10.53
+FPS). ADR-0002 Amendments 6 and 7.5 are the authority for pacing.
 
 (Beware the older reading "one output sample per lane per clock": it implies eight
 channel contributions per lane per clock, 640 multipliers and 320 DSP blocks, and does

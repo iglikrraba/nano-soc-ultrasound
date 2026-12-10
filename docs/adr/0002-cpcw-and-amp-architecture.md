@@ -98,8 +98,10 @@ Constraints that shaped the decision:
    at 256 × 768 is the **raw DAS compute floor** (one 15.73 ms angle slot, no
    compounding round trip). On the A4 the physical ceiling is lower: the 768 KiB
    accumulator does not fit the 337.5 KiB M10K budget, so DDR3 `F2S` round trips
-   are mandatory and the measured ceiling is 58.11 / 16.01 / 9.24 FPS
-   (Amendment 6). The frame rate is derived from the lane count, never assumed.
+   are mandatory. Path A overlaps them with the DAS row, and the deployed
+   bitstream measures **57.5 / 19.34 / 11.19 FPS** (17.4 / 51.7 / 89.4 ms) —
+   Amendments 6 and 7.5. The frame rate is derived from the lane count, never
+   assumed.
 8. **Host ingest.** The probe emulator and the real front end send MTU-1500 UDP
    (1,472 B of application data: a 32 B header plus 1,440 B of RF). The HPS receiver
    uses `recvmmsg()` over a preallocated `mmsghdr` batch; no jumbo frames, no
@@ -119,8 +121,8 @@ The resource budget closes with margin:
 
 - **DAS.** 25.17 M sample-channels per angle. 16 lanes × 100 MHz × 1 channel = 1.6 G/s
   → 15.73 ms/angle → 63.6 FPS (1 PW), 21.2 FPS (3 angles), 12.7 FPS (5 angles) is
-  the raw compute floor; the A4 compounding ceiling is 58.11 / 16.01 / 9.24 FPS
-  (Amendment 6).
+  the raw compute floor; the A4 compounding ceiling is 57.5 / 19.34 / 11.19 FPS
+  after Path A (Amendments 6 and 7.5).
   DSP: 80 lane multipliers in `18×18`/`18×19` mode = 40 of 84 blocks; the shared
   steering (2 × `18×25`), Hilbert (4) and envelope (1) bring the total to 47, leaving
   37. Logic: the 16 `sqrt` pipes are ≈20 k registers against a **60,376-FF** device
@@ -409,14 +411,22 @@ Measured and GHDL-verified on the deployed bitstream:
 
 `us_daemon` spends 11.09 / 24.7 / 39.9 ms of CPU per frame on export and is now
 decoupled from the fabric cadence (export worker, two-slot drop-oldest mailbox),
-so it is not on this critical path. The host pacing uses 18.0 / 21.8 / 22.5 ms
-per angle, 3–5 % above the measured slot.
+so it is not on this critical path. The host pacing used 18.0 / 21.8 / 22.5 ms
+per angle, 3–5 % above that slot.
+
+**Superseded 2026-12-10 by Amendment 7.** The deployed Path A bitstream
+overlaps the F2S round trip with the DAS row and measures **57.5 / 19.34 /
+11.19 FPS** (17.4 / 51.7 / 89.4 ms per compounded frame); the locked pacing is
+**18.0 / 18.0 / 19.0 ms per angle = 55.56 / 18.52 / 10.53 FPS** (A7.5). The
+table and the 3–5 % margin above remain here as the pre-overlap baseline that
+A7 is measured against; they are no longer the numbers any tool should pace at.
 
 Consequences:
 
 - Any FPS target in a pacing or sign-off tool is the measured table, not the
   compute floor. `host/probe.py` `SILICON_ANGLE_PERIOD_NS` and
-  `silicon_n_pw_fps()` are the single source.
+  `silicon_n_pw_fps()` are the single source; since 2026-12-10 they carry the
+  Path A table from A7.5.
 - Recovering the compute floor needs the accumulator on chip: a larger M10K
   budget, a shorter external round trip, or fewer/larger pixels per angle. That
   is a new ADR, not a tuning change. ADR-0002 A5 remains correct for the width.
@@ -515,7 +525,44 @@ setup (~0.1 ms). The full 256 × 768 × 3-angle `N_pw` 3 GHDL parity run
 (`CPCW_TOP_SLOW=1`, 2026-12-10, 13.0 h) measured **51,360,901 ns = 51.36 ms per
 frame (19.47 FPS)**, down from the pre-overlap **62,772,111 ns** (−11.41 ms,
 −18.2 %), with the same `peak 583` and **0 LSB** against `host/ref_fixed.py`
-over all 7 tests. The 52–54 ms projection was 1–2 ms conservative; on the same
-schedule the `N_pw` 5 frame should land near 86–90 ms. The silicon table is
-still the authority: after deployment the sign-off replays the 2026-11-26 run
-and, if it disagrees, this amendment is revised rather than reinterpreted.
+over all 7 tests. The 52–54 ms projection was 1–2 ms conservative.
+
+### 7.5 Deployed silicon and locked pacing (2026-12-10)
+
+Path A is deployed and the metadata is unchanged: the CSR map, the wire format,
+the Q formats and the AXI widths are the same as before it. Measured with the
+ADR-0004 arm gate on (carotid source, aligned ROI):
+
+| `N_pw` | per frame | FPS | per angle | locked slot | locked FPS |
+| --- | --- | --- | --- | --- | --- |
+| 1 | 17.4 ms | 57.5 | 17.40 ms | 18.0 ms | 55.56 |
+| 3 | 51.7 ms | 19.34 | 17.23 ms | 18.0 ms | 18.52 |
+| 5 | 89.4 ms | 11.19 | 17.88 ms | 19.0 ms | 10.53 |
+
+The residual per angle is the first-row setup of each angle (§7.2), which cannot
+be prefetched across the angle boundary: 17.2–17.9 ms against the 15.73 ms
+compute slot, down from A6's 20.82 / 21.64 ms. `N_pw` 3 improves 62.46 → 51.7 ms
+(−17.2 %) and `N_pw` 5 108.2 → 89.4 ms (−17.4 %), consistent with the GHDL
+projection above (51.36 ms at `N_pw` 3, −18.2 %).
+
+Pacing is locked, not re-derived per run: each slot is the integer millisecond
+floor 3–6 % above the measured per-angle time, and each was verified by a 180 s
+gate-on soak per mode with **0 `arm_refused`, 0 stale, 0 drops** and `check_ref`
+**0 LSB** in all three modes. `host/probe.py` `SILICON_ANGLE_PERIOD_NS` and
+`silicon_n_pw_fps()` carry this table; `check_ref`, `capture`, `replay` and
+`arm_gate_signoff` all pace from it. A refusal inside a steady window is a
+pacing or gate defect; a refusal after a stream restart first rules out a
+truncated frame (below).
+
+The soak also found a harness defect that presented exactly like a gate
+refusal. `rf_send` honoured `SIGTERM` inside its per-angle loop, so every
+measuring window ended with a partially fed frame; the fabric stayed busy on
+that bank and the next stream's ARM named the same bank — TORN
+(`ARM(2, bank 0)`), which ADR-0004 §4 makes fatal. The sender now stops between
+frames, as `check_ref.RfSender` always did, and
+`host/tests/test_rf_send.py::test_sigterm_completes_the_frame_in_flight` pins
+it. With that fix, 3 × 600 s at the locked slots ran clean (see the sign-off
+JSON).
+
+The silicon table is the authority: if a future bitstream disagrees, this
+amendment is revised rather than reinterpreted.

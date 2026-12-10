@@ -46,7 +46,7 @@ The BSP is regenerated from `quartus/hps_isw_handoff/hps_subsys_hps_0/` on every
 run with `cv_bsp_generator.py`, then `cmp`-verified against what the build
 consumes.
 
-## Artifacts (built 2026-11-21; SPL rebuilt 2026-11-23 with the 25 MHz SDR PLL)
+## Artifacts (Path A rebuild 2026-12-10; SPL/U-Boot from 2026-11-23)
 
 | File | Size (B) | Source | Notes |
 | --- | --- | --- | --- |
@@ -54,20 +54,24 @@ consumes.
 | `zImage` | 6,576,848 | linux-socfpga 6.12.43 | release `6.12.43-g611cc4c36039` |
 | `socfpga_cyclone5_de0_nano_soc.dtb` | 26,496 | same tree, built with `-@` | needs `__symbols__` for `fdt apply` |
 | `us_beamformer.dtbo` | 1,603 | `sw/hps/driver/us_beamformer.dts` | overlay, compiled `-@` |
-| `nano_soc_us.rbf` | 1,992,336 | `quartus_cpf -c … bitstream_compression=on` | compressed; 2026-11-25 fit with the steering-aware `C_DEFAULT_GEOM` |
+| `nano_soc_us.rbf` | 1,991,004 | `quartus_cpf -c … bitstream_compression=on` | compressed Path A fit (ADR-0002 A7); FAT **p2** |
 | `nano_soc_us_uncompressed.rbf` | 4,244,820 | `quartus_cpf -c` | for comparison/fallback |
-| `core1.bin` | 24,340 | `sw/core1` (wall/lumen tracker) | loaded by Linux (`core1_loader`), not by U-Boot |
-| `core1_stub.bin` | 68 | `sw/core1` | linked at `0xFFFFFE00`, placed by U-Boot |
-| `us_beamformer.ko` | 247,216 | `sw/hps/driver` | vermagic `6.12.43-g611cc4c36039 SMP preempt mod_unload ARMv7 p2v8` |
-| `us_daemon` | 1,572,156 | `sw/hps/app` (`build_boot_stack.sh daemon`) | static armhf; display/control daemon |
-| `c1_peek` | see `make -C sw/hps/tools` | `sw/hps/tools` | static armhf; Core 1 post-mortem + `--release` |
-| `boot.scr` | 4,805 | `boot.cmd` via `mkimage` | 4,741 B data, data CRC `0x45682FF0` |
+| `core1.bin` | 24,596 | `sw/core1` (wall/lumen tracker) | crc32 `0x7e617996`; loaded by Linux (`core1_loader`), not by U-Boot |
+| `core1_stub.bin` | 68 | `sw/core1` | linked at `0xFFFFFE00`, placed by U-Boot; FAT **p2** |
+| `us_beamformer.ko` | 275,564 | `sw/hps/driver` | vermagic `6.12.43-g611cc4c36039 SMP preempt mod_unload ARMv7 p2v8` |
+| `us_daemon` | 1,839,232 | `sw/hps/app` (`build_boot_stack.sh daemon`) | static armhf; display/control daemon |
+| `c1_peek` | 488,764 | `sw/hps/tools` | static armhf; Core 1 post-mortem; `--release` is manual hung-core recovery (ADR-0005 A1) |
+| `boot.scr` | 6,313 | `boot.cmd` via `mkimage` | 6,249 B header + 6,241 B data; U-Boot loads it from FAT **p2** |
 
-> The tarball below was rebuilt on 2026-11-25 in the documented `debian:trixie`
-> container from a freshly staged tree, so it carries the steering-aware fit's
-> driver, the ICDICFR/AP[2] Core 1 image and the snapshot daemon. Per-file
-> SHA-256s are in `docs/journal/2026-11-25.md`. `mk_rootfs.sh` accepts both the
-> merged-/usr trixie (`usr/sbin/init`) and the older `sbin/init` layout.
+> The rootfs tarball was rebuilt on 2026-12-10 in the documented
+> `debian:trixie` container from a freshly staged tree: it carries the fixed
+> `us-beamformer.service` (one Core 1 release, no `c1_peek --release`), the
+> `0x7e617996` Core 1 image, `c1_peek` `90dd65c7…`, the current driver and
+> `us_daemon`. SHA-256 `9a1794fa03031ce1a4a48c893504c14798977ac76c1d737d7d2172f584b5ee27`.
+> `boot.scr` and the `.rbf` are **p2 (FAT)** artifacts, so they are not inside
+> the p3 rootfs tar; stage them on the FAT partition. `mk_rootfs.sh` accepts
+> both the merged-/usr trixie (`usr/sbin/init`) and the older `sbin/init`
+> layout.
 
 `boot/mk_rootfs.sh` adds, in `${SOCK_BUILD}/rootfs/`:
 
@@ -329,7 +333,7 @@ The rootfs contains:
 | `boot/core1.bin`, `boot/core1_stub.bin` | Core 1 image and OCRAM release stub |
 | `lib/firmware/core1.bin` | the same image where a firmware lookup expects it |
 | `usr/local/bin/core1_loader` | writes `core1.bin` to `0xFFFF0000`, sets the GO word |
-| `usr/local/bin/c1_peek` | Core 1 post-mortem; `--release` reinstalls the trampoline and pulses `mpumodrst[1]` |
+| `usr/local/bin/c1_peek` | Core 1 post-mortem; `--release` is manual hung-core recovery only (resets `mpumodrst[1]`; never after `core1_loader`, ADR-0005 A1) |
 | `usr/local/bin/udp_ingest` | MTU-1500 `recvmmsg()` ingest; `--selftest` covers 15 cases |
 | `usr/local/bin/cpwc_neon.arm` | NEON Q26.6 compounding kernel, for the A9 |
 | `usr/local/bin/setup_rt_ingest.sh` | CPU affinity / scheduling for the ingest thread |
@@ -355,9 +359,14 @@ policy for the software side:
 
 1. `modprobe us_beamformer` probes the CSR node, the reserved pools and IRQ 73.
 2. On **cold boot only** (`/run/us-core1.loaded` is the marker: `/run` is a
-   tmpfs, so it clears at reboot) it runs `core1_loader /boot/core1.bin` and
-   `c1_peek --release`. A `systemctl restart` leaves a live Core 1 alone:
-   rewriting its OCRAM while CPU1 runs is not safe.
+   tmpfs, so it clears at reboot) it runs `core1_loader /boot/core1.bin`.
+   That is the **only** release CPU1 gets. `core1_loader` zeroes the loader
+   window, copies the image, stores the GO word and SEVs, which is exactly one
+   release of the CPU1 that `boot.cmd` parked in the stub. The unit must never
+   chain `c1_peek --release` after it: that tool pulses `rstmgr.mpumodrst[1]`
+   and resets a CPU1 that is already running (ADR-0005 A1). A
+   `systemctl restart` also leaves a live Core 1 alone: rewriting its OCRAM
+   while CPU1 runs is not safe either.
 3. `us_daemon --rf-port 5000 --listen 0.0.0.0:7000 --rt-priority 80`.
 
 `Restart=on-failure`, `RestartSec=2`, `TimeoutStopSec=10`, and an explicit
@@ -368,7 +377,8 @@ than a valid-CRC image of old DDR. Check it with:
 ```sh
 systemctl status us-beamformer.service
 journalctl -u us-beamformer.service -b
-cat /sys/class/us_beamformer/arm_on_demand /sys/class/us_beamformer/arm_refused
+cat /sys/devices/platform/ff200000.beamformer/arm_on_demand \
+    /sys/devices/platform/ff200000.beamformer/arm_refused
 ```
 
 ### Applying the appliance to an existing SD card (no re-image)
@@ -458,13 +468,17 @@ devmem 0xFF20004C 32     # 0x00000700 (1792)
 insmod /boot/us_beamformer.ko
 dmesg | tail -20          # "ready: irq …, csr @0xff200000, pools rf_a@… "
 ls -l /dev/us_beamformer
-cat /sys/class/us_beamformer/us_beamformer/frames
+cat /sys/devices/platform/ff200000.beamformer/frames
 
 # 5. Core 1: image into OCRAM, GO word, then confirm it is not in reset.
+#    core1_loader IS the release: it zeroes the loader window, copies the
+#    image, stores the GO word and SEVs. Never follow it with
+#    `c1_peek --release` on a core that is already running (ADR-0005 A1):
+#    that pulses mpumodrst[1] and resets Core 1 mid-run, which leaves PPI 29
+#    ACTIVE and the tick dead. Core 1 starts FreeRTOS in 64 KiB at
+#    0xFFFF0000 (AGENTS.md #9).
 core1_loader /boot/core1.bin
-# Core 1 starts FreeRTOS in 64 KiB at 0xFFFF0000 (AGENTS.md #9). If the image
-# was staged at /root/core1.bin, the release form is:
-#   core1_loader /root/core1.bin && /root/c1_peek --release
+/root/c1_peek            # post-mortem only: crc32 0x7e617996, ALIVE, USTK v2
 
 # 6. The NEON kernel on the A9: same checksum as x86-64.
 cpwc_neon.arm --selftest          # 10 cases, checksum 48df73abf7c806f0
@@ -475,8 +489,10 @@ ip -br addr show eth0             # 192.168.10.2/24
 sysctl net.core.rmem_max          # 8388608
 ```
 
-If step 1 shows `0x000400F9`, the preloader on the card is older than this
-commit: rebuild `u-boot-with-spl.sfp`, re-`dd` it, and re-check.
+If bits [21:16] of step 1 are non-zero (e.g. `0x000400F9`, `DENOM 4`), the
+preloader on the card is older than this commit: rebuild `u-boot-with-spl.sfp`,
+re-`dd` it, and re-check. The live read on the current card is `0x000000FA`
+(`DENOM 0 / NUMER 31`, PLL enabled).
 
 ## Milestone C — software bring-up and live capture runbook
 
@@ -535,17 +551,25 @@ sudo install -m 0755 /media/igli/externaldrive/soc-build/boot/c1_peek          /
 sync && sudo umount /mnt
 ```
 
-On the board, the Core 1 release is two commands. `core1_loader` writes the
-image into OCRAM and sets the GO word; `c1_peek --release` re-installs and
-verifies the 8-byte CPU1 trampoline at DDR3 0x0 (U-Boot's `boot.cmd` writes it
-too, but a long-running Linux can leave something else there — the L2 filter
-routes 0x0 to SDRAM, so that page *is* CPU1's reset vector), pulses
-`mpumodrst[1]`, and sets the GO word again:
+On the board, the Core 1 release is **one** command. `core1_loader` writes the
+image into OCRAM, sets the GO word and SEVs; CPU1 is then running
+`core1_main`.
 
 ```sh
-core1_loader /root/core1.bin && /root/c1_peek --release
+core1_loader /root/core1.bin
 /root/c1_peek            # verdict: 'Core 1 is ALIVE', halt_reason 0, USTK v2
 ```
+
+`c1_peek --release` is **manual hung-core recovery only**, never part of a
+normal bring-up or of boot. It re-installs and verifies the 8-byte CPU1
+trampoline at DDR3 0x0 (U-Boot's `boot.cmd` writes it too, but a long-running
+Linux can leave something else there — the L2 filter routes 0x0 to SDRAM, so
+that page *is* CPU1's reset vector) and pulses `mpumodrst[1]`. On a CPU1 that
+`core1_loader` has just started, that reset lands inside `core1_main`; if it
+hits the tick handler, PPI 29 stays acknowledged-but-not-EOId, the GIC never
+presents it again, and Core 1 publishes USBF/USTK but never ticks (ADR-0005
+A1). Reach for it only after `c1_peek` reports a wedged core, and reboot after
+using it.
 
 **Whole rootfs (container, no root on this host).** `mmdebstrap` needs
 `uidmap`/`newuidmap`, which this host does not have, so the filesystem half runs
@@ -603,10 +627,12 @@ devmem 0x3F585000 32               # 0x55534246  'USBF' magic
 devmem 0x3F58501C 32               # 0x00000000  halt_reason = NONE
 ```
 
-With the image staged at `/root/core1.bin`, the one-line release is
-`core1_loader /root/core1.bin && /root/c1_peek --release`: `--release` also
-re-installs and read-back-verifies the page-0 CPU1 trampoline before pulsing
-`mpumodrst[1]`, because after a long uptime Linux may have reused that page
+With the image staged at `/root/core1.bin`, the release is the single command
+`core1_loader /root/core1.bin`. Do **not** append `c1_peek --release`: it
+re-installs and read-back-verifies the page-0 CPU1 trampoline and then pulses
+`mpumodrst[1]`, which resets a CPU1 that is already running (ADR-0005 A1).
+It is the recovery path for a hung core, not a release step. The page-0
+trampoline matters because after a long uptime Linux may have reused that page
 (observed `DDR3[4] = 0x00000004`) and CPU1's reset vector is DDR3 0x0.
 
 `halt_reason` is at offset 28 and is the one field that tells you Core 1 died:
@@ -664,7 +690,7 @@ while :; do
     $(( $(devmem 0xFF200008 32) ))
   sleep 1
 done
-cat /sys/class/us_beamformer/us_beamformer/{frames,irq_count,spurious_irq,fifo_overrun}
+cat /sys/devices/platform/ff200000.beamformer/{frames,irq_count,spurious_irq,fifo_overrun}
 ```
 
 ### 4. Pass criteria
@@ -672,12 +698,12 @@ cat /sys/class/us_beamformer/us_beamformer/{frames,irq_count,spurious_irq,fifo_o
 | Signal | Where | Pass |
 | --- | --- | --- |
 | `FRAME_SEQ` | `0xFF200018` | completed-frame count: increments once per angle set, wraps at 65,536; the published frame is `FRAME_SEQ − 1` |
-| Frame rate | `ΔFRAME_SEQ / Δt` | measured A4 ceiling **58.11 / 16.01 / 9.24 FPS** for `N_pw` 1/3/5 → 17.21 / 62.46 / 108.2 ms; the 63.6 / 21.2 / 12.7 FPS (15.73 ms/angle) figure is the raw DAS compute floor, not a target (ADR-0002 Amendment 6) |
+| Frame rate | `ΔFRAME_SEQ / Δt` | measured A4 Path A ceiling **57.5 / 19.34 / 11.19 FPS** for `N_pw` 1/3/5 → 17.4 / 51.7 / 89.4 ms per compounded frame; the 63.6 / 21.2 / 12.7 FPS (15.73 ms/angle) figure is the raw DAS compute floor, not a target (ADR-0002 A6/A7). Host pacing is the locked 18.0 / 18.0 / 19.0 ms per angle = 55.56 / 18.52 / 10.53 FPS |
 | `FRAME_COUNT` | `0xFF20005C` | equals sysfs `frames` equals `irq_count` (one IRQ per frame) |
 | `FRAME_PEAK_ENV` | `0xFF20009C` | **non-zero** and within a few percent of the previous frame; 18-bit |
 | `LOG_REF_PEAK` | `0xFF200098` | equals the *previous* frame's `FRAME_PEAK_ENV` once `auto_peak=1` is re-arming |
 | `STATUS` | `0xFF200008` | bit1 IDLE between frames, bit2 `TABLE_LOADED`, bit3 `ACC_IN_DDR`, **bit4 `ERR_BVALID` clear** |
-| sysfs | `/sys/class/us_beamformer/us_beamformer/` | `spurious_irq 0`, `fifo_overrun 0`, `started 1` |
+| sysfs | `/sys/devices/platform/ff200000.beamformer/` | `spurious_irq 0`, `fifo_overrun 0`, `started 1` |
 | Core 1 | `0x3F585000` | magic `0x55534246`, `halt_reason 0`, `frames_done` tracks `irq_count` |
 | `us_daemon` | stdout | `N frames, N × 196,704 B, telemetry valid > 0, 0 ingest drops, ≥1 calibration discarded` |
 | Ingest | `udp_ingest` stats | `bad 0`, `seq_gaps 0`; `angles_complete` = `N_pw` per frame. One `bad` per oversize datagram is a `payload_len` mismatch, not a loss |
@@ -717,8 +743,8 @@ the runbook below is what the settled contract means in practice.
    - number RF datagram frames `s = 1, 2, 3, …` and never renumber or restart the
      sequence while the fabric runs: datagram frame `s` lands in bank `s & 1`;
    - keep the sender at or above the fabric's frame rate — one compounded frame
-     per RF frame ingested, 17.21 / 62.46 / 108.2 ms at `N_pw` 1/3/5 (the measured
-     A4 ceiling; the 15.73 ms/angle DAS floor is not reachable with DDR3 compounding);
+     per RF frame ingested, 17.4 / 51.7 / 89.4 ms at `N_pw` 1/3/5 (the measured
+     Path A ceiling; the 15.73 ms/angle DAS floor is not reachable with DDR3 compounding);
    - that gives one whole frame of slack: bank 1 is filled by `s = 1` before the
      fabric starts frame 1, bank 0 by `s = 2` before frame 2, and so on. Frame 0
      reads a bank that is still being written and is the discarded calibration
@@ -744,8 +770,14 @@ It runs the ADR's 10-minute window per `N_pw` and fails on the first:
 - `STALE_RF` while the sender is streaming, or a frame lacking `ARM_GATE`;
 - payload CRC error, `drops` or `frames_missed` moving;
 - a frame after the sender stops (gated must export nothing);
-- FPS below 90 % of the measured 58.11 / 16.01 / 9.24;
+- FPS below 90 % of the locked paced target 55.56 / 18.52 / 10.53 (the
+  free-running measurement is 57.5 / 19.34 / 11.19);
 - `check_ref` parity not 0 LSB against `host/ref_fixed.py`.
+
+`rf_send` handles `SIGINT`/`SIGTERM` **between frames**, never mid-frame. A
+truncated frame leaves the fabric busy on that bank, and the next stream's ARM
+is refused as TORN, which ADR-0004 §4 makes fatal. `check_ref.RfSender` is
+frame-atomic for the same reason.
 
 Use `--seconds 30 --modes 1` for a quick smoke, `--no-check-ref` to skip the
 parity half, and `--allow-post-stop 3` (the default) for the already-armed
