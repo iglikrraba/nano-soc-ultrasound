@@ -2,7 +2,7 @@
 
 > Injected into every session; keep under ~40 lines. Details belong in ADRs.
 
-**Updated:** 2026-12-09 (audit fixes; live sign-off green)
+**Updated:** 2026-12-10 (Core 1 hardening merged; ADR-0005)
 
 ## Verified working
 
@@ -25,12 +25,14 @@
 - FrameLink: TCP fd re-check under `tcp_write_mu_`; UDP peer/fd under
   `udp_mu_`; concurrent-frame/ACK test.
 - Core 1 live: `tracker_flags 0x23`, lumen 3.2..4.0 mm, `scan_us` ~1.3 ms,
-  `frames_missed 0`; a hung CPU1 recovers with `c1_peek --release`.
+  `frames_missed 0`; a hung CPU1 recovers with `c1_peek --release`. Exception
+  stacks are banked (UND/ABT/FIQ/IRQ/SVC, 4 KiB window) per ADR-0005; IRQ ack
+  is monotonic and the ROI guard is fixed.
 - Fit: 11,926 ALM (75 %), 21,524 FF, 177 M10K, 79/84 DSP; `divclk` WNS
   +0.223 (85 °C) / +0.185 ns (0 °C), Fmax 102.28 MHz.
 - Offline: `check_offline.sh` green, pytest 197, driver 19, `us_daemon`
-  2157, core1 crc32 `0x8d91556a`; GHDL parity 5/5 (2026-11-26) + scaled
-  5/5 (2026-12-06).
+  2157, core1 crc32 `0x7e617996` (staged, not re-flashed; silicon still
+  `0x8d91556a`); GHDL parity 5/5 (2026-11-26) + scaled 5/5 (2026-12-06).
 - Golden rootfs: `soc-build/rootfs/debian-trixie-armhf.tar` sha256
   `7252d27b40082d9d693d5ab211700599c7d51e465f2c2926ac14abc54c9d7057`.
 
