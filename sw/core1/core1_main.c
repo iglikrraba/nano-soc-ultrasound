@@ -53,6 +53,13 @@
 #define CORE1_TASK_STACK_WORDS  512u
 #define CORE1_TASK_PRIORITY     (tskIDLE_PRIORITY + 2u)
 
+/* One-shot stack margin gate. The 512-word array is sized by the .bss budget,
+ * and the link script cannot see how deep the tracker's call chain goes, so the
+ * first completed frame measures uxTaskGetStackHighWaterMark() and asserts the
+ * remainder. 64 words (256 B) is a floor, not the observed margin: it fires
+ * only on a real regression, once, so steady state pays nothing for it. */
+#define CORE1_TASK_STACK_MARGIN_WORDS  64u
+
 _Static_assert(sizeof(struct core1_shared) <= US_TRACKER_SHARED_OFFSET,
 	       "tracker telemetry would overwrite struct core1_shared");
 
@@ -72,6 +79,20 @@ static uint32_t s_ctrl_applied;
 static uint32_t s_frames;
 static uint32_t s_irqs;
 static uint32_t s_spurious;
+static uint32_t s_stack_margin_checked;
+
+/* ------------------------------------------------------------------------- */
+/* Barriers                                                                  */
+/* ------------------------------------------------------------------------- */
+static inline void core1_dsb(void)
+{
+	__asm volatile("dsb" ::: "memory");
+}
+
+static inline void core1_dmb(void)
+{
+	__asm volatile("dmb" ::: "memory");
+}
 
 /* ------------------------------------------------------------------------- */
 /* Hooks required by FreeRTOS                                                */
@@ -175,6 +196,16 @@ void vApplicationIRQHandler(uint32_t ulICCIAR)
 
 		if ((status & US_IRQ_FRAME_DONE_CORE1) != 0u) {
 			us_csr_irq_ack(CORE1_CSR_BASE, US_IRQ_FRAME_DONE_CORE1);
+			/* The port happens to execute DSB/ISB before it
+			 * writes GICC_EOIR, so this pair is ordered today -
+			 * but that is the port's private contract and it
+			 * sits on the far side of the call. Put the barrier
+			 * on the ack itself: the W1C de-assert is globally
+			 * observed before anything else in the handler
+			 * (including the yield path) can run, and the
+			 * level-sensitive line is low before EOI deactivates
+			 * it whatever the port does in between. */
+			core1_dsb();
 			xSemaphoreGiveFromISR(s_frame_sem, &woken);
 			portYIELD_FROM_ISR(woken);
 		} else {
@@ -186,11 +217,6 @@ void vApplicationIRQHandler(uint32_t ulICCIAR)
 /* ------------------------------------------------------------------------- */
 /* Tracker glue                                                              */
 /* ------------------------------------------------------------------------- */
-static inline void core1_dmb(void)
-{
-	__asm volatile("dmb" ::: "memory");
-}
-
 /*
  * Publish one frame of telemetry with a seqlock. The block is in
  * Non-Cacheable DDR3, so there is no cache maintenance, but the A9 write
@@ -309,6 +335,10 @@ static uint32_t tracker_poll_control(void)
 	c->status = rc == WT_OK ? US_TRACK_CFG_OK : (uint32_t)rc;
 	core1_dmb();
 	c->applied_seq = seq1;
+	/* Symmetry with tracker_publish(): the barrier before this store is what
+	 * gives a reader status-before-applied_seq; this one closes the pair so
+	 * neither store can be reordered past the next frame's writes. */
+	core1_dmb();
 	s_ctrl_seq = seq1;
 	s_ctrl_applied = seq1;
 
@@ -466,6 +496,16 @@ static void tracking_task(void *arg)
 		res.flags |= ctrl_flags;
 
 		tracker_publish(&res, peak_env);
+
+		/* One-shot stack margin gate, run after a real scan so the
+		 * tracker's call chain is included. tskSET_NEW_STACKS_TO_KNOWN_VALUE
+		 * is on because INCLUDE_uxTaskGetStackHighWaterMark is 1, which
+		 * is what makes this measurement meaningful. */
+		if (s_stack_margin_checked == 0u) {
+			s_stack_margin_checked = 1u;
+			configASSERT(uxTaskGetStackHighWaterMark(NULL) >=
+				     CORE1_TASK_STACK_MARGIN_WORDS);
+		}
 	}
 }
 

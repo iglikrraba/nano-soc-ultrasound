@@ -231,8 +231,8 @@ void wall_tracker_carotid_defaults(wall_roi_t *roi)
 	 * span the validator accepts. x 120..151 is -1.1..+3.5 mm: the strip the
 	 * wall pair stays clean in across all 30 cardiac frames and all modes.
 	 *
-	 * Fabric-race budget: 164 rows at the measured read cost is ~2.57 ms,
-	 * inside WT_GUARD_US(135) = 2.90 ms.
+	 * Fabric-race budget: the 165 rows actually read (z0 - 2 .. z1 + 2) at
+	 * the measured read cost are ~2.57 ms, inside WT_GUARD_US(133) = 2.86 ms.
 	 */
 	roi->x0 = 120u;
 	roi->x1 = 151u;
@@ -1011,6 +1011,7 @@ int wall_tracker_fits(const wall_tracker_t *wt, const wall_roi_t *roi)
 	uint32_t estimate;
 	uint32_t rows;
 	uint32_t per_row_ns;
+	uint32_t first_row;
 
 	if (wt == 0 || roi == 0)
 		return 0;
@@ -1029,10 +1030,16 @@ int wall_tracker_fits(const wall_tracker_t *wt, const wall_roi_t *roi)
 	if ((uint64_t)per_row_ns * 5u > (uint64_t)WT_GUARD_ROW_US * 1000u * 4u)
 		return 0;
 
-	/* Must start before the fabric reaches z0: the wake-up plus the first
-	 * four lines. */
+	/* Must start before the fabric reaches the first row it reads.
+	 * wt_profile_build runs from z0 - 2 over rows + 4 samples, so the
+	 * wake-up plus the four-row apron has to complete before the fabric
+	 * rewrites row z0 - 2 - which happens 2 x WT_GUARD_ROW_US (40 us)
+	 * earlier than for z0. Checking z0 instead left exactly that hole.
+	 * Clamp at row 0 for z0 < 2; the wake-up alone already exceeds
+	 * WT_GUARD_US(0) = 200 us, so those ROIs are refused below. */
+	first_row = roi->z0 >= 2u ? (uint32_t)roi->z0 - 2u : 0u;
 	if (WT_WAKE_US + (uint32_t)((per_row_ns * 4u) / 1000u) >
-	    WT_GUARD_US(roi->z0))
+	    WT_GUARD_US(first_row))
 		return 0;
 
 	return 1;

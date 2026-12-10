@@ -119,7 +119,7 @@ static void check_device_section(const char *what, uint32_t d)
 	CHECK(sec_type(d) == 0x2u);
 	CHECK(sec_tex(d) == 0x0u);
 	CHECK(sec_c(d) == 0u);
-	CHECK(sec_b(d) == 0x1u);           /* B=1 -> strongly ordered */
+	CHECK(sec_b(d) == 0x1u);           /* B=1, TEX=0 -> shareable Device */
 	CHECK(sec_s(d) == 1u);
 	CHECK(sec_xn(d) == 1u);
 	if (failures != before)

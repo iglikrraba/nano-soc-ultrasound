@@ -36,7 +36,7 @@
  *       branch predictor and the TLBs; the image is immutable afterwards, so
  *       there is no cache maintenance in the hot path.
  *
- *   0xFF000000-0xFFEFFFFF         Device (strongly ordered), XN, shareable
+ *   0xFF000000-0xFFEFFFFF         Device (shareable), XN
  *       GIC, timers, every HPS peripheral. Device ordering is required for
  *       ICCIAR/ICCEOIR and for the private timer ISR register.
  *

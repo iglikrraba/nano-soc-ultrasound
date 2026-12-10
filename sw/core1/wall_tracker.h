@@ -44,11 +44,12 @@
  *
  * Race with the next frame: ACC_POOL is not banked (ADR-0003 #2). The fabric
  * starts the next frame right after FRAME_DONE, so the ROI read has to finish
- * before the fabric reaches the ROI's first depth row, which is
- * WT_GUARD_US(z0) after FRAME_DONE. `wall_tracker_fits()` checks a candidate
- * ROI against that budget using the measured per-load cost, and
- * `wall_tracker_process` reports the elapsed scan in `scan_us` so a late read
- * is visible instead of silent.
+ * before the fabric reaches the ROI's first depth row. The profile builder
+ * reads a two-row apron (z0 - 2 .. z1 + 2), so that first row is z0 - 2, which
+ * the fabric rewrites WT_GUARD_US(z0 - 2) after FRAME_DONE. `wall_tracker_fits()`
+ * checks a candidate ROI against that budget using the measured per-load cost,
+ * and `wall_tracker_process` reports the elapsed scan in `scan_us` so a late
+ * read is visible instead of silent.
  */
 #ifndef WALL_TRACKER_H
 #define WALL_TRACKER_H
@@ -90,9 +91,10 @@
  * safe while t_r(z) < t_f(z). Both terms grow with z, so the scan can be
  * milliseconds long as long as its per-row time is below the fabric's.
  *
- * A ROI also has to start before the fabric reaches z0, which bounds how deep
- * the ROI may begin: WT_WAKE_US covers the IRQ, the semaphore wake and the
- * first four lines. */
+ * A ROI also has to start before the fabric reaches the first row it reads,
+ * z0 - 2 (the profile builder's leading apron), which bounds how deep the ROI
+ * may begin: WT_WAKE_US covers the IRQ, the semaphore wake and the first four
+ * lines. */
 #define WT_GUARD_START_US 200u
 #define WT_GUARD_ROW_US   20u
 #define WT_GUARD_US(z0) \

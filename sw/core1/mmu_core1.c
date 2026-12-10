@@ -39,7 +39,7 @@ uint32_t core1_mmu_section_normal_nc(void)
 uint32_t core1_mmu_section_device(void)
 {
 	return CORE1_SEC_TYPE | CORE1_SEC_AP_FULL | CORE1_SEC_S |
-	       CORE1_SEC_B | CORE1_SEC_XN;         /* TEX=000,C=0,B=1 -> SO     */
+	       CORE1_SEC_B | CORE1_SEC_XN;         /* TEX=000,C=0,B=1 -> Device */
 }
 
 uint32_t core1_mmu_page_normal_nc(void)

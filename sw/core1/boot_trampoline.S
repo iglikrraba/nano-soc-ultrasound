@@ -13,9 +13,11 @@
 @   Core 0: store CORE1_GO_MAGIC to CORE1_GO_WORD_ADDR; dsb; sev
 @   CPU1  : WFE loop, falls through when the magic appears, then clears it.
 @
-@ No MMU, no caches and no stack are assumed on entry. The image is linked at
-@ its physical address and the L1 table is an identity map, so the stack stays
-@ valid across the MMU enable.
+@ No MMU and no caches are assumed on entry. The banked SPs for SVC, IRQ, FIQ,
+@ Abort and Undef are all set here (the linker script slices the 4 KiB window
+@ below __stack_top) before the GO handshake, so no exception can run on a
+@ reset-value stack pointer. The image is linked at its physical address and the
+@ L1 table is an identity map, so the stacks stay valid across the MMU enable.
 
     .syntax unified
     .arm
@@ -61,7 +63,26 @@ boot_reset:
     orr     r0, r0, #0xC0               @ I = 1, F = 1
     msr     cpsr_c, r0
 
-    ldr     sp, =__stack_top
+    ldr     sp, =__svc_stack_top
+
+    @ ---- bank the exception-mode stacks ---------------------------------------
+    @ Every mode has its own banked SP and U-Boot leaves them at reset values,
+    @ so an undef/abort/FIQ/IRQ taken here (the GO wait below is entered before
+    @ any C code runs, and core1_exc_dabort is the next stop for a bad MMU
+    @ table) would push onto whatever the register held. The linker script
+    @ slices the same 4 KiB window boot_trampoline uses: UND/ABT/FIQ/IRQ 512 B
+    @ each below the 2 KiB SVC stack, all inside 0xFFFFEC00-0xFFFFFC00.
+    @ 0xD2/0xD1/0xD7/0xDB keep I and F set while switching, and 0xD3 returns to
+    @ SVC without touching r0-r12 (FIQ's r8-r12 bank is unused and stays so).
+    msr     cpsr_c, #0xD2               @ IRQ mode
+    ldr     sp, =__irq_stack_top
+    msr     cpsr_c, #0xD1               @ FIQ mode
+    ldr     sp, =__fiq_stack_top
+    msr     cpsr_c, #0xD7               @ Abort mode
+    ldr     sp, =__abt_stack_top
+    msr     cpsr_c, #0xDB               @ Undef mode
+    ldr     sp, =__und_stack_top
+    msr     cpsr_c, #0xD3               @ back to SVC
 
     @ ---- wait for the GO word -------------------------------------------------
     ldr     r4, =__go_word_addr
