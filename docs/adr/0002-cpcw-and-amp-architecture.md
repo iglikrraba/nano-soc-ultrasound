@@ -511,7 +511,11 @@ Full fit (Quartus 25.1std, `5CSEMA4U23C6`): **11,897 ALMs (75 %), 21,806 FFs,
 not the sequencer, so the added control did not touch the lane budget.
 
 At 768 rows the 5.9 ms/angle of serialisation collapses to the residual row
-setup (~0.1 ms), giving a projection of about 52–54 ms at `N_pw` 3 and
-86–90 ms at `N_pw` 5. The sign-off is the full 256 × 768 GHDL parity run and,
-after deployment, the measured table; if those disagree, this amendment is
-revised rather than reinterpreted.
+setup (~0.1 ms). The full 256 × 768 × 3-angle `N_pw` 3 GHDL parity run
+(`CPCW_TOP_SLOW=1`, 2026-12-10, 13.0 h) measured **51,360,901 ns = 51.36 ms per
+frame (19.47 FPS)**, down from the pre-overlap **62,772,111 ns** (−11.41 ms,
+−18.2 %), with the same `peak 583` and **0 LSB** against `host/ref_fixed.py`
+over all 7 tests. The 52–54 ms projection was 1–2 ms conservative; on the same
+schedule the `N_pw` 5 frame should land near 86–90 ms. The silicon table is
+still the authority: after deployment the sign-off replays the 2026-11-26 run
+and, if it disagrees, this amendment is revised rather than reinterpreted.

@@ -22,7 +22,7 @@
 - Driver: STOP drains the in-flight frame and START waits for IDLE (200 ms,
   outside `bf->lock`); STATUS/FRAME_SEQ read as a pair; release leaves
   `CONTROL` safe and `IRQ_ENABLE` untouched. FrameLink re-checks the TCP fd
-  under `tcp_write_mu_` and the UDP peer/fd under `udp_mu_`.
+  under `tcp_write_mu_`, the UDP peer/fd under `udp_mu_`; ACK test.
 - Core 1 live: `tracker_flags 0x23`, lumen 3.2..4.0 mm, `scan_us` ~1.3 ms,
   `frames_missed 0`; a hung CPU1 recovers with `c1_peek --release`. Exception
   stacks are banked (UND/ABT/FIQ/IRQ/SVC, 4 KiB window) per ADR-0005; IRQ ack
@@ -41,5 +41,5 @@
 ## Next
 
 - **Deploy Path A**: build the new `.rbf`, stage `core1.bin` + `boot.scr` +
-  `.rbf`, then re-run the gate sign-off and record the measured table
-  (`host/out/arm_gate_signoff_audit.json`). Board untouched so far.
+  `.rbf`, then re-run the **Milestone C** gate sign-off and record the Path A
+  table (`host/out/arm_gate_signoff_audit.json`); board untouched so far.
