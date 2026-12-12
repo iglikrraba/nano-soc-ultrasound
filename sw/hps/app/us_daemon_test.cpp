@@ -25,6 +25,7 @@
 /* The strict mock below runs the driver's own ARM decision, so a restart
  * test can observe a TORN refusal instead of a permissive "always Armed". */
 #include "us_arm_decision.h"
+#include "us_angle_q21.h"	/* Q2.21 steering bounds shared with the driver */
 
 #include <arpa/inet.h>
 #include <errno.h>
@@ -159,11 +160,10 @@ public:
 
 	const uint8_t *pixel_bank(uint32_t frame_seq) const override
 	{
-		if (!us::frame_seq_valid(frame_seq))
-			return nullptr;
-		/* Isolated statement of the device contract: FRAME_SEQ is a
-		 * completed-frame count, so the pixels of frame F are in bank
-		 * (F - 1) & 1 (ADR-0003 amendment 2026-11-24). */
+		/* FRAME_SEQ is a completed-frame count, so the pixels of frame F
+		 * are in bank (F - 1) & 1 (ADR-0003 amendment 2026-11-24). A
+		 * wrapped F == 0 is bank 1, not "no frame": the daemon only
+		 * asks for a bank it has accepted as a completion. */
 		return US_BANK_OF_COMPLETED_FRAME(frame_seq) != 0u
 			       ? pix_b_.data()
 			       : pix_a_.data();
@@ -171,8 +171,7 @@ public:
 
 	bool pixels_ready(uint32_t frame_seq) const override
 	{
-		return us::frame_seq_valid(frame_seq) &&
-		       pix_ready_[US_BANK_OF_COMPLETED_FRAME(frame_seq)];
+		return pix_ready_[US_BANK_OF_COMPLETED_FRAME(frame_seq)];
 	}
 
 	bool set_drops(uint32_t drops, std::string *) override
@@ -2863,6 +2862,496 @@ void test_startup_drain_discards_prestart_rf(void)
 	close(rf_sock);
 }
 
+/*
+ * FRAME_SEQ is a 16-bit counter. The wrapped values 0 and 1 are ordinary
+ * completions: 0 is the 65536th completed frame (bank 1), and 1 after a
+ * previous 0 is the next one, not a second calibration frame. Both must be
+ * exported, with the ARM credit consumed normally so neither leaks
+ * arms_outstanding_ and neither is mislabelled STALE_RF or calibration.
+ */
+void test_frame_seq_wrap_publishes_zero_and_one(void)
+{
+	MockBeamformer bf;
+	us::UdpRfReceiver rx;
+	us::SharedTelemetry shm;
+	us::FrameLink link;
+	us::FrameLink::Config lcfg;
+	std::atomic<int> rc(-99);
+	us::Daemon::Config cfg = one_frame_cfg();
+	struct us_disp_frame_hdr h;
+	us_frame_info fi;
+	std::vector<uint8_t> pix;
+	std::string e;
+
+	printf("== FRAME_SEQ wrap: 65535 -> 0 -> 1 exports, never calibration\n");
+
+	bf.support_arm(true);
+	memset(&fi, 0, sizeof(fi));
+	fi.frame_seq = 0;
+	fi.n_pw = 1;
+	fi.angle_mask = 1;
+	bf.set_current(fi);
+	lcfg.transport = us::FrameLink::Transport::Tcp;
+	lcfg.bind_addr = "127.0.0.1";
+	lcfg.port = 0;
+	CHECK(link.open(lcfg, &e));
+
+	us::UdpRfReceiver::Config rcfg;
+
+	rcfg.bind_addr = "127.0.0.1";
+	rcfg.port = 0;
+	rcfg.rcvbuf = us::kRcvbufFloor;
+	CHECK(rx.open(rcfg, &e));
+	rx.attach_arena(bf.rf_bank(0), bf.rf_bank(1));
+
+	cfg.frames = 2;
+	us::daemon_clear_stop();
+	us::Daemon daemon(cfg, bf, rx, shm, link);
+	std::thread runner([&] { rc = daemon.run(); });
+
+	int cli = connect_tcp(link.port());
+	CHECK(cli >= 0);
+	uint16_t local_port = 0;
+	int rf_sock = udp_client(&local_port);
+	CHECK(rf_sock >= 0);
+
+	/* The genuine calibration frame: seq 1 before any wrap. */
+	send_rf_angle(rf_sock, rx.port(), 1, 1, 0);
+	kick_next_frame(rf_sock, rx.port(), 2);
+	CHECK(wait_for([&] { return rx.stats().frames_complete >= 1; }, 10000));
+	CHECK(wait_for([&] { return bf.arm_calls() >= 2; }, 10000));
+	memset(&fi, 0, sizeof(fi));
+	fi.frame_seq = 1;
+	fi.n_pw = 1;
+	fi.angle_mask = 1;
+	bf.signal_frame(fi);
+	CHECK(wait_for([&] { return daemon.stats().frames_calibration >= 1; },
+		       5000));
+
+	/* Wrapped seq 0: bank 1, an image, not "no frame". */
+	send_rf_angle(rf_sock, rx.port(), 2, 1, 0);
+	kick_next_frame(rf_sock, rx.port(), 3);
+	CHECK(wait_for([&] { return rx.stats().frames_complete >= 2; }, 10000));
+	CHECK(wait_for([&] { return bf.arm_calls() >= 3; }, 10000));
+	bf.fill_pixels(0, 0x33);
+	memset(&fi, 0, sizeof(fi));
+	fi.frame_seq = 0;
+	fi.n_pw = 1;
+	fi.angle_mask = 1;
+	bf.signal_frame(fi);
+	CHECK(wait_for([&] { return daemon.stats().frames_exported >= 1; }, 5000));
+
+	/* Seq 1 after the wrap: an ordinary frame, not calibration. */
+	send_rf_angle(rf_sock, rx.port(), 3, 1, 0);
+	kick_next_frame(rf_sock, rx.port(), 4);
+	CHECK(wait_for([&] { return rx.stats().frames_complete >= 3; }, 10000));
+	CHECK(wait_for([&] { return bf.arm_calls() >= 4; }, 10000));
+	bf.fill_pixels(1, 0x44);
+	memset(&fi, 0, sizeof(fi));
+	fi.frame_seq = 1;
+	fi.n_pw = 1;
+	fi.angle_mask = 1;
+	bf.signal_frame(fi);
+	CHECK(wait_for([&] { return daemon.stats().frames_exported >= 2; }, 5000));
+
+	us::daemon_request_stop();
+	runner.join();
+	us::daemon_clear_stop();
+
+	CHECK_EQ(rc.load(), 0);
+	CHECK(read_frame_record(cli, &h, &pix));
+	CHECK_EQ(h.frame_seq, 0u);
+	CHECK((h.flags & US_DISP_FLAG_ARM_GATE) != 0u);
+	CHECK((h.flags & US_DISP_FLAG_STALE_RF) == 0u);
+	CHECK(read_frame_record(cli, &h, &pix));
+	CHECK_EQ(h.frame_seq, 1u);
+	CHECK((h.flags & US_DISP_FLAG_STALE_RF) == 0u);
+	CHECK_EQ(daemon.stats().frames_calibration, 1u);
+	CHECK_EQ(daemon.stats().frames_stale, 0u);
+	close(cli);
+	close(rf_sock);
+}
+
+/*
+ * START already bought one frame. If the daemon's idempotent arm_at_start()
+ * is skipped by the driver's idle parity, that credit must not be zeroed:
+ * dropping it made the next completion look unarmed and exported it as
+ * STALE_RF (the restart off-by-one).
+ */
+void test_skipped_start_arm_keeps_the_credit(void)
+{
+	MockBeamformer bf;
+	us::UdpRfReceiver rx;
+	us::SharedTelemetry shm;
+	us::FrameLink link;
+	us::FrameLink::Config lcfg;
+	std::atomic<int> rc(-99);
+	us::Daemon::Config cfg = one_frame_cfg();
+	struct us_disp_frame_hdr h;
+	us_frame_info fi;
+	std::vector<uint8_t> pix;
+	std::string e;
+
+	printf("== ADR-0004: a START parity skip keeps its one ARM credit\n");
+
+	bf.support_arm(true);
+	bf.skip_next_arm(true);
+	memset(&fi, 0, sizeof(fi));
+	fi.frame_seq = 0;
+	fi.n_pw = 1;
+	fi.angle_mask = 1;
+	bf.set_current(fi);
+	lcfg.transport = us::FrameLink::Transport::Tcp;
+	lcfg.bind_addr = "127.0.0.1";
+	lcfg.port = 0;
+	CHECK(link.open(lcfg, &e));
+
+	us::UdpRfReceiver::Config rcfg;
+
+	rcfg.bind_addr = "127.0.0.1";
+	rcfg.port = 0;
+	rcfg.rcvbuf = us::kRcvbufFloor;
+	CHECK(rx.open(rcfg, &e));
+	rx.attach_arena(bf.rf_bank(0), bf.rf_bank(1));
+
+	cfg.frames = 1;
+	us::daemon_clear_stop();
+	us::Daemon daemon(cfg, bf, rx, shm, link);
+	std::thread runner([&] { rc = daemon.run(); });
+
+	int cli = connect_tcp(link.port());
+	CHECK(cli >= 0);
+	uint16_t local_port = 0;
+	int rf_sock = udp_client(&local_port);
+	CHECK(rf_sock >= 0);
+
+	/* START armed frame 0; arm_at_start was skipped. RF frame 1 queues the
+	 * next ARM behind it, so START's frame and RF frame 1 are both paid
+	 * for. */
+	send_rf_angle(rf_sock, rx.port(), 1, 1, 0);
+	kick_next_frame(rf_sock, rx.port(), 2);
+	CHECK(wait_for([&] { return rx.stats().frames_complete >= 1; }, 10000));
+	CHECK(wait_for([&] { return bf.arm_calls() >= 2; }, 10000));
+
+	/* Calibration consumes the START credit. */
+	memset(&fi, 0, sizeof(fi));
+	fi.frame_seq = 1;
+	fi.n_pw = 1;
+	fi.angle_mask = 1;
+	bf.signal_frame(fi);
+	CHECK(wait_for([&] { return daemon.stats().frames_calibration >= 1; },
+		       5000));
+
+	/* This completion is the one the queued ARM bought; it must be fresh. */
+	bf.fill_pixels(2, 0x55);
+	memset(&fi, 0, sizeof(fi));
+	fi.frame_seq = 2;
+	fi.n_pw = 1;
+	fi.angle_mask = 1;
+	bf.signal_frame(fi);
+	CHECK(wait_for([&] { return daemon.stats().frames_exported >= 1; }, 5000));
+
+	us::daemon_request_stop();
+	runner.join();
+	us::daemon_clear_stop();
+
+	CHECK_EQ(rc.load(), 0);
+	CHECK(read_frame_record(cli, &h, &pix));
+	CHECK_EQ(h.frame_seq, 2u);
+	CHECK((h.flags & US_DISP_FLAG_STALE_RF) == 0u);
+	CHECK_EQ(daemon.stats().frames_stale, 0u);
+	close(cli);
+	close(rf_sock);
+}
+
+/*
+ * The sender's own frame_seq is 16 bits too. 65535 -> 0 is the next frame,
+ * not a new stream: treating it as a restart STOP/STARTed a healthy stream
+ * and dropped the frame.
+ */
+void test_sender_frame_seq_wrap_is_not_a_restart(void)
+{
+	MockBeamformer bf;
+	us::UdpRfReceiver rx;
+	us::SharedTelemetry shm;
+	us::FrameLink link;
+	us::FrameLink::Config lcfg;
+	std::atomic<int> rc(-99);
+	us::Daemon::Config cfg = one_frame_cfg();
+	us_frame_info cur;
+	std::string e;
+
+	printf("== sender FRAME_SEQ wrap 65535 -> 0 is not a restart\n");
+
+	bf.support_arm(true);
+	memset(&cur, 0, sizeof(cur));
+	cur.frame_seq = 0;
+	cur.n_pw = 1;
+	cur.angle_mask = 1;
+	bf.set_current(cur);
+
+	lcfg.transport = us::FrameLink::Transport::Tcp;
+	lcfg.bind_addr = "127.0.0.1";
+	lcfg.port = 0;
+	CHECK(link.open(lcfg, &e));
+
+	us::UdpRfReceiver::Config rcfg;
+
+	rcfg.bind_addr = "127.0.0.1";
+	rcfg.port = 0;
+	rcfg.rcvbuf = us::kRcvbufFloor;
+	CHECK(rx.open(rcfg, &e));
+	rx.attach_arena(bf.rf_bank(0), bf.rf_bank(1));
+
+	cfg.frames = 0;			/* stopped manually below */
+	us::daemon_clear_stop();
+	us::Daemon daemon(cfg, bf, rx, shm, link);
+	std::thread runner([&] { rc = daemon.run(); });
+
+	int cli = connect_tcp(link.port());
+	CHECK(cli >= 0);
+	uint16_t local_port = 0;
+	int rf_sock = udp_client(&local_port);
+	CHECK(rf_sock >= 0);
+
+	send_rf_angle(rf_sock, rx.port(), 0xFFFFu, 1, 0);
+	kick_next_frame(rf_sock, rx.port(), 0);
+	CHECK(wait_for([&] { return rx.stats().frames_complete >= 1; }, 10000));
+	CHECK(wait_for([&] { return bf.arm_calls() >= 2; }, 10000));
+
+	send_rf_angle(rf_sock, rx.port(), 0, 1, 0);
+	kick_next_frame(rf_sock, rx.port(), 1);
+	CHECK(wait_for([&] { return rx.stats().frames_complete >= 2; }, 10000));
+	/* No wait on an ARM: the first ARM is still outstanding (no fabric
+	 * completion in this test), so the daemon may legitimately skip this
+	 * frame. What must not happen is a STOP/START. */
+
+	us::daemon_request_stop();
+	runner.join();
+	us::daemon_clear_stop();
+
+	CHECK_EQ(rc.load(), 0);
+	CHECK_EQ(bf.start_calls(), 1u);	/* only the initial START */
+	CHECK_EQ(bf.stop_calls(), 0u);
+	CHECK_EQ(daemon.stats().frames_arm_refused, 0u);
+	close(cli);
+	close(rf_sock);
+}
+
+/*
+ * A control SET that changes N_pw while a frame is in flight must not
+ * relabel the frame's header: the fabric ran the depth it was armed with.
+ */
+void test_exported_n_pw_is_the_armed_value(void)
+{
+	MockBeamformer bf;
+	us::UdpRfReceiver rx;
+	us::SharedTelemetry shm;
+	us::FrameLink link;
+	us::FrameLink::Config lcfg;
+	std::atomic<int> rc(-99);
+	us::Daemon::Config cfg = one_frame_cfg();
+	struct us_disp_ctrl ctrl;
+	struct us_disp_ctrl ack;
+	struct us_disp_frame_hdr h;
+	us_frame_info fi;
+	std::vector<uint8_t> pix;
+	std::string e;
+
+	printf("== header N_pw is the armed depth across a live mode change\n");
+
+	bf.support_arm(true);
+	memset(&fi, 0, sizeof(fi));
+	fi.frame_seq = 0;
+	fi.n_pw = 1;
+	fi.angle_mask = 1;
+	bf.set_current(fi);
+	lcfg.transport = us::FrameLink::Transport::Tcp;
+	lcfg.bind_addr = "127.0.0.1";
+	lcfg.port = 0;
+	CHECK(link.open(lcfg, &e));
+
+	us::UdpRfReceiver::Config rcfg;
+
+	rcfg.bind_addr = "127.0.0.1";
+	rcfg.port = 0;
+	rcfg.rcvbuf = us::kRcvbufFloor;
+	CHECK(rx.open(rcfg, &e));
+	rx.attach_arena(bf.rf_bank(0), bf.rf_bank(1));
+
+	cfg.frames = 1;
+	us::daemon_clear_stop();
+	us::Daemon daemon(cfg, bf, rx, shm, link);
+	std::thread runner([&] { rc = daemon.run(); });
+
+	int cli = connect_tcp(link.port());
+	CHECK(cli >= 0);
+	uint16_t local_port = 0;
+	int rf_sock = udp_client(&local_port);
+	CHECK(rf_sock >= 0);
+
+	send_rf_angle(rf_sock, rx.port(), 1, 1, 0);
+	kick_next_frame(rf_sock, rx.port(), 2);
+	CHECK(wait_for([&] { return rx.stats().frames_complete >= 1; }, 10000));
+	CHECK(wait_for([&] { return bf.arm_calls() >= 2; }, 10000));
+
+	/* Switch to N_pw 3 while the armed frame is still running. */
+	ctrl = make_control(1, 3);
+	ctrl.theta_q21[0] = 0;
+	ctrl.theta_q21[1] = 1000;
+	ctrl.theta_q21[2] = -1000;
+	CHECK(send_control_tcp(cli, ctrl, false));
+	CHECK(read_exact(cli, &ack, sizeof(ack)));
+	us_disp_ctrl_ntoh(&ack);
+	CHECK((ack.flags & US_DISP_ACK_OK) != 0u);
+	CHECK_EQ(bf.n_pw_, 3u);
+
+	/* The driver reports the new mode on completion; the header must keep
+	 * describing the frame the fabric actually ran. */
+	bf.fill_pixels(2, 0x66);
+	memset(&fi, 0, sizeof(fi));
+	fi.frame_seq = 2;
+	fi.n_pw = 3;
+	fi.angle_mask = 7;
+	bf.signal_frame(fi);
+
+	us::daemon_request_stop();
+	runner.join();
+	us::daemon_clear_stop();
+
+	CHECK_EQ(rc.load(), 0);
+	CHECK(read_frame_record(cli, &h, &pix));
+	CHECK_EQ(h.frame_seq, 2u);
+	CHECK_EQ(h.n_pw, 1u);
+	CHECK_EQ(h.angle_mask, 1u);
+	close(cli);
+	close(rf_sock);
+}
+
+/*
+ * A rejected control must not reach the driver or Core 1: validate the type
+ * and every hardware field (including the Q2.21 steering bounds) first.
+ */
+void test_bad_control_never_half_commits(void)
+{
+	MockBeamformer bf;
+	us::UdpRfReceiver rx;
+	us::SharedTelemetry shm;
+	std::vector<uint8_t> shared(US_CORE1_SHARED_SIZE, 0);
+	us::FrameLink link;
+	us::Daemon::Config cfg = one_frame_cfg();
+	struct us_disp_ctrl c;
+	struct us_disp_ctrl ack;
+	std::string e;
+
+	printf("== control validation: type, steering bounds, no half commit\n");
+
+	bf.support_arm(true);
+	shm.attach(shared.data(), shared.size());
+	us::daemon_clear_stop();
+	us::Daemon daemon(cfg, bf, rx, shm, link);
+
+	c = make_control(1, 3);
+	c.theta_q21[1] = US_TX_THETA_Q21_MAX + 1;
+	memset(&ack, 0, sizeof(ack));
+	CHECK(daemon.apply_control(c, &ack));
+	CHECK((ack.flags & US_DISP_ACK_BAD_FIELD) != 0u);
+	CHECK_EQ(bf.n_pw_, 0u);		/* SET_NPW never ran */
+	CHECK_EQ(bf.n_angles_, 0u);	/* SET_ANGLES never ran */
+	CHECK_EQ(bf.gain_, 0u);
+	CHECK_EQ(bf.log_ref_, 0u);
+	CHECK_EQ(mailbox(shared)->seq, 0u);	/* no ROI write */
+
+	/* A datagram that is not a SET is refused before anything happens. */
+	c = make_control(2, 1);
+	c.type = US_DISP_CTRL_ACK;
+	CHECK(!daemon.apply_control(c, &ack));
+	CHECK_EQ(bf.n_pw_, 0u);
+	CHECK_EQ(mailbox(shared)->seq, 0u);
+}
+
+/*
+ * UDP peer learning happens only for a well-formed SET, and a datagram the
+ * kernel truncated (MSG_TRUNC) is not a short packet.
+ */
+void test_udp_control_learning_requires_a_valid_set(void)
+{
+	us::FrameLink link;
+	us::FrameLink::Config lcfg;
+	struct us_disp_ctrl c;
+	struct us_disp_ctrl wire;
+	struct us_disp_ctrl out;
+	struct us_disp_ctrl ack;
+	uint8_t oversized[sizeof(struct us_disp_ctrl) + 8];
+	std::string e;
+
+	printf("== UDP control: learn only a valid SET, reject MSG_TRUNC\n");
+
+	lcfg.transport = us::FrameLink::Transport::Udp;
+	lcfg.bind_addr = "127.0.0.1";
+	lcfg.port = 0;
+	CHECK(link.open(lcfg, &e));
+
+	int sock = socket(AF_INET, SOCK_DGRAM | SOCK_CLOEXEC, 0);
+	CHECK(sock >= 0);
+	struct sockaddr_in sa;
+
+	memset(&sa, 0, sizeof(sa));
+	sa.sin_family = AF_INET;
+	sa.sin_port = htons(link.port());
+	(void)inet_pton(AF_INET, "127.0.0.1", &sa.sin_addr);
+
+	memset(&ack, 0, sizeof(ack));
+	ack.magic = US_DISP_CTRL_MAGIC;
+	ack.version = US_DISP_CTRL_VERSION;
+	ack.type = US_DISP_CTRL_ACK;
+	ack.len = US_DISP_CTRL_LEN;
+
+	/* 1. A non-SET packet must not be learned as the peer. */
+	c = make_control(1, 1);
+	c.type = US_DISP_CTRL_ACK;
+	wire = c;
+	us_disp_ctrl_hton(&wire);
+	CHECK(sendto(sock, &wire, sizeof(wire), 0,
+		     reinterpret_cast<sockaddr *>(&sa), sizeof(sa)) ==
+	      static_cast<ssize_t>(sizeof(wire)));
+	{
+		struct pollfd p = { link.fd(), POLLIN, 0 };
+
+		CHECK(::poll(&p, 1, 500) > 0);
+		CHECK(link.recv_ctrl(&out, &e) <= 0);
+	}
+	CHECK(!link.send_ctrl(ack, &e));	/* no peer was learned */
+
+	/* 2. An oversized SET is truncated by the kernel: drop it. */
+	c = make_control(2, 1);
+	wire = c;
+	us_disp_ctrl_hton(&wire);
+	memset(oversized, 0, sizeof(oversized));
+	memcpy(oversized, &wire, sizeof(wire));
+	CHECK(sendto(sock, oversized, sizeof(oversized), 0,
+		     reinterpret_cast<sockaddr *>(&sa), sizeof(sa)) ==
+	      static_cast<ssize_t>(sizeof(oversized)));
+	{
+		struct pollfd p = { link.fd(), POLLIN, 0 };
+
+		CHECK(::poll(&p, 1, 500) > 0);
+		CHECK(link.recv_ctrl(&out, &e) <= 0);
+	}
+	CHECK(!link.send_ctrl(ack, &e));
+
+	/* 3. A well-formed SET is accepted and teaches the peer. */
+	c = make_control(3, 1);
+	wire = c;
+	us_disp_ctrl_hton(&wire);
+	CHECK(sendto(sock, &wire, sizeof(wire), 0,
+		     reinterpret_cast<sockaddr *>(&sa), sizeof(sa)) ==
+	      static_cast<ssize_t>(sizeof(wire)));
+	CHECK(wait_for([&] { return link.recv_ctrl(&out, &e) == 1; }, 2000));
+	CHECK(link.send_ctrl(ack, &e));
+	close(sock);
+}
+
 int main(void)
 {
 	printf("us_daemon loopback test\n");
@@ -2887,6 +3376,12 @@ int main(void)
 	test_arm_gate_refusal_is_fatal();
 	test_export_worker_drops_instead_of_blocking();
 	test_startup_drain_discards_prestart_rf();
+	test_frame_seq_wrap_publishes_zero_and_one();
+	test_skipped_start_arm_keeps_the_credit();
+	test_sender_frame_seq_wrap_is_not_a_restart();
+	test_exported_n_pw_is_the_armed_value();
+	test_bad_control_never_half_commits();
+	test_udp_control_learning_requires_a_valid_set();
 
 	if (failures != 0) {
 		printf("FAILED us_daemon: %d failure(s) in %d checks\n", failures,

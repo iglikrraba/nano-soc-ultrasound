@@ -34,6 +34,8 @@
  */
 #include "us_daemon.hpp"
 
+#include "us_angle_q21.h"	/* Q2.21 steering bounds, one definition */
+
 #include <arpa/inet.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -244,7 +246,10 @@ bool DevBeamformer::get_frame(us_frame_info *fi, std::string *err)
 			*err = "GET_FRAME: " + std::string(errno_text(errno));
 		return false;
 	}
-	return fi->frame_seq != 0u;
+	/* FRAME_SEQ == 0 is a valid answer once the 16-bit counter has wrapped;
+	 * frame_seq_acceptable() distinguishes it from "nothing completed yet"
+	 * using the daemon's own history. */
+	return true;
 }
 
 bool DevBeamformer::peek_frame(us_frame_info *fi, std::string *err)
@@ -271,17 +276,19 @@ uint8_t *DevBeamformer::rf_bank(int bank)
 
 const uint8_t *DevBeamformer::pixel_bank(uint32_t frame_seq) const
 {
-	if (pix_ == nullptr || !frame_seq_valid(frame_seq))
+	if (pix_ == nullptr)
 		return nullptr;
 	/* The frame of record is FRAME_SEQ - 1, not FRAME_SEQ: the fabric counts
-	 * completed frames (ADR-0003 amendment 2026-11-24). Reading the bank
-	 * FRAME_SEQ & 1 would return the pool the fabric is about to write. */
+	 * completed frames (ADR-0003 amendment 2026-11-24). A wrapped sequence
+	 * of 0 names the bank of completed frame 65535 (bank 1), which is why
+	 * the caller's acceptance test, not `frame_seq_valid`, gets here. */
 	return pix_ + pixel_bank_offset(frame_seq);
 }
 
 bool DevBeamformer::pixels_ready(uint32_t frame_seq) const
 {
-	return pix_ != nullptr && frame_seq_valid(frame_seq);
+	(void)frame_seq;
+	return pix_ != nullptr;
 }
 
 bool DevBeamformer::set_drops(uint32_t drops, std::string *err)
@@ -850,15 +857,23 @@ int FrameLink::recv_ctrl(struct us_disp_ctrl *out, std::string *err)
 	if (transport_ == Transport::Udp) {
 		uint8_t buf[US_DISP_CTRL_LEN];
 		struct sockaddr_storage from;
-		socklen_t from_len = sizeof(from);
+		struct iovec iov;
+		struct msghdr msg;
 		ssize_t n;
 
 		std::lock_guard<std::mutex> g(udp_mu_);
 
 		if (udp_fd_ < 0)
 			return -1;
-		n = ::recvfrom(udp_fd_, buf, sizeof(buf), MSG_DONTWAIT,
-			       reinterpret_cast<sockaddr *>(&from), &from_len);
+		memset(&from, 0, sizeof(from));
+		memset(&msg, 0, sizeof(msg));
+		iov.iov_base = buf;
+		iov.iov_len = sizeof(buf);
+		msg.msg_name = &from;
+		msg.msg_namelen = sizeof(from);
+		msg.msg_iov = &iov;
+		msg.msg_iovlen = 1;
+		n = ::recvmsg(udp_fd_, &msg, MSG_DONTWAIT);
 		if (n < 0) {
 			if (errno == EAGAIN || errno == EWOULDBLOCK ||
 			    errno == EINTR)
@@ -868,13 +883,27 @@ int FrameLink::recv_ctrl(struct us_disp_ctrl *out, std::string *err)
 				       std::string(errno_text(errno));
 			return -1;
 		}
-		if (n != static_cast<ssize_t>(US_DISP_CTRL_LEN))
+		/* MSG_TRUNC means the datagram was larger than the control
+		 * struct: the kernel copied sizeof(buf) bytes and threw the
+		 * rest away. Such a packet is malformed, not a short one. */
+		if ((msg.msg_flags & MSG_TRUNC) != 0 ||
+		    n != static_cast<ssize_t>(US_DISP_CTRL_LEN))
 			return 0;
 
 		memcpy(out, buf, sizeof(*out));
 		us_disp_ctrl_ntoh(out);
 
-		/* Learn the viewer from its first control datagram. */
+		/* Answer only a well-formed SET. Learning the viewer from an
+		 * arbitrary datagram would let a stray packet steal the ACK
+		 * destination, and a non-SET body must never reach
+		 * apply_control(). */
+		if (out->magic != US_DISP_CTRL_MAGIC ||
+		    out->type != US_DISP_CTRL_SET ||
+		    out->version != US_DISP_CTRL_VERSION ||
+		    out->len != US_DISP_CTRL_LEN)
+			return 0;
+
+		/* Learn the viewer from its first valid control datagram. */
 		if (!have_peer_ && from.ss_family == AF_INET) {
 			memcpy(&peer_, &from, sizeof(struct sockaddr_in));
 			peer_len_ = sizeof(struct sockaddr_in);
@@ -1120,6 +1149,7 @@ void Daemon::gate_unsupported(const std::string &why)
 	arm_gate_ok_ = false;
 	stats_.arm_gate = false;
 	arms_outstanding_ = 0;
+	armed_npw_count_ = 0;
 	log("C3 unmitigated: arm ioctl absent (%s); keeping the legacy "
 	    "re-arm cadence and US_DISP_FLAG_STALE_RF\n", why.c_str());
 }
@@ -1190,12 +1220,14 @@ bool Daemon::arm_at_start()
 		return true;
 	case Beamformer::ArmResult::Skipped:
 		/* The driver's idle parity did not match the frame peek_frame
-		 * named. No frame is armed yet; the first ingest completion
-		 * with the right parity arms one. Do not count it. */
+		 * named. START has already bought this frame one ARM, so the
+		 * credit stays: zeroing arms_outstanding_ here made the
+		 * post-START completion look unarmed and exported it as
+		 * STALE_RF (the restart off-by-one). The first ingest
+		 * completion with the right parity arms the next frame. */
 		arm_gate_probed_ = true;
 		arm_gate_ok_ = true;
 		stats_.arm_gate = true;
-		arms_outstanding_ = 0;
 		log("ADR-0004 arm gate on: start frame skipped by parity\n");
 		return true;
 	case Beamformer::ArmResult::Error:
@@ -1205,6 +1237,48 @@ bool Daemon::arm_at_start()
 		return false;
 	}
 	return false;
+}
+
+void Daemon::service_restart()
+{
+	std::string e;
+
+	if (!restart_pending_)
+		return;
+	restart_pending_ = false;
+	if (arm_fatal_)
+		return;
+
+	if (!bf_.stop()) {
+		gate_error("restart STOP failed");
+		return;
+	}
+	if (!bf_.start(&e)) {
+		gate_error("restart START failed: " + e);
+		return;
+	}
+	/* START armed exactly one frame (the first of the new stream). The
+	 * credit is one, not zero: a parity SKIP in arm_at_start() below does
+	 * not retract it, or the post-START completion would be called stale. */
+	arms_outstanding_ = 1;
+	reset_armed_npw(n_pw_);
+	have_last_armed_ = false;
+	resync_discard_ = true;
+	resync_seq_pending_ = true;
+	bool ok = arm_at_start();
+
+	resync_seq_pending_ = false;
+	if (!ok || arm_fatal_)
+		return;
+	if (!have_resync_until_) {
+		gate_error("restart GET_FRAME failed");
+		return;
+	}
+	log("RF stream restarted at frame %u: fabric re-armed at FRAME_SEQ %u\n",
+	    restart_seq_, resync_until_seq_ - 1u);
+	/* The triggering frame is the one whose completion STOP/START
+	 * invalidated; it does not buy an ARM. The next completed RF frame may
+	 * queue behind the post-START frame. */
 }
 
 void Daemon::arm_for_ingest(uint32_t frame_seq)
@@ -1227,45 +1301,22 @@ void Daemon::arm_for_ingest(uint32_t frame_seq)
 	}
 
 	/* A backwards jump is a sender restart (a new stream starts at seq
-	 * 1). The fabric may still be running the previous stream's last
-	 * armed frame, so arming the new seq through it would name the bank
-	 * being read and the driver would refuse it as TORN. STOP (which now
-	 * waits for the in-flight frame to drain) then START at a clean
-	 * boundary, and buy the post-START frame one ARM exactly as the
-	 * initial START does. The stale completion(s) are dropped later; an
-	 * early s+1 ARM queued behind the post-START frame keeps its own
-	 * credit. A re-delivered frame inside an open window is not a second
-	 * restart. */
+	 * 1). The sender's frame_seq is a 16-bit counter too, so a restart is
+	 * a negative serial distance, not a raw `<`: at the sender's own wrap
+	 * 65535 -> 0 the raw test would STOP/START a healthy stream. The
+	 * fabric may still be running the previous stream's last armed frame,
+	 * so arming the new seq through it would name the bank being read and
+	 * the driver would refuse it as TORN. Defer the STOP/START to the top
+	 * of run_once() (service_restart), outside udp_ingest::drain(): the
+	 * driver's STOP waits up to 200 ms for the in-flight frame to drain,
+	 * which must not happen inside a receive callback. `resync_discard_`
+	 * drops the stale completion(s) up to the post-START frame; an early
+	 * s+1 ARM queued behind it keeps its own credit. A re-delivered frame
+	 * inside an open window is not a second restart. */
 	if (!resync_discard_ && have_last_rf_arm_ &&
-	    frame_seq < last_rf_arm_seq_) {
-		std::string e;
-
-		if (!bf_.stop()) {
-			gate_error("restart STOP failed");
-			return;
-		}
-		if (!bf_.start(&e)) {
-			gate_error("restart START failed: " + e);
-			return;
-		}
-		arms_outstanding_ = 1;
-		have_last_rf_arm_ = false;
-		have_last_armed_ = false;
-		resync_discard_ = true;
-		resync_seq_pending_ = true;
-		bool ok = arm_at_start();
-		resync_seq_pending_ = false;
-		if (!ok || arm_fatal_)
-			return;
-		if (!have_resync_until_) {
-			gate_error("restart GET_FRAME failed");
-			return;
-		}
-		log("RF stream restarted at frame %u: fabric re-armed at "
-		    "FRAME_SEQ %u\n", frame_seq, resync_until_seq_ - 1u);
-		/* The triggering frame is the one whose completion STOP/START
-		 * invalidated; it does not buy an ARM. The next completed RF
-		 * frame may queue behind the post-START frame. */
+	    seq_delta16(frame_seq, last_rf_arm_seq_) < 0) {
+		restart_pending_ = true;
+		restart_seq_ = frame_seq;
 		last_rf_arm_seq_ = frame_seq;
 		have_last_rf_arm_ = true;
 		return;
@@ -1317,6 +1368,7 @@ void Daemon::arm_for_ingest(uint32_t frame_seq)
 		}
 		stats_.arms++;
 		arms_outstanding_++;
+		push_armed_npw(n_pw_);
 		last_armed_seq_ = frame_seq;
 		have_last_armed_ = true;
 		break;
@@ -1357,15 +1409,24 @@ bool Daemon::apply_control(const struct us_disp_ctrl &in,
 	out.seq = in.seq;
 
 	if (in.magic != US_DISP_CTRL_MAGIC ||
+	    in.type != US_DISP_CTRL_SET ||
 	    in.version != US_DISP_CTRL_VERSION || in.len != US_DISP_CTRL_LEN)
 		return false;
 
 	/* Validate before touching the hardware: a rejected field must not
-	 * leave a half-applied display configuration. */
+	 * leave a half-applied display configuration. The steering table is
+	 * part of that contract - the driver rejects |theta| > 21 deg with
+	 * -ERANGE, so checking it here means a bad packet never reaches the
+	 * first SET_NPW and cannot change n_pw without its angles. */
 	if ((in.n_pw != 1 && in.n_pw != 3 && in.n_pw != 5) ||
 	    in.gain_shift > 31 || in.debug_x2 > 1 ||
 	    in.log_ref_peak > US_PEAK_ENV_MASK)
 		flags |= US_DISP_ACK_BAD_FIELD;
+	else
+		for (uint32_t i = 0; i < in.n_pw; ++i)
+			if (in.theta_q21[i] > US_TX_THETA_Q21_MAX ||
+			    in.theta_q21[i] < -US_TX_THETA_Q21_MAX)
+				flags |= US_DISP_ACK_BAD_FIELD;
 
 	if (flags == US_DISP_ACK_OK) {
 		/* Stage the whole command and commit only if every ioctl
@@ -1408,8 +1469,13 @@ bool Daemon::apply_control(const struct us_disp_ctrl &in,
 	}
 
 	/* The ROI goes through the shared mailbox, never through the driver:
-	 * Core 1 owns the tracker and the 4 KiB block is already reserved. */
-	if (valid_roi_shape(in)) {
+	 * Core 1 owns the tracker and the 4 KiB block is already reserved.
+	 * Only an accepted SET may write it: a packet rejected above must not
+	 * half-commit the tracker configuration either. */
+	if (flags != US_DISP_ACK_OK) {
+		if (!valid_roi_shape(in))
+			flags |= US_DISP_ACK_ROI_INVALID;
+	} else if (valid_roi_shape(in)) {
 		if (shm_.attached()) {
 			uint32_t seq = 0;
 
@@ -1462,16 +1528,30 @@ bool Daemon::apply_control(const struct us_disp_ctrl &in,
 bool Daemon::handle_control(const struct us_disp_ctrl &in)
 {
 	struct us_disp_ctrl ack;
-	std::string e;
 
 	if (!apply_control(in, &ack))
 		return false;
-	if (!link_.send_ctrl(ack, &e)) {
-		stats_.link_errors++;
-		log("control ACK failed: %s\n", e.c_str());
+	/* The ACK is sent on the export worker. A viewer that stops reading
+	 * leaves the TCP write blocked for seconds; doing it here stalled the
+	 * RF drain for the same time and overflowed the ingest socket. */
+	if (!queue_ctrl_ack(ack)) {
+		log("control ACK queue full or shutting down; ACK dropped\n");
 		return false;
 	}
 	stats_.control_tx++;
+	return true;
+}
+
+bool Daemon::queue_ctrl_ack(const struct us_disp_ctrl &ack)
+{
+	{
+		std::lock_guard<std::mutex> g(exp_mu_);
+
+		if (exp_stop_ || exp_acks_.size() >= kAckQueueMax)
+			return false;
+		exp_acks_.push_back(ack);
+	}
+	exp_cv_.notify_all();
 	return true;
 }
 
@@ -1508,7 +1588,10 @@ int Daemon::queue_export(const struct us_disp_frame_hdr &hdr, const uint8_t *pix
 	exp_staged_idx_ = idx;
 	exp_staged_ = true;
 	exp_wr_ = 1 - idx;
-	exp_cv_.notify_one();
+	/* notify_all, not notify_one: flush_exports() and the destructor wait
+	 * on the same condition variable, and a worker-only wakeup can be
+	 * delivered to the loop thread instead, losing the export wakeup. */
+	exp_cv_.notify_all();
 	return replaced ? 2 : 1;
 }
 
@@ -1516,26 +1599,49 @@ void Daemon::export_worker()
 {
 	for (;;) {
 		struct us_disp_frame_hdr hdr;
-		int idx;
+		struct us_disp_ctrl ack;
+		int idx = -1;
+		bool have_frame = false;
+		bool have_ack = false;
 
 		{
 			std::unique_lock<std::mutex> lk(exp_mu_);
 
 			exp_cv_.wait(lk, [this] {
-				return exp_stop_ || exp_staged_;
+				return exp_stop_ || exp_staged_ ||
+				       !exp_acks_.empty();
 			});
 			if (exp_stop_)
 				return;
-			hdr = exp_hdr_;
-			idx = exp_staged_idx_;
-			exp_send_idx_ = idx;
-			exp_staged_ = false;
+			if (exp_staged_) {
+				hdr = exp_hdr_;
+				idx = exp_staged_idx_;
+				exp_send_idx_ = idx;
+				exp_staged_ = false;
+				have_frame = true;
+			} else if (!exp_acks_.empty()) {
+				ack = exp_acks_.front();
+				exp_acks_.pop_front();
+				have_ack = true;
+			}
 		}
+
+		std::string e;
+
+		if (have_ack) {
+			if (!link_.send_ctrl(ack, &e)) {
+				exp_link_errors_++;
+				log("control ACK failed: %s\n", e.c_str());
+				if (link_.peer_closed())
+					exp_link_lost_ = true;
+			}
+			continue;
+		}
+		if (!have_frame)
+			continue;
 
 		hdr.payload_crc32 =
 			us_disp_crc32(exp_snap_[idx].data(), US_DISP_PIX_BYTES);
-
-		std::string e;
 
 		if (!link_.send_frame(hdr, exp_snap_[idx].data(),
 				      US_DISP_PIX_BYTES, &e)) {
@@ -1573,7 +1679,8 @@ bool Daemon::export_busy() const
 	return exp_send_idx_ >= 0 || exp_staged_;
 }
 
-bool Daemon::export_frame(const us_frame_info &fi, bool armed)
+bool Daemon::export_frame(const us_frame_info &fi, bool armed,
+			  uint32_t frame_npw)
 {
 	const uint8_t *pix;
 	struct us_tracker_telemetry tel;
@@ -1583,8 +1690,7 @@ bool Daemon::export_frame(const us_frame_info &fi, bool armed)
 	if (!link_.can_send())
 		return false;
 
-	if (!frame_seq_valid(fi.frame_seq) ||
-	    frame_is_calibration(fi.frame_seq))
+	if (!frame_seq_acceptable(fi.frame_seq))
 		return false;
 
 	if (!bf_.pixels_ready(fi.frame_seq))
@@ -1608,8 +1714,21 @@ bool Daemon::export_frame(const us_frame_info &fi, bool armed)
 	h.frame_seq = fi.frame_seq;
 	h.width = US_DISP_WIDTH;
 	h.height = US_DISP_HEIGHT;
-	h.angle_mask = fi.angle_mask;
-	h.n_pw = static_cast<uint8_t>(fi.n_pw != 0 ? fi.n_pw : n_pw_);
+	/* The header describes the frame the fabric actually ran. A live
+	 * control SET may change n_pw_ while a frame is in flight, but the
+	 * frame that just completed was armed with `frame_npw` angles, so the
+	 * compounding depth the host is told must be that one, not the new
+	 * mode. Without the gate there is no per-frame ARM to record; the
+	 * driver's own isr snapshot is the best available answer. */
+	if (arm_gate_ok_) {
+		const uint32_t armed = frame_npw != 0u ? frame_npw : n_pw_;
+
+		h.angle_mask = (1u << armed) - 1u;
+		h.n_pw = static_cast<uint8_t>(armed);
+	} else {
+		h.angle_mask = fi.angle_mask;
+		h.n_pw = static_cast<uint8_t>(fi.n_pw != 0 ? fi.n_pw : n_pw_);
+	}
 	h.log_mode = static_cast<uint8_t>(debug_x2_);
 	h.debug_x2 = static_cast<uint8_t>(debug_x2_);
 	h.tracker_flags = tel_valid ? static_cast<uint8_t>(tel.flags & 0xFFu) : 0u;
@@ -1732,6 +1851,12 @@ int Daemon::run_once(int timeout_ms)
 	if (arm_fatal_)
 		return -1;
 
+	/* A sender restart was raised inside the RF callback; run its
+	 * STOP/START here, on the loop thread, outside drain(). */
+	service_restart();
+	if (arm_fatal_)
+		return -1;
+
 	/* Fold in the export worker's out-of-band results. The worker never
 	 * touches the socket state or the stats itself: a failed send sets a
 	 * flag and the loop applies the close, so the two threads never race
@@ -1824,10 +1949,11 @@ int Daemon::run_once(int timeout_ms)
 		us_frame_info fi;
 
 		memset(&fi, 0, sizeof(fi));
-		if (bf_.get_frame(&fi, &e) && frame_seq_valid(fi.frame_seq) &&
+		if (bf_.get_frame(&fi, &e) && frame_seq_acceptable(fi.frame_seq) &&
 		    (!have_last_seq_ || fi.frame_seq != last_seq_)) {
 			bool armed = false;
 			bool resync = false;
+			uint32_t frame_npw = n_pw_;
 
 			have_last_seq_ = true;
 			last_seq_ = fi.frame_seq;
@@ -1859,8 +1985,10 @@ int Daemon::run_once(int timeout_ms)
 					 * delta > 0 means its completion was
 					 * missed. Either way the one START
 					 * credit is now spent. */
-					if (arms_outstanding_ > 0)
+					if (arms_outstanding_ > 0) {
 						arms_outstanding_--;
+						pop_armed_npw();
+					}
 					resync_discard_ = false;
 					have_resync_until_ = false;
 					if (delta == 0) {
@@ -1892,7 +2020,9 @@ int Daemon::run_once(int timeout_ms)
 				 * calibration or skipped frame still used its
 				 * ARM. */
 				if (arm_gate_ok_ && arms_outstanding_ > 0) {
+					frame_npw = peek_armed_npw(n_pw_);
 					arms_outstanding_--;
+					pop_armed_npw();
 					armed = true;
 				}
 				/* C1: the fabric latched LOG_REF_PEAK = 0 when it
@@ -1900,25 +2030,36 @@ int Daemon::run_once(int timeout_ms)
 				 * fallback, so every pixel is saturated and the
 				 * frame is a calibration frame, not an image.
 				 * The driver's auto_peak only latches a non-zero
-				 * FRAME_PEAK_ENV, so exactly this one frame is
-				 * affected. Drop it before it reaches the
-				 * wire. */
-				if (frame_is_calibration(fi.frame_seq)) {
+				 * FRAME_PEAK_ENV, so exactly the first frame
+				 * after START is affected. It is NOT "FRAME_SEQ
+				 * == 1": after the 16-bit wrap a healthy seq 1
+				 * must be exported, or every wrap would discard
+				 * an image. */
+				bool calibration = false;
+
+				if (!seen_calibration_since_start_) {
+					calibration =
+						frame_is_calibration(fi.frame_seq);
+					seen_calibration_since_start_ = true;
+				}
+				if (calibration) {
 					stats_.frames_calibration++;
 					log("frame %u is the LOG_REF_PEAK=0 "
 					    "calibration frame; discarded\n",
 					    fi.frame_seq);
 				} else if (note_rf_lag() &&
-					   export_frame(fi, armed)) {
+					   export_frame(fi, armed, frame_npw)) {
 					exported = true;
 				} else {
 					stats_.frames_skipped++;
 				}
 			}
 		} else if (!rf_ready && !link_ready &&
-			   (pfd[bf_slot].revents & POLLIN) != 0) {
+			   (pfd[bf_slot].revents & (POLLIN | POLLERR)) !=
+				   0) {
 			/* The driver's poll is level-style ("frame_seq != 0"),
-			 * so without a fresh frame it stays readable forever.
+			 * and a latched EPOLLERR is level-style too, so without
+			 * a fresh frame either can stay readable forever.
 			 * Yield briefly instead of spinning at 100%. */
 			(void)::poll(nullptr, 0, 2);
 		}
@@ -1943,6 +2084,8 @@ int Daemon::run()
 		 * below is the idempotent retry for that same frame, not a
 		 * second outstanding ARM. */
 		arms_outstanding_ = 1;
+		reset_armed_npw(n_pw_);
+		seen_calibration_since_start_ = false;
 		/* ADR-0004: arm the same frame again to switch the driver to
 		 * armed-on-demand before the calibration frame can complete.
 		 * From here the cadence is the ingest's: one compounded frame

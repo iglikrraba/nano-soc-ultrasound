@@ -11,6 +11,7 @@
 #include <string.h>
 
 #include "us_arm_decision.h"
+#include "us_frame_seq.h"
 
 static int failures;
 static int checks;
@@ -22,6 +23,16 @@ static int checks;
 			failures++;                                          \
 			fprintf(stderr, "%s:%d: CHECK failed: %s\n",         \
 				__FILE__, __LINE__, #cond);                  \
+		}                                                            \
+	} while (0)
+
+#define CHECK_EQ(a, b)                                                       \
+	do {                                                                 \
+		checks++;                                                    \
+		if ((a) != (b)) {                                            \
+			failures++;                                          \
+			fprintf(stderr, "%s:%d: CHECK_EQ failed: %s == %s\n", \
+				__FILE__, __LINE__, #a, #b);                 \
 		}                                                            \
 	} while (0)
 
@@ -136,6 +147,16 @@ int main(void)
 	st.fabric_seq = 0;
 	CHECK(us_arm_decide(&(struct us_arm_request){2, 0, 1}, &st) ==
 	      US_ARM_ARM_NOW);
+
+	/* 10. Overrun detection uses the 16-bit serial distance, not a raw
+	 * `>`. 65535 -> 1 is a forward step of two (one frame skipped); a raw
+	 * compare sees 1 > 65536 as false and silently forgets the overrun. */
+	CHECK_EQ(us_seq16_overrun(5, 4), 0u);		/* adjacent completions */
+	CHECK_EQ(us_seq16_overrun(7, 4), 2u);		/* two frames skipped */
+	CHECK_EQ(us_seq16_overrun(1, 0xFFFFu), 1u);	/* across the wrap */
+	CHECK_EQ(us_seq16_overrun(3, 0xFFFDu), 5u);	/* wrap plus four */
+	CHECK_EQ(us_seq16_overrun(4, 6), 0u);		/* backwards: no overrun */
+	CHECK_EQ(us_seq16_delta(0, 0xFFFFu), 1);	/* 65535 -> 0 is +1 */
 
 	if (failures != 0) {
 		printf("FAIL us_arm_decision: %d failure(s) in %d checks\n",

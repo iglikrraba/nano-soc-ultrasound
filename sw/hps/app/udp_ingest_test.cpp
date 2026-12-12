@@ -489,6 +489,68 @@ void test_poll_once_counts_only_accepted()
 	CHECK_EQ(returned, 1);
 }
 
+void test_drain_continues_past_an_ignored_batch()
+{
+	/* A full batch of datagrams that all fail validation returns 0
+	 * accepted, but the socket is not empty. drain() must keep polling to
+	 * EAGAIN or the good datagram behind the bad ones sits unread. */
+	us::UdpRfReceiver rx;
+	us::UdpRfReceiver::Config cfg;
+
+	cfg.bind_addr = "127.0.0.1";
+	cfg.port = 0;
+	cfg.batch = 4;
+	cfg.rcvbuf = 1 << 20;
+	cfg.poll_timeout_ms = 20;
+
+	std::string err;
+	if (!rx.open(cfg, &err)) {
+		std::printf("  open failed: %s\n", err.c_str());
+		g_failures++;
+		return;
+	}
+
+	Sender tx;
+	if (!tx.open("127.0.0.1", rx.port())) {
+		std::printf("  sender open failed\n");
+		g_failures++;
+		return;
+	}
+
+	std::vector<uint8_t> payload(us::kRfDataMax, 0x5a);
+
+	for (int i = 0; i < cfg.batch; ++i) {
+		us::RfPktHdr bad {};
+
+		bad.magic = 0;			/* rejected before placement */
+		bad.version = us::kRfVersion;
+		bad.frame_seq = 0;
+		bad.pkt_count = static_cast<uint16_t>(us::kPktPerAngle);
+		bad.n_ax = us::kSamples;
+		bad.n_el = us::kElements;
+		tx.send_datagram(bad, payload.data(), payload.size());
+	}
+
+	us::RfPktHdr good {};
+
+	good.magic = us::kRfMagic;
+	good.version = us::kRfVersion;
+	good.frame_seq = 0;
+	good.angle = 0;
+	good.n_pw = 1;
+	good.pkt_index = 0;
+	good.pkt_count = static_cast<uint16_t>(us::kPktPerAngle);
+	good.byte_offset = 0;
+	good.payload_len = us::kRfDataMax;
+	good.n_ax = us::kSamples;
+	good.n_el = us::kElements;
+	tx.send_datagram(good, payload.data(), payload.size());
+
+	CHECK_EQ(rx.drain(8), 1);
+	CHECK_EQ(rx.stats().bad, static_cast<uint64_t>(cfg.batch));
+	CHECK_EQ(rx.stats().packets, 1u);
+}
+
 void test_frame_sequence_wraps()
 {
 	/* UINT32_MAX is followed by 1 with frame 0 skipped. Serial-number
@@ -920,6 +982,9 @@ int main()
 
 	std::printf("== poll_once() counts accepted datagrams only\n");
 	test_poll_once_counts_only_accepted();
+
+	std::printf("== drain() outlives a batch with nothing accepted\n");
+	test_drain_continues_past_an_ignored_batch();
 
 	std::printf("== frame_seq wraps across UINT32_MAX\n");
 	test_frame_sequence_wraps();

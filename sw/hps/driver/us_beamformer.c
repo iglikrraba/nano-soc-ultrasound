@@ -51,6 +51,7 @@
 #include "us_csr_map.h"
 #include "us_angle_q21.h"
 #include "us_arm_decision.h"
+#include "us_frame_seq.h"
 
 /* Re-arm the 1-frame-lagged log reference from the frame the fabric just
  * finished. Disable only to capture a single frame whose peak is unknown. */
@@ -118,6 +119,7 @@ struct us_bf {
 
 	bool started;
 	bool stopping;		/* STOP in progress: do not re-arm on FRAME_DONE */
+	bool have_frame;	/* at least one completion since open: poll EPOLLIN */
 	u32 n_pw;
 	u32 drops;
 
@@ -295,6 +297,11 @@ static irqreturn_t us_bf_irq(int irq, void *data)
 	enabled = us_bf_rd(bf, US_CSR_IRQ_ENABLE);
 
 	if ((status & enabled & US_IRQ_ALL) == 0u) {
+		/* A pending bit 0 belongs to Core 1's own GIC line: this handler
+		 * must not count it as spurious, ack it, or republish a frame
+		 * from it. */
+		if ((status & US_IRQ_FRAME_DONE_CORE1) != 0u)
+			return IRQ_NONE;
 		/* Do not ack what we did not enable: the line belongs to
 		 * someone else (Core 1 owns bit 0 of the same register) and
 		 * clearing it here would steal its interrupt. */
@@ -327,20 +334,28 @@ static irqreturn_t us_bf_irq(int irq, void *data)
 	now = ktime_get_mono_fast_ns();
 
 	spin_lock_irqsave(&bf->lock, flags);
-	if (bf->frame.frame_seq != 0u && bf->irq_count > 0u) {
+	if (bf->have_frame) {
 		u32 seq = us_bf_rd(bf, US_CSR_FRAME_SEQ);
 
 		/* The completion IRQ is raised once per compounded frame; if
 		 * the fabric is already ahead by more than one frame the user
-		 * space consumer is too slow. Count it, do not hide it. */
-		if (seq > bf->frame.frame_seq + 1u)
-			bf->overrun += seq - bf->frame.frame_seq - 1u;
+		 * space consumer is too slow. Count it, do not hide it.
+		 * FRAME_SEQ is 16 bits and wraps 65535 -> 0, so the distance
+		 * is serial arithmetic: a raw `>` reports the whole 65535-
+		 * frame range as an overrun at every wrap. */
+		bf->overrun += us_seq16_overrun(seq, bf->frame.frame_seq);
 	}
 	bf->frame.frame_seq = us_bf_rd(bf, US_CSR_FRAME_SEQ);
 	bf->frame.angle_mask = (1u << (bf->n_pw ? bf->n_pw : 1u)) - 1u;
 	bf->frame.n_pw = bf->n_pw;
 	bf->frame.drops = bf->drops;
 	bf->frame.timestamp_ns = now;
+	/* A completion makes the sequence meaningful even when the register
+	 * reads 0: that is the 65536th completed frame, not "nothing yet".
+	 * poll() uses this flag for EPOLLIN because `seq != 0` would go quiet
+	 * for one frame per wrap. */
+	if (frame_done)
+		bf->have_frame = true;
 	/* FRAME_SEQ is the completed-frame count, so the pixels just published are
 	 * the frame FRAME_SEQ - 1 in bank US_BANK_OF_COMPLETED_FRAME(FRAME_SEQ),
 	 * and the *next* frame - the one a re-arm starts - is
@@ -474,8 +489,10 @@ static __poll_t us_bf_poll(struct file *filp, poll_table *wait)
 	/* Level-style semantics: "there is a frame newer than the last one the
 	 * caller saw". Comparing against a caller-supplied sequence would need
 	 * per-file state; the frame descriptor carries frame_seq, so a consumer
-	 * polls, reads the descriptor, compares, and sleeps again. */
-	if (seq != 0u)
+	 * polls, reads the descriptor, compares, and sleeps again. `have_frame`
+	 * keeps the wrapped FRAME_SEQ == 0 readable: 0 is a completed frame
+	 * once the counter has gone round, not "nothing yet". */
+	if (bf->have_frame || seq != 0u)
 		mask |= EPOLLIN | EPOLLRDNORM;
 
 	if (spurious != 0u)
@@ -778,8 +795,15 @@ static long us_bf_ioctl(struct file *filp, unsigned int cmd, unsigned long arg)
 		/* The first successful ARM request, including the START
 		 * calibration retry, switches the device to armed-on-demand.
 		 * A retry does not start a second frame, but it is still the
-		 * handshake that must turn FRAME_DONE re-arming off. */
-		bf->arm_on_demand = true;
+		 * handshake that must turn FRAME_DONE re-arming off. A SKIP or
+		 * a TORN refusal changes nothing: flipping the cadence on a
+		 * failed request leaves the fabric armed-on-demand with no
+		 * queued ARM, which stalls the stream. */
+		if (decision == US_ARM_START_RETRY ||
+		    decision == US_ARM_RETRY ||
+		    decision == US_ARM_ARM_NOW ||
+		    decision == US_ARM_QUEUE)
+			bf->arm_on_demand = true;
 		switch (decision) {
 		case US_ARM_START_RETRY:
 			/* One-time START calibration retry: it does not
@@ -933,6 +957,10 @@ static int us_bf_release(struct inode *inode, struct file *filp)
 	bf->arm_pending = false;
 	bf->have_last_arm = false;
 	bf->start_retry_armed = false;
+	bf->have_frame = false;
+	/* Back to the module's configured cadence for the next open; an ARM
+	 * negotiated by the closing daemon must not persist. */
+	bf->arm_on_demand = arm_gate;
 	us_bf_wr(bf, US_CSR_CONTROL, 0u);
 	spin_unlock_irqrestore(&bf->lock, flags);
 	mutex_unlock(&bf->ioctl_lock);

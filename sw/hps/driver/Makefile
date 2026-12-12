@@ -28,7 +28,7 @@ clean:
 
 # Host test for the pure ADR-0004 decision helper (no kernel headers, no board).
 CC ?= cc
-us_arm_decision_test: us_arm_decision_test.c us_arm_decision.h
+us_arm_decision_test: us_arm_decision_test.c us_arm_decision.h us_frame_seq.h
 	$(CC) -std=c11 -Wall -Wextra -Werror -I. -o $@ $<
 
 check: us_arm_decision_test

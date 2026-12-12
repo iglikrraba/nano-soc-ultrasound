@@ -543,11 +543,13 @@ int UdpRfReceiver::poll_once(int timeout_ms)
 	int n = ::recvmmsg(fd_, msgs_.data(), static_cast<unsigned>(cfg_.batch),
 			   flags, &tv);
 	if (n < 0) {
+		last_batch_rx_ = 0;
 		if (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR)
 			return 0;
 		return -1;
 	}
 
+	last_batch_rx_ = n;
 	int accepted = 0;
 	for (int i = 0; i < n; ++i) {
 		if (handle_datagram(
@@ -569,7 +571,12 @@ int UdpRfReceiver::drain(int max_batches)
 
 		if (n < 0)
 			return -1;
-		if (n == 0)
+		/* poll_once() returns the number *accepted*, which is 0 when a
+		 * full batch was received but every datagram was rejected
+		 * (malformed header, duplicate, late). Stopping there leaves
+		 * the socket unread while the sender keeps writing, so drain
+		 * to EAGAIN: only a batch that received nothing ends it. */
+		if (last_batch_rx_ == 0)
 			break;
 		total += n;
 	}

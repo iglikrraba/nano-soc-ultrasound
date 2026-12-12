@@ -52,6 +52,7 @@
 #include <condition_variable>
 #include <cstddef>
 #include <cstdint>
+#include <deque>
 #include <mutex>
 #include <string>
 #include <thread>
@@ -400,10 +401,27 @@ private:
 	 * export decision. */
 	bool note_rf_lag();
 
-	bool export_frame(const us_frame_info &fi, bool armed);
+	bool export_frame(const us_frame_info &fi, bool armed, uint32_t frame_npw);
 	bool handle_control(const struct us_disp_ctrl &in);
 	void install_rf_callback();
 	void log(const char *fmt, ...) const;
+
+	/* A wrapped FRAME_SEQ of 0 is a completed frame once this daemon has
+	 * seen one. The raw register cannot tell 65536 from "nothing yet", so
+	 * only the first frame of a run uses the raw test. */
+	bool frame_seq_acceptable(uint32_t frame_seq) const
+	{
+		return frame_seq_valid(frame_seq) || have_last_seq_;
+	}
+
+	/* STOP/START for a sender restart, serviced on the loop thread at the
+	 * top of run_once(): the RF callback only raises the flag, so a drain()
+	 * never blocks on ioctls that wait for a frame to drain. */
+	void service_restart();
+
+	/* Control ACKs go through the export worker: a viewer that stops
+	 * reading must not stall the RF drain behind a blocking TCP write. */
+	bool queue_ctrl_ack(const struct us_disp_ctrl &ack);
 
 	/* ADR-0004. Probe/enable the arm gate once, then arm one frame per
 	 * completed RF frame. `arm_at_start()` is called right after START, on
@@ -450,6 +468,54 @@ private:
 	uint32_t resync_until_seq_ = 0;
 	uint64_t rf_arm_duplicates_ = 0;
 
+	/* A restart detected inside the RF callback is applied at the top of
+	 * run_once(), outside udp_ingest::drain(). */
+	bool restart_pending_ = false;
+	uint32_t restart_seq_ = 0;
+
+	/* The calibration frame is the first completion after START; it is
+	 * LOG_REF_PEAK = 0 only then. Once any frame has been seen, a seq of 1
+	 * can only be the 16-bit wrap, never a calibration frame. */
+	bool seen_calibration_since_start_ = false;
+
+	/* n_pw that was live when each outstanding ARM was accepted, oldest
+	 * first. A control SET during a frame changes n_pw_, not the
+	 * compounding the fabric actually ran, so the header must carry the
+	 * armed value for the completion being exported. At most two ARMs are
+	 * ever outstanding (the running frame plus one queued). */
+	uint32_t armed_npw_[2] = { 1, 1 };
+	unsigned armed_npw_head_ = 0;
+	unsigned armed_npw_count_ = 0;
+
+	void push_armed_npw(uint32_t n_pw)
+	{
+		if (armed_npw_count_ < 2) {
+			armed_npw_[(armed_npw_head_ + armed_npw_count_) % 2] =
+				n_pw;
+			armed_npw_count_++;
+		} else {
+			armed_npw_[armed_npw_head_] = n_pw;
+		}
+	}
+	uint32_t peek_armed_npw(uint32_t fallback) const
+	{
+		return armed_npw_count_ != 0u ? armed_npw_[armed_npw_head_]
+					      : fallback;
+	}
+	void pop_armed_npw()
+	{
+		if (armed_npw_count_ != 0u) {
+			armed_npw_head_ = (armed_npw_head_ + 1) % 2;
+			armed_npw_count_--;
+		}
+	}
+	void reset_armed_npw(uint32_t n_pw)
+	{
+		armed_npw_[0] = n_pw;
+		armed_npw_head_ = 0;
+		armed_npw_count_ = 1;
+	}
+
 	/* RF completeness at the previous export, for the stale-DDR gate. */
 	uint64_t rf_complete_at_export_ = 0;
 	uint64_t stale_logs_ = 0;
@@ -489,6 +555,11 @@ private:
 	struct us_disp_frame_hdr exp_hdr_ {};
 	std::atomic<uint64_t> exp_link_errors_ { 0 };
 	std::atomic<bool> exp_link_lost_ { false };
+
+	/* Bounded ACK queue on the export worker. A viewer that stops reading
+	 * blocks send(); the ACK is dropped rather than the RF drain. */
+	static constexpr std::size_t kAckQueueMax = 8;
+	std::deque<struct us_disp_ctrl> exp_acks_;
 
 	/* Display state mirrored from the last accepted control packet. */
 	uint32_t n_pw_ = 1;

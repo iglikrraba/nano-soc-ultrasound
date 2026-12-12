@@ -197,7 +197,9 @@ public:
 
 	/* Drain the socket in non-blocking batches. Returns the total number of
 	 * datagrams accepted, -1 on a fatal error. Bounded by max_batches so a
-	 * saturating sender cannot starve the display export. */
+	 * saturating sender cannot starve the display export. A batch that
+	 * contained datagrams but accepted none (all malformed or late) does
+	 * not end the drain: it continues until a recvmmsg() returns EAGAIN. */
 	int drain(int max_batches = 32);
 
 	/* Called on the thread that calls poll_once(), with the completed frame.
@@ -247,6 +249,7 @@ private:
 	FrameCallback cb_;
 	uint64_t now_ms_ = 0;		/* CLOCK_MONOTONIC at poll_once()   */
 	uint64_t last_rx_ms_ = 0;	/* last batch that carried packets  */
+	int last_batch_rx_ = 0;		/* datagrams received by the last call */
 };
 
 /* Helpers shared with the test and the sender tool. */
