@@ -144,6 +144,19 @@ def roi_rect_mm(roi) -> tuple[float, float, float, float] | None:
             Z_MIN_MM + z0 * sz, Z_MIN_MM + z1 * sz)
 
 
+def default_save_path(rec: proto.FrameRecord, out_dir: str = "host/out",
+                      now_ns: int | None = None) -> str:
+    """A save filename that survives the 16-bit FRAME_SEQ wrap.
+
+    ``view_{seq:06d}.png`` overwrote an earlier image every 65,536 frames.
+    The epoch-stamp prefix makes each save unique even when the frame number
+    repeats, while the sequence stays in the name for the operator.
+    """
+    stamp = time.time_ns() if now_ns is None else int(now_ns)
+    return os.path.join(out_dir,
+                        f"view_{stamp:020d}_{rec.header.frame_seq:06d}.png")
+
+
 def save_png(rec: proto.FrameRecord, path: str, roi=None,
              dpi: int = 150) -> str:
     """Render one frame to a 1:1 mm PNG without a display.
@@ -451,8 +464,7 @@ def run_gui(args) -> int:  # pragma: no cover - needs a display
         if rec is None:
             hud.set("nothing to save yet")
             return
-        path = args.save_png or os.path.join(
-            "host", "out", f"view_{rec.header.frame_seq:06d}.png")
+        path = args.save_png or default_save_path(rec)
         try:
             save_png(rec, path, args.roi if args.show_roi else None)
             hud.set(f"saved {path}")

@@ -170,3 +170,12 @@ def test_single_capture_end_to_end(tmp_path, udp_sink, capsys):
     assert rc == 0, text
     assert "stale: during stream 0, when idle True" in text
     assert out.read_bytes().startswith(b"\x89PNG\r\n\x1a\n")
+
+
+def test_validate_rejects_a_capture_with_frames_missed():
+    """Core 1 dropped a frame: the image is still valid, the run is not."""
+    fresh = [_record(i) for i in range(1, 5)]
+    fresh[-1].header.frames_missed = 2
+    ok, st = cap.validate(_result(fresh, _record(6, stale=True)), 1)
+    assert not ok
+    assert st["frames_missed"] == 2

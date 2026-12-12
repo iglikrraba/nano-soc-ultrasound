@@ -284,3 +284,17 @@ def test_no_gui_save_png(tmp_path):
         daemon.join(timeout=2)
     assert rc == 0
     assert out.read_bytes().startswith(b"\x89PNG\r\n\x1a\n")
+
+
+def test_save_filename_survives_the_frame_seq_wrap():
+    """`view_{seq:06d}.png` overwrote an image every 65,536 frames."""
+    rec = _record(1)
+    first = view.default_save_path(rec, now_ns=1_700_000_000_000_000_000)
+    second = view.default_save_path(rec, now_ns=1_700_000_000_000_000_001)
+    assert first != second, "the same frame_seq saved twice must not overwrite"
+    assert "000001" in first
+
+    # A wrapped frame and the old one are also distinct.
+    wrapped = view.default_save_path(_record(0),
+                                     now_ns=1_700_000_000_000_000_002)
+    assert len({first, second, wrapped}) == 3

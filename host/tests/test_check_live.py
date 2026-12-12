@@ -103,3 +103,29 @@ def test_static_source_expects_one_image(capsys):
     out = capsys.readouterr().out
     assert rc == 0, out
     assert "static source: 1 distinct image" in out
+
+
+def test_frame_seq_wrap_is_not_a_regression_or_a_calibration_frame():
+    """65535 -> 0 -> 1 is one healthy run, not a reset plus frame 1."""
+    rep = check_live.Report()
+    recs = [_record(seq, pixels=_pixels(seq & 0x3F))
+            for seq in (65534, 65535, 0, 1)]
+    check_live.check_frame_seq(rep, recs)
+    assert rep.failures == 0
+
+
+def test_first_frame_one_is_still_the_calibration_frame():
+    rep = check_live.Report()
+    recs = [_record(seq, pixels=_pixels(seq)) for seq in (1, 2, 3)]
+    check_live.check_frame_seq(rep, recs)
+    assert rep.failures == 1
+
+
+def test_telemetry_lag_survives_the_wrap():
+    """Core 1's counter and the fabric's can straddle 65535 -> 0."""
+    rep = check_live.Report()
+    recs = [_record(seq, pixels=_pixels(seq & 0x3F)) for seq in (65535, 0)]
+    recs[0].header.telemetry_frame_seq = 65534
+    recs[1].header.telemetry_frame_seq = 65535
+    check_live.check_telemetry(rep, recs)
+    assert rep.failures == 0

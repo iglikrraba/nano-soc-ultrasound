@@ -8,6 +8,7 @@ subprocess plumbing is exercised without silicon.
 
 from __future__ import annotations
 
+import json
 import socket
 import threading
 import time
@@ -193,3 +194,27 @@ def test_run_mode_end_to_end_against_a_fake_board(tmp_path) -> None:
     assert result.stale == 0
     assert result.post_stop == 0
     assert board.rf_datagrams > 0, "rf_send never reached the fake ingest"
+
+
+def test_window_shorter_than_the_frame_minimum_fails() -> None:
+    """A handful of frames in a ten-second window is not a pass."""
+    result = signoff.evaluate(1, _agg(frames=60), _ack(), seconds=10.0)
+    assert not result.ok
+    assert any("minimum" in f for f in result.failures)
+
+
+def test_default_json_name_matches_the_signed_off_audit() -> None:
+    args = signoff._parse_args([])
+    assert args.json == "host/out/arm_gate_signoff_audit.json"
+
+
+def test_json_audit_is_written_with_provenance(tmp_path) -> None:
+    result = signoff.evaluate(1, _agg(), _ack())
+    out = tmp_path / "audit.json"
+    args = signoff._parse_args(["--json", str(out)])
+    signoff._write_json(out, args, [result])
+    payload = json.loads(out.read_text(encoding="utf-8"))
+    assert payload["provenance"]["git_head"]
+    assert payload["provenance"]["host"]
+    assert payload["provenance"]["all_ok"] is True
+    assert payload["results"][0]["n_pw"] == 1

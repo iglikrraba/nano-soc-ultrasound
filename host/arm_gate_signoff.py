@@ -45,12 +45,15 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
+import os
 import socket
 import subprocess
 import sys
 import tempfile
 import time
 from dataclasses import dataclass, field
+from datetime import datetime, timezone
 from pathlib import Path
 
 import numpy as np
@@ -188,6 +191,7 @@ class ModeResult:
 def evaluate(n_pw: int, agg: Aggregate, ack: proto.ControlPacket, *,
              allow_post_stop: int = 3,
              min_fps_ratio: float = 0.90,
+             seconds: float | None = None,
              check_ref_ok: bool | None = None) -> ModeResult:
     """Apply every ADR-0004 gate to one run.  Pure: no sockets, no timing."""
     fails: list[str] = []
@@ -200,6 +204,14 @@ def evaluate(n_pw: int, agg: Aggregate, ack: proto.ControlPacket, *,
         fails.append("control ACK has no ARM_GATE: the daemon did not enable ADR-0004")
     if agg.frames == 0:
         fails.append("no fresh display frame arrived")
+    elif seconds is not None and seconds > 0:
+        # A short window must still produce its share of frames: a stream
+        # that exported a handful and then stalled cannot pass on FPS alone.
+        least = math.ceil(min_fps_ratio * seconds * want)
+        if agg.frames < least:
+            fails.append(
+                f"{agg.frames} frame(s) in {seconds:.1f} s, below the "
+                f"{least}-frame minimum ({min_fps_ratio:.0%} of {want:.2f} FPS)")
     if agg.stale:
         fails.append(f"{agg.stale} frame(s) exported STALE_RF while streaming")
     if agg.no_gate:
@@ -332,7 +344,8 @@ def run_mode(args: argparse.Namespace, npw: int) -> ModeResult:
             check_ok = False
 
     result = evaluate(npw, agg, ack, allow_post_stop=args.allow_post_stop,
-                      min_fps_ratio=args.min_fps_ratio, check_ref_ok=check_ok)
+                      min_fps_ratio=args.min_fps_ratio,
+                      seconds=args.seconds, check_ref_ok=check_ok)
     result.failures.extend(fatal)
     return result
 
@@ -405,10 +418,49 @@ def _parse_args(argv=None) -> argparse.Namespace:
     p.add_argument("--align-t0", dest="align_t0", action="store_true",
                    default=True)
     p.add_argument("--no-align-t0", dest="align_t0", action="store_false")
-    p.add_argument("--json", default="host/out/arm_gate_signoff.json")
+    p.add_argument("--json", default="host/out/arm_gate_signoff_audit.json")
     p.add_argument("--self-test", action="store_true",
                    help="run the offline assertion self-test and exit")
     return p.parse_args(argv)
+
+
+def _provenance(args: argparse.Namespace, results: list[ModeResult]) -> dict:
+    try:
+        head = subprocess.run(["git", "-C", str(REPO), "rev-parse", "HEAD"],
+                              capture_output=True, text=True,
+                              check=False).stdout.strip()
+    except OSError:                     # pragma: no cover - git always present
+        head = ""
+    return {
+        "generated_utc": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+        "git_head": head,
+        "host": args.host,
+        "display_port": args.port,
+        "rf_port": args.rf_port,
+        "source": args.source,
+        "dataset": args.dataset,
+        "frame": args.frame,
+        "seconds": args.seconds,
+        "idle_seconds": args.idle_seconds,
+        "allow_post_stop": args.allow_post_stop,
+        "min_fps_ratio": args.min_fps_ratio,
+        "align_t0": args.align_t0,
+        "modes": [r.npw for r in results],
+        "all_ok": all(r.ok for r in results),
+    }
+
+
+def _write_json(path: Path, args: argparse.Namespace,
+                results: list[ModeResult]) -> None:
+    """Atomic write: a killed run never leaves a truncated audit file."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    payload = {
+        "provenance": _provenance(args, results),
+        "results": [r.as_dict() for r in results],
+    }
+    tmp = path.with_suffix(path.suffix + ".tmp")
+    tmp.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
+    os.replace(tmp, path)
 
 
 def main(argv=None) -> int:
@@ -422,25 +474,26 @@ def main(argv=None) -> int:
         print(f"arm_gate_signoff: N_pw {bad} not in {MODES}", file=sys.stderr)
         return 2
 
-    results: list[ModeResult] = []
-    for npw in modes:
-        print(f"\n=== N_pw {npw}: {expected_fps(npw):.2f} FPS derived, "
-              f"{args.seconds:.0f} s ===", flush=True)
-        result = run_mode(args, npw)
-        results.append(result)
-        print(f"  frames {result.frames}, {result.observed_fps:.2f} FPS, "
-              f"stale {result.stale}, gate {result.gate_frames}/"
-              f"{result.frames}, drops +{result.drops_delta}, "
-              f"missed +{result.missed_delta}, post-stop {result.post_stop}",
-              flush=True)
-        for failure in result.failures:
-            print(f"  FAIL: {failure}", flush=True)
-        print(f"  {'PASS' if result.ok else 'FAIL'}", flush=True)
-
     out = Path(args.json)
-    out.parent.mkdir(parents=True, exist_ok=True)
-    out.write_text(json.dumps([r.as_dict() for r in results], indent=2) + "\n",
-                   encoding="utf-8")
+    results: list[ModeResult] = []
+    try:
+        for npw in modes:
+            print(f"\n=== N_pw {npw}: {expected_fps(npw):.2f} FPS derived, "
+                  f"{args.seconds:.0f} s ===", flush=True)
+            result = run_mode(args, npw)
+            results.append(result)
+            print(f"  frames {result.frames}, {result.observed_fps:.2f} FPS, "
+                  f"stale {result.stale}, gate {result.gate_frames}/"
+                  f"{result.frames}, drops +{result.drops_delta}, "
+                  f"missed +{result.missed_delta}, post-stop "
+                  f"{result.post_stop}", flush=True)
+            for failure in result.failures:
+                print(f"  FAIL: {failure}", flush=True)
+            print(f"  {'PASS' if result.ok else 'FAIL'}", flush=True)
+    finally:
+        # The audit is the evidence: write whatever ran, even if a later mode
+        # raised, and say which modes are missing by their absence.
+        _write_json(out, args, results)
     print(f"\nwrote {out}")
     return 0 if all(r.ok for r in results) else 1
 

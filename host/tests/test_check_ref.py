@@ -199,3 +199,12 @@ def test_offline_cli_runs(capsys):
     out = capsys.readouterr().out
     assert rc == 0
     assert "model vs itself" in out
+
+
+def test_compare_rejects_a_vacuous_all_zero_pair():
+    """Two constant images match in every LSB statistic without proving anything."""
+    zeros = np.zeros((8, 8), np.uint8)
+    with pytest.raises(ValueError, match="vacuous"):
+        check_ref.compare(zeros, zeros)
+    with pytest.raises(ValueError, match="vacuous"):
+        check_ref.compare(np.full((8, 8), 7, np.uint8), zeros)

@@ -156,7 +156,7 @@ def validate(result: dict, n_pw: int,
     else:
         idle_ok = stale is not None
     ok = (crc_bad == 0 and stale_during == 0 and idle_ok
-          and drops == 0 and hdr.n_pw == n_pw)
+          and drops == 0 and missed == 0 and hdr.n_pw == n_pw)
     stats = {
         "frames": len(fresh), "crc_bad": crc_bad,
         "stale_during_stream": stale_during,
@@ -321,7 +321,8 @@ def main(argv=None) -> int:
         else:
             suite.append(run_capture(args, args.source, args.n_pw, args.out,
                                      vs_ref=args.vs_ref))
-    except (OSError, RuntimeError, TimeoutError, ConnectionError) as exc:
+    except (OSError, RuntimeError, TimeoutError, ConnectionError,
+            ValueError) as exc:
         print(f"capture: {exc}", file=sys.stderr)
         return 1
 

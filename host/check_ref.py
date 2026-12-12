@@ -273,7 +273,15 @@ def compare(live: np.ndarray, model: np.ndarray) -> dict:
     diff = a - b
     mse = float(np.mean(diff.astype(np.float64) ** 2))
     psnr = float("inf") if mse == 0.0 else float(10.0 * np.log10(255.0 ** 2 / mse))
-    if a.size > 1 and a.std() > 0 and b.std() > 0:
+    a_std = float(a.std())
+    b_std = float(b.std())
+    if a.size > 1 and (a_std == 0.0 or b_std == 0.0):
+        # Two constant images compare equal in every LSB statistic. That is
+        # a vacuous pass, not evidence that the fabric and the model agree.
+        raise ValueError(
+            "vacuous comparison: live std %.3f, model std %.3f LSB; "
+            "a constant image cannot prove parity" % (a_std, b_std))
+    if a.size > 1:
         pearson = float(np.corrcoef(a.ravel(), b.ravel())[0, 1])
     else:
         pearson = float("nan")
@@ -416,7 +424,8 @@ def main(argv=None) -> int:
         return 2
     try:
         return run_offline(args) if args.offline else run_live(args)
-    except (OSError, RuntimeError, TimeoutError, ConnectionError) as exc:
+    except (OSError, RuntimeError, TimeoutError, ConnectionError,
+            ValueError) as exc:
         print(f"check_ref: {exc}", file=sys.stderr)
         return 1
 

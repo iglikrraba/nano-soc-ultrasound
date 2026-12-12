@@ -14,8 +14,9 @@ What it verifies, and what each check means
 crc          the daemon's payload_crc32 equals a local CRC of the pixels. The
              daemon snapshots the bank once and CRCs that snapshot, so a match
              also proves the header describes the bytes actually sent.
-seq          frame_seq increases monotonically (no reuse, no reset mid-run),
-             and the calibration frame (FRAME_SEQ 1) never appears.
+seq          frame_seq increases monotonically on the 16-bit circle (no reuse,
+             no reset mid-run; 65535 -> 0 is a wrap, not a regression), and the
+             calibration frame (FRAME_SEQ 1) never appears as the first frame.
 telemetry    US_DISP_FLAG_TELEMETRY_VALID, and telemetry_frame_seq tracks the
              pixel frame_seq (<= 2 behind): Core 1 is running and its result is
              for this frame, not a much older one.
@@ -69,6 +70,17 @@ from host import display as proto
 # Nominal compounded frame rate per mode at the ratified 17.2 ms angle slot.
 EXPECTED_FPS = {1: 1000.0 / 17.2, 3: 1000.0 / (3 * 17.2), 5: 1000.0 / (5 * 17.2)}
 CALIBRATION_SEQ = 1          # LOG_REF_PEAK = 0 frame, never exported
+SEQ_MOD = 1 << 16            # FRAME_SEQ is a 16-bit completed-frame count
+
+
+def serial_delta(a: int, b: int) -> int:
+    """Signed distance a -> b on the 16-bit FRAME_SEQ circle.
+
+    65535 -> 0 is +1, not -65535. The fabric publishes a 16-bit counter, so
+    every ordering test on the wire has to use serial arithmetic.
+    """
+    d = (int(b) - int(a)) & (SEQ_MOD - 1)
+    return d - SEQ_MOD if d >= SEQ_MOD // 2 else d
 
 
 class Report:
@@ -123,11 +135,22 @@ def check_frame_seq(rep: Report, recs: list[proto.FrameRecord]) -> None:
     seqs = [r.header.frame_seq for r in recs]
     rep.check(len(set(seqs)) == len(seqs), "seq",
               f"{len(seqs)} frames, all distinct")
-    if any(b <= a for a, b in zip(seqs, seqs[1:])):
+    if any(serial_delta(a, b) <= 0 for a, b in zip(seqs, seqs[1:])):
         rep.fail("seq", f"not monotonic: {seqs[:6]} ...")
+    elif any(b < a for a, b in zip(seqs, seqs[1:])):
+        rep.ok("seq", f"{seqs[0]}..{seqs[-1]} monotonically increasing "
+                       f"(wrapped once)")
     else:
         rep.ok("seq", f"{seqs[0]}..{seqs[-1]} monotonically increasing")
-    if CALIBRATION_SEQ in seqs:
+    # A seq of 1 is the calibration frame only at the start of the stream.
+    # After the 16-bit wrap 65535 -> 0 -> 1 it is an ordinary frame; treating
+    # it as calibration would fail a healthy run once every 65,536 frames.
+    calibration = bool(seqs) and seqs[0] == CALIBRATION_SEQ
+    if not calibration:
+        calibration = any(
+            s == CALIBRATION_SEQ and (i == 0 or seqs[i - 1] != 0)
+            for i, s in enumerate(seqs))
+    if calibration:
         rep.fail("seq", "the LOG_REF_PEAK=0 calibration frame was exported")
     else:
         rep.ok("seq", "calibration frame discarded")
@@ -148,7 +171,8 @@ def check_telemetry(rep: Report, recs: list[proto.FrameRecord]) -> None:
               f"{len(valid)}/{len(recs)} frames carry Core 1 telemetry")
     if not valid:
         return
-    lag = [r.header.frame_seq - r.header.telemetry_frame_seq for r in valid]
+    lag = [serial_delta(r.header.telemetry_frame_seq, r.header.frame_seq)
+           for r in valid]
     rep.check(all(0 <= int(v) <= 2 for v in lag), "telemetry",
               f"telemetry_frame_seq tracks frame_seq (lag {min(lag)}..{max(lag)})")
     scans = [r.header.scan_us for r in valid]
