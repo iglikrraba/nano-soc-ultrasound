@@ -40,6 +40,10 @@ Coverage:
 9. the 1 KiB accumulator row (``c_row_shift = 10``, 128 beats) on a 4 KB-aligned
    base, straddling a 4 KB boundary and randomised: burst tiling and data, plus
    the ``done``/``write_k`` handshake that a 6-bit beat counter used to stall.
+10. the A5 hardening pass: ``IRQ_ENABLE`` write-1-to-set plus ``IRQ_ENABLE_CLR``
+    write-1-to-clear (no read-modify-write race between the two cores), SLVERR
+    and no commit on a multi-beat LWH2F access, ``N_PW`` clamped to {1, 3, 5},
+    and ``TABLE_LOADED`` tied to all ten ``ANGLE_COS_SIN`` words.
 """
 
 from __future__ import annotations
@@ -87,6 +91,7 @@ CSR_SCRATCH = 0x064
 CSR_ANGLE_COS_SIN = 0x070
 CSR_LOG_REF = 0x098
 CSR_FRAME_PEAK = 0x09C
+CSR_IRQ_ENABLE_CLR = 0x0A0
 
 # Provisional Phase-0 block
 CSR_XP = 0x100
@@ -265,13 +270,14 @@ class Lwh2fMasterBFM:
         self.rng = random.Random(seed)
         self.p_ready = p_ready
 
-    async def _drive_aw(self, addr: int, ident: int, delay: int) -> None:
+    async def _drive_aw(self, addr: int, ident: int, delay: int,
+                        awlen: int = 0) -> None:
         bus = self.bus
         for _ in range(delay):
             await bus.cycle()
         bus.awid.value = ident
         bus.awaddr.value = addr
-        bus.awlen.value = 0
+        bus.awlen.value = awlen
         bus.awsize.value = 2  # 4 bytes
         bus.awburst.value = 1  # INCR
         bus.awlock.value = 0
@@ -363,6 +369,87 @@ class Lwh2fMasterBFM:
                 assert rid == ident, f"RID {rid} != ARID {ident}"
                 return rdata
         raise AssertionError(f"timeout waiting for R of read {addr:#x}")
+
+    # ---------------------------------------------------------- illegal bursts
+    # The CSR slave is a single-beat (AxLEN = 0) target. A burst must be answered
+    # with SLVERR instead of being silently served as its first beat
+    # (ADR-0003 amendment 2026-12-12, A5), and a burst write must commit nothing.
+    async def write_burst(self, addr: int, beats: list[tuple[int, int]],
+                          ident: int = 0) -> int:
+        """Drive one AW with LEN = len(beats)-1 and the given W beats.
+
+        Returns the BRESP. Every beat gets WLAST on the last one.
+        """
+        bus = self.bus
+        last = len(beats) - 1
+        aw = cocotb.start_soon(self._drive_aw(addr, ident, 0, awlen=last))
+        w = cocotb.start_soon(self._drive_w_beats(beats, ident))
+        await aw
+        await w
+        await bus.cycle()
+        for _ in range(200):
+            bvalid = int(bus.bvalid.value)
+            bresp = int(bus.bresp.value)
+            bid = int(bus.bid.value)
+            bready = 1
+            bus.bready.value = bready
+            await bus.cycle()
+            if bvalid and bready:
+                bus.bready.value = 0
+                assert bid == ident, f"BID {bid} != AWID {ident}"
+                return bresp
+        raise AssertionError(f"timeout waiting for B of burst write {addr:#x}")
+
+    async def _drive_w_beats(self, beats: list[tuple[int, int]],
+                             ident: int) -> None:
+        bus = self.bus
+        for idx, (data, strb) in enumerate(beats):
+            bus.wid.value = ident
+            bus.wdata.value = data
+            bus.wstrb.value = strb
+            bus.wlast.value = 1 if idx == len(beats) - 1 else 0
+            bus.wvalid.value = 1
+            while True:
+                ready = int(bus.wready.value)
+                await bus.cycle()
+                if ready:
+                    break
+        bus.wvalid.value = 0
+        bus.wlast.value = 0
+
+    async def read_burst(self, addr: int, arlen: int,
+                         ident: int = 0) -> tuple[int, int, int]:
+        """Drive one AR with a non-zero LEN; return (RDATA, RRESP, RLAST)."""
+        bus = self.bus
+        await bus.cycle()
+        bus.arid.value = ident
+        bus.araddr.value = addr
+        bus.arlen.value = arlen
+        bus.arsize.value = 2
+        bus.arburst.value = 1
+        bus.arlock.value = 0
+        bus.arcache.value = 0xF
+        bus.arprot.value = 0
+        bus.arvalid.value = 1
+        while True:
+            ready = int(bus.arready.value)
+            await bus.cycle()
+            if ready:
+                break
+        bus.arvalid.value = 0
+        for _ in range(200):
+            rvalid = int(bus.rvalid.value)
+            if rvalid:
+                rdata = int(bus.rdata.value)
+                rresp = int(bus.rresp.value)
+                rlast = int(bus.rlast.value)
+                bus.rready.value = 1
+                await bus.cycle()
+                bus.rready.value = 0
+                return rdata, rresp, rlast
+            bus.rready.value = 0
+            await bus.cycle()
+        raise AssertionError(f"timeout waiting for R of burst read {addr:#x}")
 
 
 # -------------------------------------------------------- AXI3 slave (SDRAM BFM)
@@ -762,8 +849,8 @@ class Rig:
 # commands, not state, so it has dedicated tests.
 REGS_RW = [
     # (offset, width, signed)
-    (CSR_IRQ_ENABLE, 3, False),
-    (CSR_N_PW, 3, False),
+    # IRQ_ENABLE (W1S) and N_PW (clamped) are not plain RW registers; both have
+    # dedicated tests below (`csr_irq_enable_set_clear`, `csr_npw_clamped`).
     (CSR_GAIN, 5, False),
     (CSR_LOG_MODE, 1, False),
     (CSR_RF_POOL, 32, False),
@@ -816,7 +903,10 @@ async def check_csr_offsets(rig: Rig) -> None:
     csr = rig.csr
 
     version = await csr.read(CSR_VERSION)
-    assert version == 0x0002_0000, f"VERSION {version:#010x}"
+    # ADR-0003 amendment 2026-12-12: minor bump 2.0 -> 2.1 (banked ACC, W1S IRQ
+    # mask, clamped N_PW, SLVERR on bursts, latched coefficients). The major
+    # stays 2, which is all the driver's probe compares.
+    assert version == 0x0002_0100, f"VERSION {version:#010x}"
 
     # Geometry, as compiled into the fabric from cpcw_pkg.
     assert await csr.read(CSR_LATERAL) == 256
@@ -1184,6 +1274,184 @@ async def csr_w1c_irq_hold_clear(dut) -> None:
     await rig.start()
     try:
         await check_csr_w1c(rig)
+    finally:
+        rig.check()
+        rig.stop()
+
+
+async def check_csr_irq_enable(rig: Rig) -> None:
+    """IRQ_ENABLE is set/clear, so two cores cannot lose each other's bit.
+
+    The old register was plain RW: Core 0's "set bits 1-2" was a
+    read-modify-write, and a read that raced Core 1's boot-time set of bit 0
+    silently disarmed the tracker's GIC 72 line. With write-1-to-set on 0x010
+    and write-1-to-clear on 0x0A0 the two owners are independent
+    (ADR-0003 amendment 2026-12-12, A5.1).
+    """
+    dut = rig.dut
+    csr = rig.csr
+
+    assert await csr.read(CSR_IRQ_ENABLE) == 0
+
+    # Core 1 boots: set bit 0.
+    await csr.write(CSR_IRQ_ENABLE, 0x1)
+    assert await csr.read(CSR_IRQ_ENABLE) == 0x1
+
+    # Core 0 probes: writes only its own bits and must not clear bit 0.
+    await csr.write(CSR_IRQ_ENABLE, 0x2)
+    assert await csr.read(CSR_IRQ_ENABLE) == 0x3, (
+        "a plain store to IRQ_ENABLE cleared a peer's bit")
+    await csr.write(CSR_IRQ_ENABLE, 0x4)
+    assert await csr.read(CSR_IRQ_ENABLE) == 0x7
+
+    # Bit 0 can be set again with a value that does not name the others.
+    await csr.write(CSR_IRQ_ENABLE_CLR, 0x4)
+    assert await csr.read(CSR_IRQ_ENABLE) == 0x3
+    await csr.write(CSR_IRQ_ENABLE_CLR, 0x2)
+    assert await csr.read(CSR_IRQ_ENABLE) == 0x1
+
+    # A byte-1-only strobe touches neither register.
+    await csr.write(CSR_IRQ_ENABLE, 0x7, strb=0x2)
+    await csr.write(CSR_IRQ_ENABLE_CLR, 0x7, strb=0x2)
+    assert await csr.read(CSR_IRQ_ENABLE) == 0x1
+
+    # A zero strobe changes nothing either.
+    await csr.write(CSR_IRQ_ENABLE, 0x7, strb=0x0)
+    await csr.write(CSR_IRQ_ENABLE_CLR, 0x7, strb=0x0)
+    assert await csr.read(CSR_IRQ_ENABLE) == 0x1
+
+    # The clear register is write-only.
+    assert await csr.read(CSR_IRQ_ENABLE_CLR) == 0
+
+    # Both bits set -> both GIC lines are armed and actually gate the sources.
+    await csr.write(CSR_IRQ_ENABLE, 0x3)
+    await csr.write(CSR_CTRL, 0x5)          # ENABLE | IRQ_GLOBAL_EN
+    dut.csr_frame_done.value = 1
+    await tick(dut)
+    dut.csr_frame_done.value = 0
+    await tick(dut)
+    assert int(dut.csr_irq0.value) == 1 and int(dut.csr_irq1.value) == 1, (
+        "set/clear mask does not reach the GIC lines")
+    await csr.write(CSR_IRQ_ENABLE_CLR, 0x3)
+    await tick(dut)
+    assert int(dut.csr_irq0.value) == 0 and int(dut.csr_irq1.value) == 0, (
+        "IRQ_ENABLE_CLR did not mask the lines")
+    assert (await csr.read(CSR_IRQ_STATUS)) & 0x3 == 0x3, (
+        "masking must not destroy the source bits")
+    await csr.write(CSR_IRQ_STATUS, 0x7, strb=0x1)
+
+
+async def check_csr_multibeat(rig: Rig) -> None:
+    """A multi-beat LWH2F access is SLVERR and commits nothing (A5.3)."""
+    dut = rig.dut
+    csr = rig.csr
+
+    await csr.write(CSR_SCRATCH, 0xA5A50001)
+    bresp = await csr.write_burst(CSR_SCRATCH,
+                                  [(0x11111111, 0xF), (0x22222222, 0xF)])
+    assert bresp == 2, f"burst write BRESP {bresp}, expected SLVERR (2)"
+    assert await csr.read(CSR_SCRATCH) == 0xA5A50001, (
+        "a burst write committed its first beat")
+
+    rdata, rresp, rlast = await csr.read_burst(CSR_SCRATCH, 1)
+    assert rresp == 2, f"burst read RRESP {rresp}, expected SLVERR (2)"
+    assert rlast == 1, "a terminating error beat must carry RLAST"
+    assert rdata == 0xA5A50001, "burst read returned the wrong register"
+
+    # The slave is still usable for single-beat traffic afterwards.
+    assert await csr.read(CSR_SCRATCH) == 0xA5A50001
+    await csr.write(CSR_SCRATCH, 0x5A5A0002)
+    assert await csr.read(CSR_SCRATCH) == 0x5A5A0002
+
+    # A three-beat write drains all three W beats and still commits nothing.
+    bresp = await csr.write_burst(CSR_SCRATCH,
+                                  [(1, 0xF), (2, 0xF), (3, 0xF)])
+    assert bresp == 2
+    assert await csr.read(CSR_SCRATCH) == 0x5A5A0002
+    assert int(dut.csr_wready.value) in (0, 1)   # slave is idle, not stuck
+
+
+async def check_csr_npw_clamp(rig: Rig) -> None:
+    """N_PW is clamped to {1, 3, 5} on write (A5.2)."""
+    dut = rig.dut
+    csr = rig.csr
+    for written, want in ((0, 1), (1, 1), (2, 3), (3, 3),
+                          (4, 5), (5, 5), (6, 5), (7, 5)):
+        await csr.write(CSR_N_PW, written)
+        got = await csr.read(CSR_N_PW)
+        assert got == want, f"N_PW {written} read back {got}, want {want}"
+        await tick(dut)
+        assert int(dut.csr_n_pw.value) == want, (
+            f"N_PW {written}: port {int(dut.csr_n_pw.value)}, want {want}")
+
+
+async def check_csr_table_loaded(rig: Rig) -> None:
+    """TABLE_LOADED means "all ten ANGLE_COS_SIN words written" (A5.4)."""
+    csr = rig.csr
+
+    assert (await csr.read(CSR_STATUS)) & 0x4 == 0, "TABLE_LOADED set at reset"
+
+    # The Q1.15 table is not what the delay engine multiplies with.
+    await csr.write(CSR_ANGLE_TABLE, 0x1234)
+    await tick(rig.dut)
+    assert (await csr.read(CSR_STATUS)) & 0x4 == 0, (
+        "an ANGLE_TABLE write claimed TABLE_LOADED")
+
+    for i in range(10):
+        await csr.write(CSR_ANGLE_COS_SIN + 4 * i, 0x1000 + i)
+        loaded = (await csr.read(CSR_STATUS)) & 0x4
+        want = 0x4 if i == 9 else 0
+        assert loaded == want, (
+            f"after {i + 1}/10 ANGLE_COS_SIN words TABLE_LOADED={loaded:#x}")
+
+    # Rewriting one word keeps it set; SOFT_RESET clears it.
+    await csr.write(CSR_ANGLE_COS_SIN, 0x2000)
+    assert (await csr.read(CSR_STATUS)) & 0x4 == 0x4
+    await csr.write(CSR_CTRL, 0x2)
+    await tick(rig.dut)
+    assert (await csr.read(CSR_STATUS)) & 0x4 == 0, (
+        "SOFT_RESET did not clear TABLE_LOADED")
+
+
+@cocotb.test()
+async def csr_irq_enable_set_clear(dut) -> None:
+    rig = Rig(dut, seed=6)
+    await rig.start()
+    try:
+        await check_csr_irq_enable(rig)
+    finally:
+        rig.check()
+        rig.stop()
+
+
+@cocotb.test()
+async def csr_multibeat_slverr(dut) -> None:
+    rig = Rig(dut, seed=7)
+    await rig.start()
+    try:
+        await check_csr_multibeat(rig)
+    finally:
+        rig.check()
+        rig.stop()
+
+
+@cocotb.test()
+async def csr_npw_clamped(dut) -> None:
+    rig = Rig(dut, seed=8)
+    await rig.start()
+    try:
+        await check_csr_npw_clamp(rig)
+    finally:
+        rig.check()
+        rig.stop()
+
+
+@cocotb.test()
+async def csr_table_loaded_is_cos_sin(dut) -> None:
+    rig = Rig(dut, seed=9)
+    await rig.start()
+    try:
+        await check_csr_table_loaded(rig)
     finally:
         rig.check()
         rig.stop()

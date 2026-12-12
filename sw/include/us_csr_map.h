@@ -18,11 +18,16 @@
  *   - IRQ_STATUS bit 0 is f2h_irq0[0] -> GIC 72 -> CPU1 (Core 1, FreeRTOS).
  *   - IRQ_STATUS bit 1 is f2h_irq0[1] -> GIC 73 -> CPU0 (Linux).
  *     GIC 72/73 are SPIs 40/41 (ID = 32 + SPI number).
+ *   - IRQ_ENABLE is set/clear: write 1 to US_CSR_IRQ_ENABLE to set a bit, 1 to
+ *     the same bit of US_CSR_IRQ_ENABLE_CLR to clear it, read US_CSR_IRQ_ENABLE
+ *     for the mask. Never read-modify-write it: Core 1 and Core 0 own different
+ *     bits and the pair is the reason they cannot race (ADR-0003 A5).
  *   - Q formats: per-angle accumulator Q26.6, compounded Q28.4, pixel 8-bit
  *     at 0.235 dB/LSB (0.47 dB/LSB in debug mode).
  *   - Steering coefficients are Q2.21 in ANGLE_COS_SIN (0x070..0x097); the
  *     kernel derives them from theta and enforces |theta| <= 21.0 deg. The
- *     fabric does not run a CORDIC. (ADR-0003 amendment 2026-11-19.)
+ *     fabric does not run a CORDIC. (ADR-0003 amendment 2026-11-19.) The
+ *     fabric latches them, and LOG_MODE, at frame start (A4).
  *   - LOG_REF_PEAK (0x098) is the 1-frame-lagged log reference; FRAME_PEAK_ENV
  *     (0x09C) reports the frame's peak for the driver to re-arm it.
  *   - FRAME_SEQ is a *completed-frame count*, not the index of the frame in
@@ -31,12 +36,19 @@
  *     US_BANK_OF_COMPLETED_FRAME(FRAME_SEQ). FRAME_SEQ == 0 means "no frame
  *     completed yet" and is never a readable bank. FRAME_COUNT is the
  *     free-running count. (ADR-0003 amendment 2026-11-24, defect C2.)
- *   - RF and PIXEL_POOL are double-buffered. The bank for the *next* frame is
- *     US_BANK_FROM_FRAME_SEQ(FRAME_SEQ); RF_POOL/PIXEL_POOL name it and are
+ *   - RF, ACC and PIXEL_POOL are double-buffered. The bank for the *next* frame
+ *     is US_BANK_FROM_FRAME_SEQ(FRAME_SEQ); RF_POOL/PIXEL_POOL name it and are
  *     latched by the fabric at frame start, so a write cannot tear a frame
- *     already in flight (ADR-0003 amendment 2026-11-19 / 2026-11-24).
+ *     already in flight. ACC_POOL always names ACC0 and the fabric derives the
+ *     accumulator bank from the same parity (ADR-0003 A2).
+ *   - N_PW is clamped to {1, 3, 5} by the fabric, so a write of 4/6/7 reads
+ *     back as 3/5/5 and still produces a frame inside the 5-angle arena.
+ *   - CONTROL.SOFT_RESET is a *drained* abort: it stops the frame, lets every
+ *     AXI master leave the bus and returns the sequencer to IDLE without
+ *     touching the datapath. Wait for STATUS.IDLE before arming again.
  *   - Only naturally aligned 32-bit accesses; no 64-bit registers, no read
- *     side effects. IRQ_STATUS is the only W1C register.
+ *     side effects. IRQ_STATUS and IRQ_ENABLE_CLR are the W1C registers; a
+ *     burst (AxLEN != 0) is answered SLVERR and commits nothing.
  *
  * Every address below is cited from the Cyclone V TRM corpus in
  * docs/datasheets/cyclone-v-trm/ (printed page numbers, see the citations at
@@ -87,20 +99,25 @@
  *
  *   0x000000  RF_A          5 x 1792 x 128 int16 = 2,293,760 B, 64 B aligned
  *   0x230000  RF_B          second RF bank, same size
- *   0x460000  ACC           256 x 768 int32      =   786,432 B
+ *   0x460000  ACC0          256 x 768 int32      =   786,432 B
  *   0x520000  PIX_A         256 x 768 uint8      =   196,608 B
  *   0x550000  PIX_B         second pixel bank, same size
  *   0x580000  Core1_L1_MMU  16 KiB, 16 KiB aligned
  *   0x584000  Core1_L2_MMU  1 KiB
  *   0x585000  Core1_shared  struct core1_shared, 4 KiB
- *   0x586000-0x7FFFFF       unused, inside the carve-out
+ *   0x586000  ACC1          second accumulator bank, 786,432 B
+ *   0x646000-0x7FFFFF       unused, inside the carve-out
  *
- * The fabric reads RF bank k and writes PIX bank k for frame index k, where k
- * is the frame index, *not* the FRAME_SEQ read-back: after frame k completes
- * FRAME_SEQ reads k + 1. US_CSR_RF_POOL / US_CSR_PIXEL_POOL therefore hold the
- * base of the bank for the *next* frame (= US_BANK_FROM_FRAME_SEQ(FRAME_SEQ)),
- * and software programs them before every arm. The fabric samples both
- * registers at frame start, so the bank switch is atomic with respect to a
+ * The fabric reads RF bank k, compounds into ACC bank k and writes PIX bank k
+ * for frame index k, where k is the frame index, *not* the FRAME_SEQ read-back:
+ * after frame k completes FRAME_SEQ reads k + 1. US_CSR_RF_POOL /
+ * US_CSR_PIXEL_POOL therefore hold the base of the bank for the *next* frame
+ * (= US_BANK_FROM_FRAME_SEQ(FRAME_SEQ)), and software programs them before every
+ * arm. US_CSR_ACC_POOL always names ACC0: the fabric derives the accumulator
+ * bank from the same FRAME_SEQ parity, so the accumulated compound of the frame
+ * that just completed is at US_ACC_BANK_OFFSET(US_BANK_OF_COMPLETED_FRAME(
+ * FRAME_SEQ)) (ADR-0003 amendment 2026-12-12, A2). The fabric samples all three
+ * pool registers at frame start, so the bank switch is atomic with respect to a
  * frame (ADR-0003 amendment 2026-11-24).
  */
 #define US_POOL_PHYS_BASE       0x3F000000u      /* inside the 1 GiB DDR3      */
@@ -130,8 +147,17 @@
 #define US_POOL_RF_B_OFFSET     0x00230000u
 #define US_POOL_RF_B_SIZE       0x00230000u      /* exactly one RF bank        */
 #define US_POOL_RF_BANK_BYTES   US_POOL_RF_A_SIZE
-#define US_POOL_ACC_OFFSET      0x00460000u      /* 64 B aligned               */
+#define US_POOL_ACC_OFFSET      0x00460000u      /* ACC0, 64 B aligned         */
 #define US_POOL_ACC_SIZE        0x000C0000u      /* 786,432 B exactly          */
+#define US_POOL_ACC1_OFFSET     0x00586000u      /* ACC1, second acc bank      */
+#define US_POOL_ACC1_SIZE       0x000C0000u
+/* The accumulator banks are NOT adjacent: ACC1 sits after the pixel banks and
+ * the Core 1 tables, so the stride is the distance between the two bases
+ * (0x126000), not the size of one bank (0xC0000).  The fabric adds exactly this
+ * to US_CSR_ACC_POOL for an odd FRAME_SEQ, and adding the bank size instead
+ * lands inside PIX_A. */
+#define US_POOL_ACC_BANK_BYTES \
+	(US_POOL_ACC1_OFFSET - US_POOL_ACC_OFFSET) /* 0x126000, see A2 */
 #define US_POOL_PIX_A_OFFSET    0x00520000u
 #define US_POOL_PIX_A_SIZE      0x00030000u      /* 196,608 B exactly          */
 #define US_POOL_PIX_B_OFFSET    0x00550000u
@@ -147,7 +173,16 @@
 #define US_CORE1_L2_SIZE        0x00000400u
 #define US_CORE1_SHARED_OFFSET  0x00585000u      /* struct core1_shared        */
 #define US_CORE1_SHARED_SIZE    0x00001000u
-#define US_POOL_USED            (US_CORE1_SHARED_OFFSET + US_CORE1_SHARED_SIZE)
+#define US_POOL_ACC1_END        (US_POOL_ACC1_OFFSET + US_POOL_ACC1_SIZE)
+#define US_POOL_USED            US_POOL_ACC1_END /* 0x646000                   */
+
+/* Byte offset of an accumulator bank from US_CSR_ACC_POOL. The fabric derives
+ * the same value from FRAME_SEQ at frame start (ADR-0003 amendment 2026-12-12,
+ * A2), so a consumer never programs a bank and the fabric never has to be told
+ * about one: read the completed frame's compound at
+ * US_ACC_BANK_OFFSET(US_BANK_OF_COMPLETED_FRAME(FRAME_SEQ)). */
+#define US_ACC_BANK_OFFSET(bank) \
+	((bank) ? US_POOL_ACC1_OFFSET - US_POOL_ACC_OFFSET : 0u)
 
 /* Geometry, locked by ADR-0002 #1 and the ADR-0002 amendment: the fabric slice
  * is 1,792 samples (57.34 us, 11.5 % margin over the 1,538-sample worst case),
@@ -162,36 +197,40 @@
 /* ------------------------------------------------------------------------- */
 /* CSR offsets within the aperture.                                          */
 /* ------------------------------------------------------------------------- */
-#define US_CSR_VERSION          0x000u  /* RO, 0xMMmmpp = 0x020000 (major 2)   */
-#define US_CSR_VERSION_VALUE    0x020000u /* Q2.21 ANGLE_COS_SIN + log ref peak */
+#define US_CSR_VERSION          0x000u  /* RO, 0xMMmmpp = 0x020100 (major 2)   */
+#define US_CSR_VERSION_VALUE    0x020100u /* Q2.21 steering, log ref, banked ACC */
 #define US_CSR_CONTROL          0x004u  /* RW                                  */
 #define US_CSR_STATUS           0x008u  /* RO                                  */
 #define US_CSR_IRQ_STATUS       0x00Cu  /* RW1C -- W1C, level-sensitive line   */
-#define US_CSR_IRQ_ENABLE       0x010u  /* RW                                  */
-#define US_CSR_N_PW             0x014u  /* RW, {1,3,5}                         */
+#define US_CSR_IRQ_ENABLE       0x010u  /* W1S, read = mask (see below)        */
+#define US_CSR_N_PW             0x014u  /* RW, clamped to {1,3,5}              */
 #define US_CSR_FRAME_SEQ        0x018u  /* RO, completed-frame count; the frame
                                          * in PIXEL_POOL is FRAME_SEQ - 1      */
 #define US_CSR_ANGLE_SEQ        0x01Cu  /* RO, angle index in flight            */
 #define US_CSR_ANGLE_TABLE      0x020u  /* RW, 5 x u32, Q1.15 rad, 0x020..0x033 */
 #define US_CSR_ANGLE_TABLE_END  0x034u  /* first byte past ANGLE_TABLE         */
 #define US_CSR_GAIN_SHIFT       0x038u  /* RW, envelope pre-sqrt shift         */
-#define US_CSR_LOG_MODE         0x03Cu  /* RW, 0 = 0.235 dB/LSB, 1 = 0.47      */
+#define US_CSR_LOG_MODE         0x03Cu  /* RW, 0 = 0.235 dB/LSB, 1 = 0.47;
+                                         * latched at frame start (A4)         */
 #define US_CSR_LATERAL          0x040u  /* RO, 256                             */
 #define US_CSR_DEPTH            0x044u  /* RO, 768                             */
 #define US_CSR_ELEMENTS         0x048u  /* RO, 128                             */
 #define US_CSR_SAMPLES          0x04Cu  /* RO, 1792 (n_ax, ADR-0002 amendment) */
 #define US_CSR_RF_POOL          0x050u  /* RW, base of the RF bank for the next
                                          * frame; latched at frame start       */
-#define US_CSR_ACC_POOL         0x054u  /* RW, physical address of acc pool    */
+#define US_CSR_ACC_POOL         0x054u  /* RW, base of ACC0; the fabric adds
+                                         * (FRAME_SEQ & 1) * bank stride       */
 #define US_CSR_PIXEL_POOL       0x058u  /* RW, base of the PIX bank for the
                                          * next frame; latched at frame start  */
 #define US_CSR_FRAME_COUNT      0x05Cu  /* RO, monotonic completed-frame count */
 #define US_CSR_DROP_COUNT       0x060u  /* RW, host ingest drops, last frame   */
 #define US_CSR_SCRATCH          0x064u  /* RW, liveness / W1C probe            */
 #define US_CSR_RESERVED_034     0x068u  /* RO, 0; 0x068..0x06F reserved        */
-#define US_CSR_ANGLE_COS_SIN    0x070u  /* RW, 10 x i32 Q2.21, 0x070..0x097    */
+#define US_CSR_ANGLE_COS_SIN    0x070u  /* RW, 10 x i32 Q2.21, 0x070..0x097;
+                                         * latched at frame start (A4)         */
 #define US_CSR_LOG_REF_PEAK     0x098u  /* RW, 18-bit raw envelope peak        */
 #define US_CSR_FRAME_PEAK_ENV   0x09Cu  /* RO, 18-bit raw envelope peak        */
+#define US_CSR_IRQ_ENABLE_CLR   0x0A0u  /* W1C on the IRQ_ENABLE mask (A5)     */
 
 /*
  * Both peak registers carry the raw 18-bit envelope magnitude (Q0, the
@@ -218,7 +257,9 @@
 
 /* CONTROL bits */
 #define US_CTRL_ENABLE          (1u << 0)   /* release datapath                */
-#define US_CTRL_SOFT_RESET      (1u << 1)   /* self-clearing                   */
+#define US_CTRL_SOFT_RESET      (1u << 1)   /* self-clearing; drained abort:
+					     * wait for STATUS.IDLE before
+					     * arming again (ADR-0003 A3)      */
 #define US_CTRL_IRQ_GLOBAL_EN   (1u << 2)   /* master IRQ enable               */
 #define US_CTRL_SINGLE_SHOT     (1u << 3)   /* one frame then halt; a CONTROL  */
 					    /* write re-arms exactly one frame  */
@@ -226,16 +267,20 @@
 /* STATUS bits */
 #define US_STATUS_BUSY          (1u << 0)
 #define US_STATUS_IDLE          (1u << 1)
-#define US_STATUS_TABLE_LOADED  (1u << 2)
+#define US_STATUS_TABLE_LOADED  (1u << 2)   /* all 10 ANGLE_COS_SIN words seen */
 #define US_STATUS_ACC_IN_DDR    (1u << 3)   /* BVALID barrier satisfied        */
 #define US_STATUS_ERR_BVALID    (1u << 4)   /* barrier timeout, fatal          */
 
 /* IRQ_STATUS / IRQ_ENABLE bits (W1C on STATUS)
  *
- * Enable ownership, so no writer clobbers another: Core 1 sets bit 0 in its
- * boot path (read-modify-write), the driver sets bits 1-2 preserving bit 0 on
- * probe and unload, and the driver's handler clears bit 2 after the first
- * ERROR because `cpcw_sequencer.err_r` is sticky until a fabric reset. */
+ * IRQ_ENABLE is set/clear, not read-modify-write: write 1 to a bit of
+ * US_CSR_IRQ_ENABLE to set it, write 1 to the same bit of
+ * US_CSR_IRQ_ENABLE_CLR to clear it, read US_CSR_IRQ_ENABLE for the mask.
+ * Core 1 sets bit 0 in its boot path, the driver sets bits 1-2 on probe and
+ * clears them on unload, and neither can lose the other's bit to a lost
+ * read-modify-write (ADR-0003 amendment 2026-12-12, A5). The driver's handler
+ * clears bit 2 after the first ERROR because `cpcw_sequencer.err_r` is sticky
+ * until a fabric soft reset. */
 #define US_IRQ_FRAME_DONE_CORE1 (1u << 0)   /* f2h_irq0[0] -> GIC 72           */
 #define US_IRQ_FRAME_DONE_CORE0 (1u << 1)   /* f2h_irq0[1] -> GIC 73           */
 #define US_IRQ_ERROR            (1u << 2)
@@ -285,6 +330,19 @@ static inline void us_csr_write(uintptr_t base, uint32_t off, uint32_t val)
 static inline void us_csr_irq_ack(uintptr_t base, uint32_t bits)
 {
 	us_csr_write(base, US_CSR_IRQ_STATUS, bits & US_IRQ_ALL);
+}
+
+/* Set/clear the enable mask without a read-modify-write. Each bit is owned by
+ * exactly one core, and these two writes are the only legal way to change the
+ * mask after reset (see IRQ_ENABLE in the preamble). */
+static inline void us_csr_irq_enable_set(uintptr_t base, uint32_t bits)
+{
+	us_csr_write(base, US_CSR_IRQ_ENABLE, bits & US_IRQ_ALL);
+}
+
+static inline void us_csr_irq_enable_clr(uintptr_t base, uint32_t bits)
+{
+	us_csr_write(base, US_CSR_IRQ_ENABLE_CLR, bits & US_IRQ_ALL);
 }
 #endif /* __ASSEMBLER__ */
 

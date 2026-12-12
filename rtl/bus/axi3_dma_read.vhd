@@ -82,6 +82,15 @@ entity axi3_dma_read is
         wm_block  : out std_logic;              -- held at the upper window edge
         wm_err    : out std_logic;              -- sticky window/geometry error
         busy      : out std_logic;
+        -- '1' when no AR and no R beat is outstanding on the bus. This is the
+        -- drain condition a sequenced soft reset waits on: WM_WAIT is *not*
+        -- busy on the bus even though the engine has not finished (ADR-0003
+        -- amendment 2026-12-12, A3).
+        axi_idle  : out std_logic;
+        -- Synchronous abort: return to IDLE and drop every sticky error. The
+        -- caller asserts it only while `axi_idle` is high, so no transfer is
+        -- abandoned.
+        clr       : in  std_logic := '0';
         done      : out std_logic;
         err       : out std_logic
     );
@@ -179,6 +188,21 @@ begin
                 cmd_rows   <= (others => '0');
                 prev_min   <= (others => '0');
                 prev_max   <= (others => '0');
+            elsif clr = '1' then
+                state       <= IDLE;
+                row_idx     <= (others => '0');
+                beat_idx    <= (others => '0');
+                len_r       <= (others => '0');
+                beats_r     <= (others => '0');
+                arv         <= '0';
+                dv          <= '0';
+                k_valid_r   <= '0';
+                write_k_r   <= (others => '0');
+                done_r      <= '0';
+                err_r       <= '0';
+                wm_err_r    <= '0';
+                start_d     <= '0';
+                cmd_pending <= '0';
             else
                 done_r  <= '0';
                 start_d <= start;
@@ -356,6 +380,7 @@ begin
     wm_block  <= '1' when state = WM_WAIT else '0';
     wm_err    <= wm_err_r;
     busy      <= '0' when state = IDLE else '1';
+    axi_idle  <= '1' when state /= AR and state /= RDATA else '0';
     done      <= done_r;
     err       <= err_r;
 

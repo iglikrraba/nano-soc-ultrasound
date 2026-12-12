@@ -88,6 +88,7 @@ entity tb_axi3_bus is
         csr_irq1        : out std_logic;
         csr_enable      : out std_logic;
         csr_start       : out std_logic;
+        csr_soft_reset  : out std_logic;
         csr_n_pw        : out unsigned(2 downto 0);
         csr_gain_shift  : out unsigned(4 downto 0);
         csr_debug_x2    : out std_logic;
@@ -287,6 +288,7 @@ begin
 
             enable     => csr_enable,
             start      => csr_start,
+            soft_reset => csr_soft_reset,
             n_pw       => csr_n_pw,
             gain_shift => csr_gain_shift,
             debug_x2   => csr_debug_x2,
@@ -302,6 +304,8 @@ begin
             tx_q6      => open,
             cos_q21    => csr_cos_q21,
             sin_q21    => csr_sin_q21,
+            cos_all    => open,
+            sin_all    => open,
             x_first    => open,
             log_ref    => csr_log_ref,
             angle_sel  => csr_angle_sel,
@@ -388,6 +392,8 @@ begin
             wm_block  => rd_wm_block,
             wm_err    => rd_wm_err,
             busy      => rd_busy,
+            axi_idle  => open,
+            clr       => '0',
             done      => rd_done,
             err       => rd_err
         );
@@ -434,6 +440,8 @@ begin
             wm_block  => rd2_wm_block,
             wm_err    => rd2_wm_err,
             busy      => rd2_busy,
+            axi_idle  => open,
+            clr       => '0',
             done      => rd2_done,
             err       => rd2_err
         );
@@ -483,6 +491,7 @@ begin
             done        => wr_done,
             frame_done  => wr_frame_done,
             acc_drained => wr_acc_drained,
+            clr         => '0',
             err         => wr_err
         );
 

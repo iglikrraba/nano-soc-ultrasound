@@ -4,9 +4,12 @@
 --
 -- The HPS lightweight bridge is AXI3 with an 11-bit ID, a 20-bit address and
 -- 32-bit data (hps_subsys.vhd). CSR traffic is one word per access, so this
--- slave accepts AWLEN=ARLEN=0 only and answers with a single beat; a burst
--- request is served as its first beat and flagged, which is friendlier than
--- hanging the bridge.
+-- slave accepts AWLEN=ARLEN=0 only. A burst request is answered with SLVERR
+-- (ADR-0003 amendment 2026-12-12, A5) instead of being silently served as its
+-- first beat: a burst read returns one beat with RRESP=SLVERR and RLAST=1, a
+-- burst write drains every W beat, commits nothing, and returns BRESP=SLVERR.
+-- The drain matters — a slave that stopped accepting W beats would hang the
+-- bridge, and one that committed beat 0 would corrupt a register quietly.
 --
 -- The register side is deliberately dumb: one-cycle write strobe with byte
 -- enables, a separate read address, and a combinational read. The write and
@@ -92,16 +95,20 @@ architecture rtl of axi3_csr_slave is
     signal aw_hit  : std_logic := '0';
     signal aw_addr : std_logic_vector(c_addr_bits-1 downto 0) := (others => '0');
     signal aw_id   : std_logic_vector(c_id_bits-1 downto 0) := (others => '0');
+    signal aw_bad  : std_logic := '0';   -- AWLEN /= 0: illegal burst, answer SLVERR
     signal w_hit   : std_logic := '0';
+    signal w_drain : std_logic := '0';   -- swallowing the tail of a multi-beat W
     signal w_data  : std_logic_vector(31 downto 0) := (others => '0');
     signal w_strb  : std_logic_vector(3 downto 0) := (others => '0');
     signal bvalid  : std_logic := '0';
+    signal bresp_r : std_logic_vector(1 downto 0) := (others => '0');
     signal bid     : std_logic_vector(c_id_bits-1 downto 0) := (others => '0');
 
     -- Read state
     signal ar_hit  : std_logic := '0';
     signal ar_addr : std_logic_vector(c_addr_bits-1 downto 0) := (others => '0');
     signal ar_id   : std_logic_vector(c_id_bits-1 downto 0) := (others => '0');
+    signal ar_bad  : std_logic := '0';
     signal rvalid  : std_logic := '0';
     signal rdata   : std_logic_vector(31 downto 0) := (others => '0');
     signal rid     : std_logic_vector(c_id_bits-1 downto 0) := (others => '0');
@@ -112,37 +119,66 @@ begin
 
     ---------------------------------------------------------------------------
     -- Write channel: capture address and data independently (the bridge may
-    -- present W before AW), commit once both are present, then respond.
+    -- present W before AW), drain all W beats, commit once both are present,
+    -- then respond. A burst's W tail is swallowed so the bridge never stalls.
     ---------------------------------------------------------------------------
     process (clk)
     begin
         if rising_edge(clk) then
             if rst_n = '0' then
-                aw_hit <= '0';
-                w_hit  <= '0';
-                bvalid <= '0';
-                we_r   <= '0';
+                aw_hit  <= '0';
+                aw_bad  <= '0';
+                w_hit   <= '0';
+                w_drain <= '0';
+                bvalid  <= '0';
+                bresp_r <= "00";
+                we_r    <= '0';
             else
                 we_r <= '0';
 
                 if s_awvalid = '1' and s_awready = '1' and aw_hit = '0' then
                     aw_addr <= s_awaddr;
                     aw_id   <= s_awid;
+                    if unsigned(s_awlen) /= 0 then
+                        aw_bad <= '1';
+                    else
+                        aw_bad <= '0';
+                    end if;
                     aw_hit  <= '1';
                 end if;
 
-                if s_wvalid = '1' and s_wready = '1' and w_hit = '0' then
-                    w_data <= s_wdata;
-                    w_strb <= s_wstrb;
-                    w_hit  <= '1';
+                if s_wvalid = '1' and s_wready = '1' then
+                    if w_drain = '1' then
+                        -- Discard the rest of an illegal burst; the final beat
+                        -- marks the W side complete.
+                        if s_wlast = '1' then
+                            w_drain <= '0';
+                            w_hit   <= '1';
+                        end if;
+                    else
+                        w_data <= s_wdata;
+                        w_strb <= s_wstrb;
+                        if s_wlast = '1' then
+                            w_hit <= '1';
+                        else
+                            w_drain <= '1';
+                        end if;
+                    end if;
                 end if;
 
                 if aw_hit = '1' and w_hit = '1' and bvalid = '0' then
-                    we_r   <= '1';
-                    bid    <= aw_id;
-                    bvalid <= '1';
-                    aw_hit <= '0';
-                    w_hit  <= '0';
+                    if aw_bad = '0' then
+                        we_r <= '1';
+                    end if;
+                    if aw_bad = '1' then
+                        bresp_r <= "10";
+                    else
+                        bresp_r <= "00";
+                    end if;
+                    bid     <= aw_id;
+                    bvalid  <= '1';
+                    aw_hit  <= '0';
+                    w_hit   <= '0';
                 elsif bvalid = '1' and s_bready = '1' then
                     bvalid <= '0';
                 end if;
@@ -150,11 +186,11 @@ begin
         end if;
     end process;
 
-    s_awready <= not aw_hit;
-    s_wready  <= not w_hit;
+    s_awready <= '1' when aw_hit = '0' else '0';
+    s_wready  <= '1' when w_hit = '0' or w_drain = '1' else '0';
     s_bvalid  <= bvalid;
     s_bid     <= bid;
-    s_bresp   <= "00";
+    s_bresp   <= bresp_r;
 
     reg_we    <= we_r;
     reg_addr  <= unsigned(aw_addr(11 downto 0));
@@ -163,18 +199,26 @@ begin
     reg_strb  <= w_strb;
 
     ---------------------------------------------------------------------------
-    -- Read channel: one address, one data beat.
+    -- Read channel: one address, one data beat. A burst AR is answered with
+    -- one beat carrying RRESP=SLVERR and RLAST=1, which is the AXI error
+    -- termination for a transfer the slave will not serve.
     ---------------------------------------------------------------------------
     process (clk)
     begin
         if rising_edge(clk) then
             if rst_n = '0' then
                 ar_hit <= '0';
+                ar_bad <= '0';
                 rvalid <= '0';
             else
                 if s_arvalid = '1' and s_arready = '1' and ar_hit = '0' and rvalid = '0' then
                     ar_addr <= s_araddr;
                     ar_id   <= s_arid;
+                    if unsigned(s_arlen) /= 0 then
+                        ar_bad <= '1';
+                    else
+                        ar_bad <= '0';
+                    end if;
                     ar_hit  <= '1';
                 end if;
 
@@ -194,7 +238,7 @@ begin
     s_rvalid  <= rvalid;
     s_rdata   <= rdata;
     s_rid     <= rid;
-    s_rresp   <= "00";
+    s_rresp   <= "10" when ar_bad = '1' else "00";
     s_rlast   <= '1';
 
 end architecture rtl;

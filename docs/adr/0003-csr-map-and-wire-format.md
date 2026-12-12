@@ -61,8 +61,8 @@ the single W1C register and is the only one whose read and write meanings differ
 | `0x004` | `CONTROL` | RW | `ENABLE`, `SOFT_RESET`, `IRQ_GLOBAL_EN`, `SINGLE_SHOT` |
 | `0x008` | `STATUS` | RO | `BUSY`, `IDLE`, `TABLE_LOADED`, `ACC_IN_DDR`, `ERR_BVALID` |
 | `0x00C` | `IRQ_STATUS` | **W1C** | `FRAME_DONE_CORE1` (GIC 72), `FRAME_DONE_CORE0` (GIC 73), `ERROR` |
-| `0x010` | `IRQ_ENABLE` | RW | Same bit assignment as `IRQ_STATUS` |
-| `0x014` | `N_PW` | RW | Compounding depth, ∈ {1, 3, 5}; anything else is a bug |
+| `0x010` | `IRQ_ENABLE` | **W1S** | Same bit assignment as `IRQ_STATUS`; write 1 to set, read = mask (§A5) |
+| `0x014` | `N_PW` | RW | Compounding depth, clamped to {1, 3, 5} on write (§A5) |
 | `0x018` | `FRAME_SEQ` | RO | Completed-frame count: the frame in `PIXEL_POOL` is `FRAME_SEQ - 1` (§6) |
 | `0x01C` | `ANGLE_SEQ` | RO | Angle index in flight |
 | `0x020`–`0x033` | `ANGLE_TABLE` | RW | 5 × u32: steer angle **θ in Q1.15 radians** (kept for logging/back-compat) |
@@ -74,7 +74,7 @@ the single W1C register and is the only one whose read and write meanings differ
 | `0x048` | `ELEMENTS` | RO | 128 |
 | `0x04C` | `SAMPLES` | RO | **1,792** (`n_ax`) |
 | `0x050` | `RF_POOL` | RW | Base of the RF bank for the **next** frame (F2S_0 source), latched at frame start |
-| `0x054` | `ACC_POOL` | RW | Physical base of the int32 accumulator (F2S_1/F2S_2) |
+| `0x054` | `ACC_POOL` | RW | Base of `ACC0`; the fabric adds `(FRAME_SEQ & 1) × 0x126000` for the bank (§A2) |
 | `0x058` | `PIXEL_POOL` | RW | Base of the PIX bank for the **next** frame (F2S_2), latched at frame start |
 | `0x05C` | `FRAME_COUNT` | RO | Monotonic count of completed compounded frames |
 | `0x060` | `DROP_COUNT` | RW | Host-ingest drops reported by software for the last frame |
@@ -83,7 +83,8 @@ the single W1C register and is the only one whose read and write meanings differ
 | `0x070`–`0x097` | `ANGLE_COS_SIN` | RW | 10 × int32 **Q2.21**: `cos[0], sin[0] … cos[4], sin[4]` |
 | `0x098` | `LOG_REF_PEAK` | RW | Reference envelope peak for `log2(m/peak)`, Q0; 0 = nothing latched (§7) |
 | `0x09C` | `FRAME_PEAK_ENV` | RO | Peak envelope of the frame just completed, Q0 (18-bit) |
-| `0x0A0`–`0x0FF` | — | — | Reserved; reads 0, writes ignored |
+| `0x0A0` | `IRQ_ENABLE_CLR` | **W1C** | Write 1 to clear a bit of `IRQ_ENABLE`; reads 0 (§A5) |
+| `0x0A4`–`0x0FF` | — | — | Reserved; reads 0, writes ignored |
 
 The angle table holds the *angle* (Q1.15 radians, ±1.0 rad) **and** the coefficient
 pair the delay engine actually multiplies with, in **Q2.21**. The fabric does **not**
@@ -102,17 +103,16 @@ software drops the line by writing 1 to the bit. Configuring them edge-triggered
 loses every frame that completes while a handler runs, and neither consumer may
 acknowledge the other's bit.
 
-`IRQ_ENABLE` has the same bit assignment and is owned the same way: Core 1 sets
-bit 0 in `core1_main()` as part of its boot (a read-modify-write, so Core 0's
-bits survive), and the kernel driver sets bits 1–2 preserving bit 0 on probe and
-on unload. Nobody else writes the register — in particular the kernel must never
-write a literal `0x6`, because that would clear bit 0 and silently disarm the
-tracker's GIC 72 line. Bit 2 (`ERROR`) is masked by the driver's handler the
-first time it fires: `cpcw_sequencer.err_r` is sticky until the fabric is reset,
-so a W1C alone re-latches it on the next clock and a level line would storm
-GIC 73. The error is reported once in the log and stays visible as the
-`fabric_errors` sysfs counter; recovery needs a fabric reset and a module
-reload.
+`IRQ_ENABLE` has the same bit assignment. **Since the 2026-12-12 amendment it is
+write-1-to-set at `0x010` with a write-1-to-clear twin at `0x0A0`**, not RW: Core
+1 sets bit 0 in `core1_main()` as part of its boot and the kernel driver sets
+bits 1–2 on probe and clears them on unload, and neither can lose the other's
+bit to a lost read-modify-write (that race is why the pair exists — §A5). Bit 2
+(`ERROR`) is masked by the driver's handler the first time it fires:
+`cpcw_sequencer.err_r` is sticky until `CONTROL.SOFT_RESET` (§A3), so a W1C
+alone re-latches it on the next clock and a level line would storm GIC 73. The
+error is reported once in the log and stays visible as the `fabric_errors` sysfs
+counter; recovery is a soft reset and a module reload.
 
 ### 2. Geometry and pools
 
@@ -148,8 +148,9 @@ is selected by the **frame index**, never by an ad-hoc pointer: the bank for the
 frame the fabric starts next is `US_BANK_FROM_FRAME_SEQ(FRAME_SEQ)`, and the bank
 of the frame that just completed is `US_BANK_OF_COMPLETED_FRAME(FRAME_SEQ)`
 (*Amendment 2026-11-24*, §6 — the two differ because `FRAME_SEQ` counts completed
-frames). The accumulator is not banked: the fabric overwrites it angle by angle
-and the host never reads it concurrently with a frame.
+frames). The accumulator is banked since 2026-12-12 (`ACC0`/`ACC1` by `FRAME_SEQ & 1`,
+A2 of the amendment below); before that the fabric overwrote one arena angle by
+angle and the host could not read it concurrently with a frame.
 
 #### 2.1 Double buffering and the frame-boundary latch
 
@@ -512,3 +513,166 @@ two `F2S_2` streams still switch only at a drained boundary and the inter-angle
 changes is only the *intra-angle* schedule — row `z+1`'s accumulator read and
 row `z`'s accumulator write now run while the lanes compute — and no register,
 offset, pool geometry or wire field moves.
+
+## Amendment — 2026-12-12: the full compound in `ACC_POOL`, banked, drained
+
+`US_CSR_VERSION` moves to **`0x020100`** (major 2, minor 1). The major stays at
+2 because the probe check (`version >> 16`), every offset a driver writes before
+`START`, the UAPI structs, the mmap selectors and the wire header are unchanged.
+The minor bump marks six changes that a driver written against `0x020000`
+tolerates but does not exploit: `IRQ_ENABLE` is now set/clear instead of RW, and
+`ACC_POOL` names a bank pair rather than one arena.
+
+The changes below are the **A1–A5 correctness pass**. None of them adds a DSP
+block, an M10K block or a second datapath clock; A1 deliberately keeps the Path A
+schedule of ADR-0002 *Amendment 7* untouched instead of buying throughput.
+
+### A1. `ACC_POOL` holds the whole `N_pw`-angle compound
+
+Before this amendment the final angle's sum existed only inside the fabric: on
+`last_ang` the combine output went to the Hilbert line buffer and nowhere else,
+so `ACC_POOL` held the compound of angles `0 … N_pw-2`. After a `N_pw = 1`
+frame it was empty and after `N_pw = 5` it was missing one angle — a host
+reading "the compounded int32 image" got a different image than the pixels.
+
+`comb` is now written to `row_even`/`row_odd` on **every** angle including
+`last_ang`, so `ACC_POOL` is bit-exact `res.i_q4` (Q28.4) for `N_pw` 1, 3 and 5 —
+`sim/cpcw_top` compares the pool word for word, in the completed frame's bank.
+
+The extra stream is one 1 KiB row per output row on every angle. In the scaled
+fixtures (16- and 32-column rows, 128–256 clocks of DAS against ~250 clocks of
+accumulator write) the final angle grows by 10 % at `N_pw` 3 (43,716 → 48,104
+clocks) and 1.6 % at `N_pw` 5 (68,252 → 69,353); both stay inside the 52,000 /
+78,000-clock budgets. A production row has 2,048 clocks of DAS against ~310
+clocks of `F2S_2` traffic, so the write drains under the row there and the frame
+cost is unchanged.
+
+`F2S_2` now carries both streams **inside one row slot** on the final angle, in
+the §5.4 order: `ACC_POOL` row (128 beats, eight 16-beat bursts) → its final
+`BVALID` → the pixel row (32 beats, two bursts) → its final `BVALID`. The two
+writers share the port through one arbiter that grants the accumulator first and
+only starts a pixel row when `res_pending == "00"`, i.e. when no accumulator row
+is queued *or* in flight. The streams therefore never interleave, and because
+the pixel writer is seven rows behind the DAS the final pixel `BVALID` is still
+the last write of the frame — the `FRAME_DONE` ordering of §5.4 point 4 holds
+unchanged.
+
+The final angle also **drains the accumulator in `ANGLE_END`, before the pixel
+flush**. The flush feeds the pixel packer one input row per `cols` clocks — up to
+eight times faster than a DAS row — and the 32-beat packer FIFO cannot hold four
+such rows while two accumulator rows are still using the port. Leaving them to
+overlap overflows the FIFO and silently drops pixel beats, which is exactly what
+the 64-column harness caught: 104 of 128 beats, `pbuf_ovf` set, and a frame that
+never reaches `FRAME_DONE`. Draining first gives the flush the port to itself
+(as it had before A1) at the cost of one accumulator round trip per frame.
+
+### A2. `ACC0`/`ACC1` double buffering
+
+The accumulator grows to two banks so a host can read the completed frame's
+compound while the fabric writes the next one:
+
+| Bank | Offset | Absolute | Size |
+| --- | --- | --- | --- |
+| `ACC0` | `0x460000` | `0x3F460000` | 786,432 B (`0xC0000`) |
+| `ACC1` | `0x586000` | `0x3F586000` | 786,432 B (`0xC0000`) |
+
+The two banks are **not adjacent** — `ACC1` sits after the pixel banks and the
+Core 1 tables — so the bank *stride* is the distance between the bases,
+`US_POOL_ACC_BANK_BYTES = 0x586000 - 0x460000 = 0x126000`, not the 786,432-byte
+size of one bank. Adding the size would put `ACC1` at `0x3F520000`, which is
+`PIX_A`; that is the arithmetic the RTL constant and the header macro both pin
+(`C_ACC_BANK` in `cpcw_sequencer.vhd`, `US_POOL_ACC_BANK_BYTES` in
+`us_csr_map.h`), and `sim/cpcw_top` compares the bank-1 base against it.
+
+`ACC1` sits at the start of the previously unused 2.48 MiB tail of the carve-out
+(`0x586000`–`0x63FFFF`), so `US_POOL_USED` moves from `0x586000` to `0x646000`
+and nothing else shifts. `US_CSR_ACC_POOL` keeps naming the **first** bank; the
+fabric derives the per-frame base as
+
+```
+acc_base = ACC_POOL + (FRAME_SEQ & 1) * US_POOL_ACC_BANK_BYTES   /* 0x126000 */
+```
+
+sampled at frame start with the other pools (§2.1). That is the *same*
+`FRAME_SEQ & 1` parity the driver already uses for `RF_POOL`/`PIXEL_POOL`, so a
+consumer reads the completed frame's compound from
+`US_BANK_OF_COMPLETED_FRAME(FRAME_SEQ)`, exactly like the pixels, and the fabric
+never has to be told about the bank. The 4 MiB `US_MMAP_ACC` window still covers
+both banks, so the mmap selectors do not move.
+
+### A3. `CONTROL.SOFT_RESET` is a drained abort
+
+`SOFT_RESET` used to clear the CSR's sticky state only. A frame that had stopped
+on a geometry error stayed in the sequencer's FSM with `err_r` latched, and the
+only recovery was a fabric reset — which stops `das_array` and its pipelined
+`sqrt` mid-flight.
+
+The bit is now also a command to the sequencer. It sets an abort request; the FSM
+stops issuing `F2S_0`/`F2S_1` commands, lets any `F2S_2` run finish (the pixel
+writer feeds zeros for the tail of an abandoned row rather than leaving a burst
+short of `AWLEN`, so no AXI transfer is abandoned), and returns to `IDLE` — with
+no `FRAME_SEQ` increment and no `FRAME_DONE` — only when all three masters are
+off the bus: no `AR`/`R` outstanding, no `AW`/`W`/`B` outstanding, both result
+banks drained. It then clears `err_r`, the pixel-FIFO overflow flag and the DMA
+engines' sticky error bits.
+
+`STATUS.IDLE` is the handshake: software watches it go high and then arms again.
+`das_array`, the ring and the post-DAS pipeline are *not* reset, so no lane
+leaves its timing closure and the next frame starts from a warm array.
+
+### A4. `ANGLE_COS_SIN` and `LOG_MODE` are latched at frame start
+
+`ANGLE_COS_SIN` was read combinationally off the CSR write registers, selected
+by the sequencer's `angle_sel`; `LOG_MODE` was read the same way at the
+`log2_lut`. A write in the middle of a frame — the driver does exactly that
+between arms — therefore steered the rows still to come with a different
+coefficient set than the rows already computed, and switched the dB/LSB scale
+mid-frame.
+
+Both are now shadowed on the arm pulse: five Q2.21 pairs (**240 FFs**) plus
+`LOG_MODE` (**1 FF**), 241 flip-flops in total. The CSR keeps the writeable
+`0x070`–`0x097` and `0x03C` registers; the datapath reads the shadow. A
+mid-frame write takes effect at the next `frame_start`, which is the same
+contract the pools already have (§2.1).
+
+### A5. Register-map hardening
+
+1. **`IRQ_ENABLE` is set/clear, not RW.** Bit `n` of `0x010` (write-1-to-**set**)
+   sets and bit `n` of the new **`IRQ_ENABLE_CLR` at `0x0A0`** (write-1-to-
+   **clear**) clears; a read of `0x010` returns the current mask. Core 1 setting
+   bit 0 and Core 0 setting bits 1–2 are now independent writes, so neither can
+   lose the other's bit in a read-modify-write race. A byte-1-only strobe still
+   changes nothing, and `WSTRB` gates each bit as before. The old "write a
+   literal `0x6`" hazard disappears: `0x010` can only add enables.
+2. **`N_PW` is clamped to `{1, 3, 5}` on write** — `≤1 → 1`, `≤3 → 3`,
+   otherwise `5` — so the read-back is always a legal depth. A stored 6 or 7
+   would have walked a sixth/seventh angle past the 5-angle `ANGLE_COS_SIN`
+   table and past the RF arena; the sequencer clamps again at the arm latch.
+3. **`SLVERR` on a multi-beat LWH2F access.** The CSR slave accepts `AxLEN = 0`
+   only. A burst is now answered with `BRESP`/`RRESP = SLVERR` instead of a
+   silent single-beat commit, and a burst **write** commits nothing.
+4. **`STATUS.TABLE_LOADED` tracks `ANGLE_COS_SIN`.** Bit 2 used to be set by any
+   `ANGLE_TABLE` (Q1.15) write, which is not the table the delay engine
+   multiplies with. It now sets only when all ten Q2.21 words at
+   `0x070`–`0x097` have been written since reset, and `SOFT_RESET` clears it.
+5. **`pacc_min`/`pacc_max` reset on `frame_start`.** The two debug rails
+   (`dbg_pacc_min`/`dbg_pacc_max`) used to be reset-only, so the second frame
+   and every later one reported a running min/max over the fabric's lifetime.
+   They now clear on the arm pulse.
+
+### Consequences
+
+- Every consumer that reads `ACC_POOL` as "the compounded image" is now correct
+  for all three depths and must use the completed-frame bank, exactly like
+  `PIXEL_POOL`.
+- `IRQ_ENABLE` writers must use the set/clear pair; a plain store to `0x010`
+  now only ever adds bits. Firmware written against `0x020000` that stores a
+  literal mask (rather than masking a read) still enables what it names, but it
+  can no longer *clear* a peer's bit — which is the race this removes.
+  `SOFT_RESET` still clears the whole mask along with the rest of the enable
+  state, so both cores re-enable after an abort.
+- `SOFT_RESET` is now a *sequenced* command: software must wait for
+  `STATUS.IDLE` before arming again, because the abort is drained rather than
+  immediate.
+- `N_PW` is total: any value a driver can write produces one of the three legal
+  depths, and the frame is never abandoned by an out-of-range index.
