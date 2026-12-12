@@ -284,3 +284,22 @@ way to the live sign-off:
    the unsent back-buffer (`frames_export_dropped`) instead of delaying the
    loop, the RF drain or `US_IOCTL_ARM`; a skipped ARM is still counted only
    when the driver says so.
+
+## Amendment — 2026-12-10: `arm_gate=1` is the deployed default
+
+The gate is no longer an option a bring-up script remembers to request. The
+driver module parameter `arm_gate` defaults to **1**, so `modprobe
+us_beamformer` without arguments starts in armed-on-demand mode; `arm_gate=0`
+remains only for a standalone driver test that wants the legacy FRAME_DONE
+cadence. `us_beamformer_uapi.h` is unchanged (the ioctl encoding is stable),
+and the daemon still probes `US_IOCTL_ARM` once and falls back only on
+`-ENOTTY`.
+
+Evidence with the deployed Path A bitstream and `arm_gate=1`:
+
+* 180 s soak per mode: 0 refused ARMs, 0 stale frames, 0 drops.
+* 600 s/mode sign-off: 33,206 / 11,108 / 6,313 frames at 55.35 / 18.52 /
+  10.53 FPS, gate on all 50,627 frames, 0 drops/missed/stale, `check_ref`
+  0 LSB (`host/out/arm_gate_signoff_audit.json`).
+* Fit unchanged at the sign-off resource point: 79/84 DSP, `clk_100`
+  WNS +0.344 ns (85 °C) / +0.303 ns (0 °C).

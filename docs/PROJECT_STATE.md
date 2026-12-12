@@ -2,7 +2,7 @@
 
 > Injected into every session; keep under ~40 lines. Details belong in ADRs.
 
-**Updated:** 2026-12-10 (Path A deployed and signed off; golden rootfs rebuilt)
+**Updated:** 2026-12-12 (Track 1 software/host/doc hardening; no RTL change)
 
 ## Verified working
 
@@ -25,7 +25,13 @@
 - Driver: STOP drains in-flight, START waits for IDLE; restart resync keeps an
   early s+1 credit; aliased banks skip, not TORN. Boot releases CPU1 **once**
   (ADR-0005 A1); `c1_peek --release` is manual hung-core recovery only.
-- Offline: `check_offline.sh` green, pytest 203, driver 19, `us_daemon` 2157,
+- Track 1 hardening (no RTL/ABI change): ingest idle timer counts accepted
+  datagrams; driver WAIT_FRAME is locked/single-open, release drains IDLE,
+  `log_ref_peak 0` = auto; daemon control SET is atomic with one Core 0/1 ROI
+  rule and survives `65535 -> 0 -> 1`; capture gates missed-delta and vs-ref;
+  `view.py` has `--csv` and the broken-line lumen strip; boot reloads the
+  module and builds `c1_peek`.
+- Offline: `check_offline.sh` green, pytest 244, driver 19, `us_daemon` 2286,
   GHDL parity 7/7 full + 7/7 scaled.
 - Golden rootfs: `debian-trixie-armhf.tar` sha256
   `9a1794fa03031ce1a4a48c893504c14798977ac76c1d737d7d2172f584b5ee27`

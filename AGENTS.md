@@ -87,12 +87,18 @@ Interfaces are frozen. Changing any of these is an ADR first (see ADR-0002).
    is **one multiplier per block** for these shapes (broadcast `inv_z`/`two_fnum`
    operands; narrow `17×17`, `16×14`, `19×17` forms), so the array is **64 lane DSPs
    + 2 row constants = 66**. The two shared `18×25` steering multiplies (2), the
-   15-tap Hilbert (8) and the envelope (1) are the rest; Quartus reports **79 of
-   84 DSP blocks** in the current fit (the fit report, not the block arithmetic,
-   is the sign-off number). `log2_lut` is 0 DSP. Full fit (Quartus 25.1std,
-   `5CSEMA4U23C6`): **11,926 ALMs (75 %), 21,524 FFs (36 %), 177 M10Ks, 79/84
-   DSP**, `clk_100` **WNS +0.223 ns (85 °C) / +0.185 ns (0 °C), WHS +0.209 ns
-   (85 °C) / +0.152 ns (0 °C), Fmax 102.28 MHz** (101.88 MHz at 0 °C). Each
+   15-tap Hilbert (8), the envelope (1) and the two `cpcw_sequencer` multiplies
+   (`Mult0`/`Mult1`, 2) are the rest. Exact fit proof
+   (`quartus/output_files/nano_soc_us.fit.rpt:8075-8174`): `64` lane
+   (`das_lane[0..15]` × `Mult0..Mult3`) + `2` row (`das_array|Mult0~8`,
+   `Mult1~mac`) + `2` steer (`tx_steer|Mult0~8` ×2) + `8` Hilbert
+   (`hilbert_fir` ×8) + `1` envelope + `2` `cpcw_sequencer|Mult0~mac`/
+   `Mult1~8` = **79 of 84 DSP blocks** (the fit report, not the block
+   arithmetic, is the sign-off number). `log2_lut` is 0 DSP. Full Path A fit
+   (Quartus 25.1std, `5CSEMA4U23C6`): **11,897 ALMs (75 %), 21,806 FFs (36 %),
+   177 M10Ks, 79/84 DSP**, `clk_100` (PLL divclk) **WNS +0.344 ns (85 °C) /
+   +0.303 ns (0 °C), WHS +0.255 ns (85 °C) / +0.221 ns (0 °C), Fmax
+   103.56 MHz** (103.13 MHz at 0 °C). Each
    lane has a **17-stage pipelined `sqrt`** with `LATENCY = ROOT_BITS + 1 = 18`
    clocks (`LAG = 17`), one result per clock, no stalls. `tx_steer` is 4 clocks
    deep, so the Phase-1 pixel sequencer must launch `xp/z` **4 clocks before**

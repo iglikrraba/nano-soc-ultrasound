@@ -79,6 +79,72 @@ def test_project_state_stays_inside_its_budget() -> None:
     )
 
 
+def test_agents_dsp_invariant_has_the_measured_breakdown() -> None:
+    """The 79-DSP claim must be the fit proof, not block arithmetic."""
+    agents = _read(REPO / "AGENTS.md")
+    section = agents[agents.index("RF DAS is 16 parallel lanes"):
+                     agents.index("RF ring is 128 M10K")]
+    for part in ("`64` lane", "`2` row", "`2` steer", "`8` Hilbert",
+                 "`1` envelope", "`2` `cpcw_sequencer",
+                 "= **79 of 84 DSP blocks**",
+                 "nano_soc_us.fit.rpt:8075-8174"):
+        assert part in section, (part, section)
+    assert "11,897 ALMs" in section and "103.56 MHz" in section
+
+
+def test_datapath_and_quartus_readme_carry_the_path_a_fit() -> None:
+    datapath = _read(REPO / "docs" / "architecture" / "cpcw-datapath.md")
+    assert "79 of 84" in datapath
+    assert "11,897" in datapath and "103.56 MHz" in datapath
+    assert "+0.344" in datapath
+
+    quartus = _read(REPO / "quartus" / "README.md")
+    assert "79 of 84" in quartus
+    assert "11,897" in quartus and "103.56 MHz" in quartus
+
+
+def test_readme_status_uses_the_current_fit_numbers() -> None:
+    status = _section(_read(README), "Status")
+    assert "11,897" in status and "79-84 DSP" in status
+    assert "WNS +0.344 ns" in status
+    assert "11,926" not in status
+
+
+def test_adr_0004_records_the_default_arm_gate() -> None:
+    adr = _read(ADR_DIR / "0004-core0-arm-gate.md")
+    assert "arm_gate=1" in adr
+    assert "2026-12-10" in adr
+    assert "defaults to **1**" in adr
+
+
+def test_boot_docs_name_the_real_c1_peek_builder() -> None:
+    boot = _read(REPO / "boot" / "README.md")
+    assert "build_boot_stack.sh c1_peek" in boot
+    assert "rmmod" in boot
+
+
+def test_log_ref_zero_means_auto_not_a_constant() -> None:
+    proto = _read(REPO / "sw" / "include" / "us_display_proto.h")
+    uapi = _read(REPO / "sw" / "include" / "us_beamformer_uapi.h")
+    assert "auto-track" in proto
+    assert "automatic FRAME_PEAK_ENV" in uapi
+
+
+FIT = REPO / "quartus" / "output_files" / "nano_soc_us.fit.rpt"
+
+
+@pytest.mark.skipif(not FIT.is_file(), reason="Quartus fit report not present")
+def test_fit_report_lines_8075_8174_are_the_79_dsp_proof() -> None:
+    lines = FIT.read_text(encoding="utf-8", errors="replace").splitlines()
+    blob = "\n".join(lines[8074:8174])
+    assert re.search(r"Total number of DSP blocks\s*;\s*79\b", blob)
+    for entity in ("cpcw_sequencer:u_seq|Mult0~mac",
+                   "cpcw_sequencer:u_seq|Mult1~8",
+                   "tx_steer:u_steer", "hilbert_fir:u_fir",
+                   "envelope:u_env", "das_array:u_array|Mult0~8"):
+        assert entity in blob, entity
+
+
 @pytest.mark.parametrize("path", sorted(ADR_DIR.glob("[0-9][0-9][0-9][0-9]-*.md")))
 def test_adr_has_a_status(path: Path) -> None:
     text = _read(path)

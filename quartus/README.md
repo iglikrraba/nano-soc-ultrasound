@@ -122,7 +122,8 @@ with `frac` the six-bit UQ0.6 sample fraction. That is bit-exact against
 `round((b-a) * (frac << 9), 12)` over the full 16-bit x 6-bit input space
 (16,384 vectors, 0 mismatches), and it removed **16 multipliers**: the array
 went from 80 multipliers in 73 blocks to **64 multipliers in 64 blocks**, the
-design from 84 to **77 DSP blocks**, and the two Hilbert taps the previous fit
+design from 84 to **77 DSP blocks** (the Path A fit adds the two
+`cpcw_sequencer` multiplies for 79), and the two Hilbert taps the previous fit
 pushed into logic are back in DSP blocks.
 
 The same pass split `log2_lut`'s scaler from its round/clamp. The old
@@ -140,14 +141,16 @@ DSP demand by entity, measured from the fit:
 | `tx_steer` | z·cos, dx·sin (18x25) | 2 |
 | `hilbert_fir` | 4 pre-subtracted pairs | 8 |
 | `envelope` | I² + Q² | 1 |
-| **Total** | | **77 of 84** |
+| `cpcw_sequencer` | `Mult0~mac` + `Mult1~8` | 2 |
+| **Total (Path A)** | | **79 of 84** |
 
-Modes: 70 x two-independent-18x18, 4 x independent-18x18-plus-36,
-1 x sum-of-two-18x18, 2 x independent-27x27. `Output Register = yes` on 35 of
-77 blocks: the lane's `u·inv_z` and `|dx|·2F#` products are combinational into
-the aperture compare and the radicand adder, so they cannot use PREG without
-adding a cycle there. Timing improved anyway, because the removed 18x7 block was
-the one on the longest input path.
+Modes in the Path A fit: 71 x two-independent-18x18, 5 x
+independent-18x18-plus-36, 1 x sum-of-two-18x18, 2 x independent-27x27
+(`nano_soc_us.fit.rpt:8075-8174`). `Output Register = yes` on 35 of 77 blocks
+in the Option 1 fit: the lane's `u·inv_z` and `|dx|·2F#` products are
+combinational into the aperture compare and the radicand adder, so they cannot
+use PREG without adding a cycle there. Timing improved anyway, because the
+removed 18x7 block was the one on the longest input path.
 
 ### Lane alignment: the defect the fit gate exposed
 
@@ -285,18 +288,40 @@ Owed to Plan 3: permanent cocotb `tb_das_lane`, `tb_log2_lut` and
 `tb_hilbert_fir`. The cycle map and the `tx_steer` relation above are what those
 tests need to encode.
 
-### Documentation debt
+### Documentation debt — closed 2026-12-10
 
-Option 1 changes the lane from five multipliers to four and the array from 80 to
+Option 1 changed the lane from five multipliers to four and the array from 80 to
 64. `docs/architecture/cpcw-datapath.md`, ADR-0002 and `AGENTS.md` invariant 4
-still say five multipliers / 2.5 blocks per lane; they are amended on `main`
-after this branch merges. This file is the measured source until then.
+are now on the measured numbers (64 lane + 2 row + 2 steer + 8 Hilbert + 1
+envelope + 2 sequencer = 79 of 84); this file carries the same table.
+
+## Path A measured fit (2026-12-10, Quartus 25.1std Lite)
+
+`quartus_sh --flow compile quartus/nano_soc_us` with the deployed Path A
+bitstream: **fitter successful**, all `clk_100` requirements met.
+
+| Resource | Measured | Budget | % |
+| --- | --- | --- | --- |
+| ALMs | 11,897 | 15,880 | 75 % |
+| Registers (FF) | 21,806 | 60,376 | 36 % |
+| M10K blocks | 177 | 270 | 66 % |
+| Block memory bits | 1,302,819 | 2,764,800 | 47 % |
+| DSP blocks | **79** | 84 | 94 % |
+| Pins | 104 | 314 | 33 % |
+
+Timing: `clk_100` (PLL divclk) WNS **+0.344 ns** / WHS **+0.255 ns** at
+85 °C, and WNS **+0.303 ns** / WHS **+0.221 ns** at 0 °C; Fmax **103.56 MHz**
+(85 °C) / 103.13 MHz (0 °C). The 85 °C critical path is the PLL output counter
+that clocks the 100 MHz datapath. `afi_clk_write_clk` remains comfortable
+(+1.730 ns setup, +0.143 ns hold). Source:
+`quartus/output_files/nano_soc_us.fit.summary` and `.sta.summary`.
 
 ## Not done here
 
-No DSP saturation now: 77 of 84 blocks, 7 free, so the "registered `inv_z` copy"
-option is not needed. ALMs (58 %) and M10K (61 %) are the tight resources for
-the next feature. Permanent cocotb testbenches for `das_lane`, `log2_lut` and
+DSP has 5 blocks free; that is not enough for the registered `inv_z` copy the
+Option 1 note considered, so the lane product stays combinational into the
+aperture compare. ALMs (75 %) and DSP (94 %) are the tight resources for the
+next feature. Permanent cocotb testbenches for `das_lane`, `log2_lut` and
 `hilbert_fir` are still owed.
 
 No flash programming, no `quartus_pgm`, no JTAG. Programming the board is an

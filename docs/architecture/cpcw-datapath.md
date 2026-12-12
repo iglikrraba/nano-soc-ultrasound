@@ -497,12 +497,14 @@ rather than held per instance, and `17×17`/`16×14`/`19×17` are not the full-w
 16 lanes × 4 = **64 blocks**. There is no `d·fs/c` term: the geometry is already in
 samples. Two multipliers are **shared, not per lane**: the `tx` leg's `z·cosθ` and
 `(x_p−x_c)·sinθ` need 16×22 operands, so they are `18×25` mode, one block each, and
-`das_array`'s row constants (`z²`, `ch·pitch`) take 2 more. The post-DAS Hilbert (4
-antisymmetric pair multiplies after pre-subtraction) is 8 blocks, the envelope
-`18×18` is 1, and `log2_lut` is **0**, so the measured full datapath is **77 of 84**,
-leaving 7. Measured by `quartus_sh --flow compile quartus/nano_soc_us` (Option 1 fit,
-2026-11-20); the estimate this table replaces (2.5 blocks/lane, 47 total) was 1.8×
-optimistic. See ADR-0002 Amendment 4.
+`das_array`'s row constants (`z²`, `ch·pitch`) take 2 more, and `cpcw_sequencer`
+uses 2 (`Mult0~mac`/`Mult1~mac`). The post-DAS Hilbert (4 antisymmetric pair
+multiplies after pre-subtraction) is 8 blocks, the envelope `18×18` is 1, and
+`log2_lut` is **0**, so the measured full datapath is **79 of 84**, leaving 5
+(`nano_soc_us.fit.rpt:8075-8174`). Measured by
+`quartus_sh --flow compile quartus/nano_soc_us` (Path A fit, 2026-12-10); the
+estimate this table replaces (2.5 blocks/lane, 47 total) was 1.8× optimistic.
+See ADR-0002 Amendment 4 and Amendment 7.
 
 Three choices keep it there:
 
@@ -528,24 +530,28 @@ but no accuracy benefit that survives the display. `S = 22` is adopted.
 
 The earlier "15 angles / 30 FPS does not fit" alarm is withdrawn: it assumed a fixed
 15-angle CPWC, which is not the baseline. `N_pw` is a CSR field in {1, 3, 5}, and at 5
-angles the A4 still has 12.7 FPS and 7 spare DSP blocks.
+angles the A4 still has 12.7 FPS and 5 spare DSP blocks.
 
-### Measured fit (Option 1, Quartus 25.1std, `5CSEMA4U23C6`)
+### Measured fit (Path A, Quartus 25.1std, `5CSEMA4U23C6`)
 
 | Resource | Measured | Budget | % |
 | --- | --- | --- | --- |
-| ALMs | 9,280 | 15,880 | 58 % |
-| Registers (FF) | 18,761 | 60,376 | 31 % |
-| M10K blocks | 165 | 270 | 61 % |
-| MLAB memory bits | 17,920 | — | — |
-| DSP blocks | **77** | 84 | 92 % |
-| `clk_100` WNS / WHS | **+0.990 / +0.188 ns** | ≥ 0 | — |
-| Fmax | **110.99 MHz** | 100 MHz | 1.11× |
+| ALMs | 11,897 | 15,880 | 75 % |
+| Registers (FF) | 21,806 | 60,376 | 36 % |
+| M10K blocks | 177 | 270 | 66 % |
+| Block memory bits | 1,302,819 | 2,764,800 | 47 % |
+| DSP blocks | **79** | 84 | 94 % |
+| `clk_100` WNS / WHS | **+0.344 / +0.255 ns** (85 °C) | ≥ 0 | — |
+| `clk_100` WNS / WHS | **+0.303 / +0.221 ns** (0 °C) | ≥ 0 | — |
+| Fmax | **103.56 MHz** (85 °C), 103.13 MHz (0 °C) | 100 MHz | 1.04× |
 
-The critical path is 9.01 ns:
-`das_lane|u_1 → u·inv_z (18×18 DSP) → ndx_0 < 128 compare → inside_0 → dly_misc`.
-ALMs (58 %) and M10Ks (61 %) are the tight resources for the next feature; DSP is
-at 92 % with 7 free, so no registered `inv_z` copy is needed.
+The critical path is 9.66 ns: the PLL output counter feeding the 100 MHz
+datapath. ALMs (75 %) and DSP (94 %) are the tight resources; the five spare
+DSP blocks are not enough for a registered `inv_z` copy, which is why the
+lane's `u·inv_z` product still feeds the aperture compare combinationally.
+Fit numbers are from `quartus/output_files/nano_soc_us.fit.summary` and
+`.sta.summary` (fitter successful 2026-12-10 18:30); the DSP-by-entity proof
+is `nano_soc_us.fit.rpt:8075-8174`.
 
 ## F2S traffic
 
@@ -685,8 +691,9 @@ the two cannot drift.
    and the 37/19-bit envelope `sqrt`.~~ **Resolved 2026-11-19**: geometry is in
    samples; `z` uses a 10-bit per-row reciprocal (`S = 22`); `row_apod` is precomputed
    at row rate; `rf_i` is 19-bit Q15.3; the envelope is 36 → 18. The lane is **4 DSP
-   blocks (64 in the array), 77 of 84 total, measured** (ADR-0002 Amendment 4), and
-   the measured parity is in the table above.
+   blocks (64 in the array), 79 of 84 total in the Path A fit** measured
+   (ADR-0002 Amendment 4; the two `cpcw_sequencer` multiplies bring Option 1's
+   77 to 79), and the measured parity is in the table above.
 10. **Log peak is one frame lagged** (`LOG_REF_PEAK` / `FRAME_PEAK_ENV`, ADR-0003 §6).
     Software must write the previous frame's `FRAME_PEAK_ENV` before releasing the next
     frame. ~~Leaving `LOG_REF_PEAK = 0` falls back to the in-frame peak and is a debug
