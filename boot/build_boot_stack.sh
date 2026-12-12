@@ -4,7 +4,7 @@
 # build_boot_stack.sh - reproduce the whole CPWC boot stack out of tree.
 #
 #   boot/build_boot_stack.sh            # everything
-#   boot/build_boot_stack.sh uboot      # one stage: uboot|linux|driver|core1|rbf|script
+#   boot/build_boot_stack.sh uboot      # one stage: uboot|linux|driver|core1|c1_peek|rbf|script
 #   boot/build_boot_stack.sh driver daemon   # as many stages as you like, in order
 #
 # Nothing in this script writes into soc-sources/ or into the git work tree.
@@ -20,6 +20,7 @@
 #   driver  us_beamformer.ko against that exact kernel (vermagic must match)
 #   daemon  us_daemon: display + ingest, static armhf, into $BOOT_OUT
 #   core1   FreeRTOS image and the 512-byte release stub
+#   c1_peek Core 1 post-mortem/release probe fingerprinted to that image
 #   rbf     nano_soc_us.sof -> nano_soc_us.rbf (compressed) + uncompressed
 #   script  boot/boot.cmd -> boot.scr (U-Boot script image)
 #
@@ -44,6 +45,7 @@ DRIVER_SRC=$SOCK_BUILD/driver-src
 DAEMON_SRC=$SOCK_BUILD/daemon-src
 BOOT_OUT=$SOCK_BUILD/boot
 CORE1_OUT=$SOCK_BUILD/core1
+C1PEEK_SRC=$SOCK_BUILD/c1peek-src
 BSP_OUT=$SOCK_BUILD/bsp
 HANDOFF=$REPO/quartus/hps_isw_handoff/hps_subsys_hps_0
 
@@ -216,6 +218,27 @@ build_core1() {
 	need "$BOOT_OUT/core1_stub.bin"
 }
 
+build_c1_peek() {
+	say "c1_peek: static Core 1 probe into $BOOT_OUT"
+	need "$CORE1_OUT/core1.bin"
+	need "$CORE1_OUT/core1_stub.bin"
+	# Same out-of-tree mirror as the driver and daemon: c1_peek.c bakes in
+	# the image/stub CRCs, so the probe is built against the exact binaries
+	# that go to /boot and refuses --release on any other build.
+	rm -rf "$C1PEEK_SRC"
+	mkdir -p "$C1PEEK_SRC/sw/hps" "$C1PEEK_SRC/sw/core1/build"
+	cp -a "$REPO/sw/hps/tools" "$C1PEEK_SRC/sw/hps/tools"
+	cp -a "$REPO/sw/include" "$C1PEEK_SRC/sw/include"
+	cp "$REPO/sw/core1/mmu_core1.c" "$REPO/sw/core1/mmu_core1.h" \
+		"$C1PEEK_SRC/sw/core1/"
+	cp "$CORE1_OUT/core1.bin" "$CORE1_OUT/core1_stub.bin" \
+		"$C1PEEK_SRC/sw/core1/build/"
+	make -C "$C1PEEK_SRC/sw/hps/tools" CROSS="$CROSS" STATIC=-static \
+		BUILD="$C1PEEK_SRC/sw/core1/build"
+	cp "$C1PEEK_SRC/sw/hps/tools/c1_peek" "$BOOT_OUT/"
+	need "$BOOT_OUT/c1_peek"
+}
+
 build_rbf() {
 	say "Bitstream: .sof -> .rbf (compressed and uncompressed)"
 	need "$REPO/quartus/output_files/nano_soc_us.sof"
@@ -276,6 +299,7 @@ for stage in "$@"; do
 	driver) build_driver ;;
 	daemon) build_daemon ;;
 	core1)  build_core1 ;;
+	c1_peek) build_c1_peek ;;
 	rbf)    build_rbf ;;
 	dtbo)   build_dtbo ;;
 	script) build_script ;;
@@ -285,11 +309,12 @@ for stage in "$@"; do
 		build_driver
 		build_daemon
 		build_core1
+		build_c1_peek
 		build_rbf
 		build_dtbo
 		build_script
 		summary
 		;;
-	*) echo "usage: $0 [uboot|linux|driver|daemon|core1|rbf|dtbo|script|all] ..." >&2; exit 2 ;;
+	*) echo "usage: $0 [uboot|linux|driver|daemon|core1|c1_peek|rbf|dtbo|script|all] ..." >&2; exit 2 ;;
 	esac
 done

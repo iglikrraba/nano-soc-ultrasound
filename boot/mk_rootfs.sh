@@ -276,6 +276,19 @@ sysctl -q -p /etc/sysctl.d/99-us-beamformer.conf 2>/dev/null || true
 say "Service"
 systemctl daemon-reload
 systemctl enable us-beamformer.service
+# Stop the daemon before touching the module: the .ko on disk was just
+# replaced, but a loaded module keeps running its old code. Unload it here so
+# the restart below loads the new build in this boot instead of silently
+# keeping the previous one until the next power cycle.
+systemctl stop us-beamformer.service 2>/dev/null || true
+if lsmod 2>/dev/null | grep -q '^us_beamformer '; then
+	if ! rmmod us_beamformer; then
+		echo "rmmod us_beamformer failed: a live frame cannot be detached" >&2
+		echo "stop the daemon and retry, or reboot" >&2
+		exit 1
+	fi
+fi
+depmod -a 2>/dev/null || true
 # A new core1.bin is applied on the next reboot, never in place. CPU1 is
 # already running Core 1, and core1_loader memsets the OCRAM window and
 # releases the core again: rewriting the image under a live CPU1 resets it in
@@ -284,6 +297,7 @@ systemctl enable us-beamformer.service
 # service here only restarts the daemon; once /run is cleared by a reboot the
 # unit's ExecStartPre loads the new image exactly once.
 say "Core 1: /boot/core1.bin installed; reboot to load it (CPU1 left running)"
+say "Driver: reloaded from /lib/modules/$KREL/extra (no reboot needed)"
 systemctl restart us-beamformer.service
 systemctl --no-pager --full status us-beamformer.service || true
 
@@ -324,13 +338,13 @@ else
 	die "missing $ARTIFACTS/us_daemon - boot/build_boot_stack.sh daemon builds it"
 fi
 # c1_peek is the Core 1 post-mortem tool and the morning release step
-# (`/root/c1_peek --release`). It is not part of build_boot_stack.sh: it is
-# built by `make -C sw/hps/tools` and copied to $ARTIFACTS by hand or by the
-# overnight verification script.
+# (`/root/c1_peek --release`). build_boot_stack.sh builds it against the same
+# core1.bin/core1_stub.bin it deploys (stage `c1_peek`, part of `all`), so the
+# baked-in CRCs and the image on the board cannot drift.
 if [ -f "$ARTIFACTS/c1_peek" ]; then
 	cp "$ARTIFACTS/c1_peek" "$STAGE/bin/c1_peek"
 else
-	die "missing $ARTIFACTS/c1_peek - make -C sw/hps/tools && cp sw/hps/tools/c1_peek $ARTIFACTS/"
+	die "missing $ARTIFACTS/c1_peek - boot/build_boot_stack.sh c1_peek"
 fi
 cp "$REPO/sw/hps/app/setup_rt_ingest.sh" "$STAGE/bin/setup_rt_ingest.sh"
 

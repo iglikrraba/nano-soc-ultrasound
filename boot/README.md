@@ -60,7 +60,7 @@ consumes.
 | `core1_stub.bin` | 68 | `sw/core1` | linked at `0xFFFFFE00`, placed by U-Boot; FAT **p2** |
 | `us_beamformer.ko` | 275,564 | `sw/hps/driver` | vermagic `6.12.43-g611cc4c36039 SMP preempt mod_unload ARMv7 p2v8` |
 | `us_daemon` | 1,839,232 | `sw/hps/app` (`build_boot_stack.sh daemon`) | static armhf; display/control daemon |
-| `c1_peek` | 488,764 | `sw/hps/tools` | static armhf; Core 1 post-mortem; `--release` is manual hung-core recovery (ADR-0005 A1) |
+| `c1_peek` | 488,764 | `build_boot_stack.sh c1_peek` (part of `all`) | static armhf, CRC-baked against this `core1.bin`/`core1_stub.bin`; Core 1 post-mortem; `--release` is manual hung-core recovery (ADR-0005 A1) |
 | `boot.scr` | 6,313 | `boot.cmd` via `mkimage` | 6,249 B header + 6,241 B data; U-Boot loads it from FAT **p2** |
 
 > The rootfs tarball was rebuilt on 2026-12-10 in the documented
@@ -90,7 +90,7 @@ outlives a suite change):
 | `/usr/local/bin/core1_loader` | 538,504 |
 | `/usr/local/bin/setup_rt_ingest.sh` | 1,724 |
 | `/usr/local/bin/us_daemon` | 1,572,156 |
-| `/root/c1_peek`, `/usr/local/bin/c1_peek` | `sw/hps/tools` build |
+| `/root/c1_peek`, `/usr/local/bin/c1_peek` | `build_boot_stack.sh c1_peek` (fingerprinted to the deployed image) |
 
 ## SD card layout
 
@@ -391,7 +391,10 @@ scp -r /media/igli/externaldrive/soc-build/boot root@192.168.10.2:/tmp/us
 ssh root@192.168.10.2 /tmp/us/install_on_board.sh
 ```
 
-`install_on_board.sh` installs the .ko (into `/lib/modules/$(uname -r)/extra`
+`install_on_board.sh` stops the service, unloads an already-loaded
+`us_beamformer` (`rmmod`) and `depmod`s before restarting, so the new .ko
+takes effect in this boot; a new `core1.bin` still waits for reboot (ADR-0005
+A1). It installs the .ko (into `/lib/modules/$(uname -r)/extra`
 and `/boot`), `core1.bin` (`/boot` and `/lib/firmware`), `us_daemon`,
 `core1_loader`, `c1_peek`, the unit, the sysctl and the ifupdown fragment,
 enables the unit and restarts the daemon. It **does not** clear

@@ -71,6 +71,10 @@ def _make_stubs(bin_dir: Path, trace: Path) -> None:
                 'exit 0\n')
     stub("id", "echo 0\n")
     stub("uname", "echo test-kernel\n")
+    # A prior install may have left the module loaded. The installer stops the
+    # service and unloads it; neither must touch the host running this test.
+    stub("lsmod", "exit 0\n")
+    stub("rmmod", "exit 0\n")
     for name in ("install", "depmod", "systemctl", "sysctl", "sed", "mkdir",
                  "ifquery", "ifup", "head"):
         stub(name, "exit 0\n")
@@ -97,6 +101,30 @@ def test_installer_never_reloads_core1_on_a_running_board() -> None:
     assert "reboot" in _installer_text().lower(), (
         "install_on_board.sh must tell the operator that a new core1.bin "
         "takes effect at reboot")
+
+
+def test_installer_reloads_the_module_it_just_replaced() -> None:
+    """The .ko on disk is new; a loaded module is still the old code."""
+    body = _strip_comments(_installer_text())
+    stop = body.index("systemctl stop us-beamformer.service")
+    rmmod = body.index("rmmod us_beamformer")
+    restart = body.index("systemctl restart us-beamformer.service")
+    assert stop < rmmod < restart, (
+        "install_on_board.sh must stop the daemon and unload the old module "
+        "before restarting the service")
+    assert "lsmod" in body, (
+        "unload only when the module is actually loaded, so a first install "
+        "does not fail")
+
+
+def test_build_boot_stack_builds_c1_peek() -> None:
+    """c1_peek is fingerprinted to core1.bin; the same build must produce it."""
+    text = (REPO / "boot" / "build_boot_stack.sh").read_text(encoding="utf-8")
+    assert "build_c1_peek()" in text
+    assert re.search(r"build_c1_peek\b", text.split("for stage in", 1)[1])
+    assert re.search(
+        r'cp "[^"]*c1_peek" "\$BOOT_OUT/"', text), (
+            "the built c1_peek must land in $BOOT_OUT beside core1.bin")
 
 
 def test_marker_is_preserved_under_stubs(tmp_path: Path) -> None:
