@@ -26,11 +26,13 @@ frame, which is how it is used over SSH or in a smoke test.
 from __future__ import annotations
 
 import argparse
+import csv
 import os
 import socket
 import sys
 import threading
 import time
+from collections import deque
 
 import numpy as np
 
@@ -51,6 +53,10 @@ EXTENT = (X_MIN_MM, X_MAX_MM, Z_MAX_MM, Z_MIN_MM)
 # aspect="equal" or it is stretched 2x vertically (the old 5.0 x 8.0 figure).
 SCAN_ASPECT = (X_MAX_MM - X_MIN_MM) / (Z_MAX_MM - Z_MIN_MM)
 FIGURE_SIZE = (7.5, 6.2)
+
+# One point per exported frame. A None value (no walls in that frame) breaks
+# the line instead of drawing a chord across a tracker dropout.
+LUMEN_STRIP_POINTS = 600
 
 # Steering presets in degrees, symmetric, inside the ratified +/-21 degree
 # limit. They must match host/replay.py: the fabric's ANGLE_TABLE order has to
@@ -215,6 +221,8 @@ class FrameSlot:
         self.t0 = time.monotonic()
         self.last_error: str | None = None
         self.running = True
+        self._ack: proto.ControlPacket | None = None
+        self.ack_count = 0
 
     def put(self, rec: proto.FrameRecord) -> None:
         with self._lock:
@@ -223,9 +231,18 @@ class FrameSlot:
             if not rec.crc_ok:
                 self.crc_errors += 1
 
+    def put_ack(self, ack: proto.ControlPacket) -> None:
+        with self._lock:
+            self._ack = ack
+            self.ack_count += 1
+
     def take(self) -> proto.FrameRecord | None:
         with self._lock:
             return self._record
+
+    def take_ack(self) -> proto.ControlPacket | None:
+        with self._lock:
+            return self._ack
 
     @property
     def fps(self) -> float:
@@ -240,25 +257,35 @@ class DisplayReader(threading.Thread):
     """Drain the TCP display stream into a FrameSlot. Never allocates a list."""
 
     def __init__(self, slot: FrameSlot, host: str, port: int,
-                 timeout: float = 5.0) -> None:
+                 timeout: float = 5.0, csv_path: str | None = None) -> None:
         super().__init__(daemon=True, name="display-rx")
         self.slot = slot
         self.host = host
         self.port = port
         self.timeout = timeout
+        self.csv_path = csv_path
         self.ctrl_lock = threading.Lock()
         self.sock: socket.socket | None = None
         self.next_ctrl_seq = 1
+        # send_control() waits on this instead of a fixed sleep: a slow
+        # connect used to lose the first control packet (and a fast one paid
+        # 200 ms for nothing).
+        self.ready = threading.Event()
 
     def run(self) -> None:
+        csv_log: TelemetryCsv | None = None
         try:
             self.sock = socket.create_connection((self.host, self.port),
                                                  timeout=self.timeout)
             self.sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
             self.sock.settimeout(0.5)
+            self.ready.set()
+            if self.csv_path:
+                csv_log = TelemetryCsv(self.csv_path)
         except OSError as exc:
             self.slot.last_error = f"connect: {exc}"
             self.slot.running = False
+            self.ready.set()
             return
 
         reader = proto.RecordReader()
@@ -274,19 +301,26 @@ class DisplayReader(threading.Thread):
                     break
                 for rec in reader.feed(data):
                     self.slot.put(rec)
+                    if csv_log is not None:
+                        csv_log.write(rec)
+                for ack in reader.acks:
+                    self.slot.put_ack(ack)
+                reader.acks.clear()
                 self.slot.resyncs = reader.resyncs
         except OSError as exc:
             self.slot.last_error = f"recv: {exc}"
         finally:
+            if csv_log is not None:
+                csv_log.close()
             self.slot.running = False
             if self.sock is not None:
                 self.sock.close()
 
     def send_control(self, **kw) -> proto.ControlPacket:
         """Send one US_DISP_CTRL_SET (see control_params()) and return it."""
-        ctrl = proto.ControlPacket(seq=self.next_ctrl_seq, **kw)
-        if self.sock is None:
+        if not self.ready.wait(self.timeout) or self.sock is None:
             raise RuntimeError("display socket is not connected")
+        ctrl = proto.ControlPacket(seq=self.next_ctrl_seq, **kw)
         with self.ctrl_lock:
             self.sock.sendall(ctrl.to_bytes())
             self.next_ctrl_seq = (self.next_ctrl_seq + 1) & 0xFFFF
@@ -300,28 +334,115 @@ class NullSink:
         pass
 
 
+def tracker_status(h: proto.FrameHeader) -> str:
+    """Short operator tags for a tracker frame, in severity order."""
+    tags = []
+    if h.tracker_lost:
+        tags.append("[TRACK LOST]")
+    if h.tracker_flags & proto.TRACK_LOW_CONTRAST:
+        tags.append("[LOW CONTRAST]")
+    if h.tracker_flags & proto.TRACK_ROI_INVALID:
+        tags.append("[ROI INVALID]")
+    if h.tracker_flags & proto.TRACK_HOLDOVER:
+        tags.append("[HOLDOVER]")
+    return " ".join(tags)
+
+
+class LumenStrip:
+    """Rolling lumen-diameter waveform with gaps where the tracker has none.
+
+    ``deque(maxlen=600)`` keeps ~11 s at 58 FPS without unbounded growth. A
+    frame without both walls stores ``None`` so ``segments()`` breaks the line
+    instead of interpolating across a dropout.
+    """
+
+    def __init__(self, maxlen: int = LUMEN_STRIP_POINTS) -> None:
+        self.points: deque[tuple[int, float | None]] = deque(maxlen=maxlen)
+
+    def append(self, rec: proto.FrameRecord) -> None:
+        h = rec.header
+        self.points.append(
+            (h.frame_seq, h.lumen_diameter_mm if h.has_walls else None))
+
+    def segments(self) -> list[tuple[list[int], list[float]]]:
+        out: list[tuple[list[int], list[float]]] = []
+        xs: list[int] = []
+        ys: list[float] = []
+        for i, (_seq, value) in enumerate(self.points):
+            if value is None:
+                if xs:
+                    out.append((xs, ys))
+                    xs, ys = [], []
+                continue
+            xs.append(i)
+            ys.append(value)
+        if xs:
+            out.append((xs, ys))
+        return out
+
+
+class TelemetryCsv:
+    """Per-frame telemetry log written on the reader thread."""
+
+    FIELDS = (
+        "time_ns", "frame_seq", "n_pw", "peak_env", "scan_us", "drops",
+        "frames_missed", "flags", "tracker_flags", "has_walls", "lumen_mm",
+        "ant_mm", "post_mm", "wall_vel_mm_s", "lumen_vel_mm_s",
+    )
+
+    def __init__(self, path: str) -> None:
+        parent = os.path.dirname(path)
+        if parent:
+            os.makedirs(parent, exist_ok=True)
+        self._file = open(path, "w", newline="", encoding="utf-8")
+        self._writer = csv.writer(self._file)
+        self._writer.writerow(self.FIELDS)
+
+    def write(self, rec: proto.FrameRecord) -> None:
+        h = rec.header
+        lumen = f"{h.lumen_diameter_mm:.4f}" if h.has_walls else ""
+        self._writer.writerow([
+            time.time_ns(), h.frame_seq, h.n_pw, h.peak_env, h.scan_us,
+            h.drops, h.frames_missed, f"0x{h.flags:04x}",
+            f"0x{h.tracker_flags:02x}", int(h.has_walls), lumen,
+            f"{h.ant_depth_mm:.4f}", f"{h.post_depth_mm:.4f}",
+            f"{h.wall_velocity_mm_s:.4f}", f"{h.lumen_velocity_mm_s:.4f}",
+        ])
+        self._file.flush()
+
+    def close(self) -> None:
+        self._file.close()
+
+
 def hud_text(rec: proto.FrameRecord | None, slot: FrameSlot) -> str:
     if rec is None:
         return "waiting for the first frame..."
     h = rec.header
-    return (
+    lumen = f"{h.lumen_diameter_mm:.2f} mm" if h.has_walls else "--"
+    text = (
         f"seq {h.frame_seq}  {slot.fps:5.1f} FPS  n_pw {h.n_pw}  "
         f"peak {h.peak_env}  scan {h.scan_us} us  drops {h.drops}  "
         f"missed {h.frames_missed}  crc_err {slot.crc_errors}  "
-        f"flags 0x{h.flags:02x}  lumen {h.lumen_diameter_mm:.2f} mm  "
+        f"flags 0x{h.flags:02x}  lumen {lumen}  "
         f"wall {h.wall_velocity_mm_s:+.2f} mm/s"
     )
+    status = tracker_status(h)
+    return f"{text}  {status}" if status else text
 
 
 def run_no_gui(args) -> int:
     slot = FrameSlot()
-    reader = DisplayReader(slot, args.host, args.port, args.connect_timeout)
+    reader = DisplayReader(slot, args.host, args.port, args.connect_timeout,
+                           csv_path=args.csv or None)
     reader.start()
-    time.sleep(0.2)
     if args.n_pw:
-        reader.send_control(**control_params(args.n_pw, args.gain, args.roi,
-                                             args.angles_list,
-                                             align_t0=args.align_t0))
+        try:
+            reader.send_control(**control_params(args.n_pw, args.gain,
+                                                 args.roi,
+                                                 args.angles_list,
+                                                 align_t0=args.align_t0))
+        except (OSError, RuntimeError, ValueError) as exc:
+            print(f"view: control failed: {exc}", file=sys.stderr)
     seen = 0
     last_rec = None
     try:
@@ -370,7 +491,8 @@ def run_gui(args) -> int:  # pragma: no cover - needs a display
     matplotlib.use("TkAgg", force=True)
 
     slot = FrameSlot()
-    reader = DisplayReader(slot, args.host, args.port, args.connect_timeout)
+    reader = DisplayReader(slot, args.host, args.port, args.connect_timeout,
+                           csv_path=args.csv or None)
     reader.start()
 
     root = tk.Tk()
@@ -379,10 +501,16 @@ def run_gui(args) -> int:  # pragma: no cover - needs a display
     root.geometry("780x760")
 
     fig = Figure(figsize=FIGURE_SIZE, dpi=100)
-    ax = fig.add_subplot(111)
+    ax = fig.add_subplot(211)
     ax.set_xlabel("x [mm]")
     ax.set_ylabel("z [mm]")
     ax.set_title("waiting for the first frame")
+    strip_ax = fig.add_subplot(212)
+    strip_ax.set_ylabel("lumen [mm]")
+    strip_ax.set_xlabel("frame")
+    strip_ax.set_title("carotid lumen")
+    lumen = LumenStrip()
+    strip_lines: list = []
     blank = np.zeros((proto.HEIGHT, proto.WIDTH), dtype=np.uint8)
     image = ax.imshow(blank, cmap="gray", vmin=0, vmax=255,
                       extent=grid_extent(), aspect="equal",
@@ -418,11 +546,19 @@ def run_gui(args) -> int:  # pragma: no cover - needs a display
             return args.n_pw or 1
 
     def on_n_pw(value):
-        args.n_pw = int(value)
+        try:
+            args.n_pw = int(value)
+        except (TypeError, ValueError):
+            hud.set(f"N_pw must be 1, 3 or 5 (got {value!r})")
+            return
         _send_mode()
 
     def on_gain(value):
-        args.gain = int(float(value))
+        try:
+            args.gain = int(float(value))
+        except (TypeError, ValueError):
+            hud.set(f"gain must be 0..31 (got {value!r})")
+            return
         _send_mode()
 
     def on_roi(_evt=None):
@@ -430,7 +566,12 @@ def run_gui(args) -> int:  # pragma: no cover - needs a display
         if len(r) != 4:
             hud.set("ROI must be x0,x1,z0,z1")
             return
-        args.roi = tuple(int(v) for v in r)
+        try:
+            roi = tuple(int(v) for v in r)
+        except ValueError:
+            hud.set(f"ROI must be integers (got {roi_var.get()!r})")
+            return
+        args.roi = roi
         update_roi()
         _send_mode()
 
@@ -499,8 +640,9 @@ def run_gui(args) -> int:  # pragma: no cover - needs a display
             title = f"frame {h.frame_seq}"
             if h.stale_rf:
                 title += "  [STALE RF]"
-            if h.tracker_lost:
-                title += "  [TRACKER LOST]"
+            status = tracker_status(h)
+            if status:
+                title += "  " + status
             ax.set_title(title, color="#d32f2f" if h.stale_rf else "black")
             npw.set(npw_label(h, npw.get(), args.n_pw != 0))
             if h.has_walls:
@@ -511,6 +653,19 @@ def run_gui(args) -> int:  # pragma: no cover - needs a display
             else:
                 ant_line.set_data([], [])
                 post_line.set_data([], [])
+            # Rolling lumen waveform: a frame with no walls breaks the line.
+            lumen.append(rec)
+            for line in strip_lines:
+                line.remove()
+            strip_lines.clear()
+            for xs, ys in lumen.segments():
+                line, = strip_ax.plot(xs, ys, color="#4fc3f7",
+                                      linewidth=1.0)
+                strip_lines.append(line)
+            strip_ax.relim()
+            strip_ax.autoscale_view()
+            strip_ax.set_title("carotid lumen --" if not h.has_walls
+                               else "carotid lumen")
             canvas.draw_idle()
         if slot.running:
             root.after(15, pump)
@@ -522,8 +677,17 @@ def run_gui(args) -> int:  # pragma: no cover - needs a display
 
     root.protocol("WM_DELETE_WINDOW", lambda: (slot.stop(), root.destroy()))
     root.after(50, pump)
-    if args.n_pw:
-        root.after(300, lambda: on_n_pw(str(args.n_pw)))
+
+    def initial_control():
+        # No fixed sleep: wait for the reader thread to finish connecting so
+        # the first SET cannot be sent into an unconnected socket.
+        if not reader.ready.is_set() and slot.running:
+            root.after(50, initial_control)
+            return
+        if args.n_pw:
+            on_n_pw(str(args.n_pw))
+
+    root.after(50, initial_control)
     root.mainloop()
     slot.stop()
     return 0
@@ -577,6 +741,9 @@ def parse_args(argv=None):
     ap.add_argument("--save-png", default="",
                     help="save the current frame as a 1:1 mm PNG (the GUI's "
                          "'Save PNG' button uses this path when given)")
+    ap.add_argument("--csv", default="",
+                    help="append per-frame telemetry to this CSV, written on "
+                         "the reader thread so the GUI cannot drop rows")
     if argv is None:
         argv = sys.argv[1:]
     args = ap.parse_args(_join_negative_angle_values(list(argv)))

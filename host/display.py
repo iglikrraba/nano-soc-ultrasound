@@ -416,12 +416,30 @@ class RecordReader:
         self.resyncs = 0
         self.bad_headers = 0
         self.bad_crc = 0
+        # CTRL_ACKs share the TCP stream with frame records (the daemon sends
+        # them under the same write lock, so they never split a record). They
+        # are parsed here instead of being counted as a resync.
+        self.acks: list[ControlPacket] = []
 
     def feed(self, data: bytes | bytearray | memoryview) -> Iterator[FrameRecord]:
         self._buf.extend(data)
         magic = FRAME_MAGIC.to_bytes(4, "big")
+        ctrl_magic = CTRL_MAGIC.to_bytes(4, "big")
 
         while True:
+            # An ACK at a record boundary is a complete control packet, not a
+            # corrupt frame. A partial ACK stays buffered until its tail
+            # arrives (never interleaved with a frame by the writer).
+            if self._buf[:4] == ctrl_magic:
+                if len(self._buf) < CTRL_LEN:
+                    return
+                try:
+                    self.acks.append(
+                        ControlPacket.from_bytes(self._buf[:CTRL_LEN]))
+                except ValueError:
+                    self.bad_headers += 1
+                del self._buf[:CTRL_LEN]
+                continue
             if len(self._buf) < HDR_LEN:
                 return
             if self._buf[:4] != magic:

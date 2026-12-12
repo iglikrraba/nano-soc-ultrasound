@@ -116,11 +116,14 @@ def test_write_raw_is_little_endian_and_round_trips(tmp_path) -> None:
 class FakeBoard(threading.Thread):
     """Just enough of us_daemon and the RF sink for run_mode to finish."""
 
-    def __init__(self, frames: int, interval: float = 0.01):
+    def __init__(self, frames: int, interval: float = 0.01,
+                 ack_ok: bool = True, gate: bool = True):
         super().__init__(daemon=True)
         self._stop = threading.Event()
         self.frames = frames
         self.interval = interval
+        self.ack_ok = ack_ok
+        self.gate = gate
         self._tcp = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
         self._tcp.bind(("127.0.0.1", 0))
         self._tcp.listen(1)
@@ -157,9 +160,18 @@ class FakeBoard(threading.Thread):
                 if not chunk:
                     return
                 ctrl += chunk
-            conn.sendall(_ack().to_bytes())
+            conn.sendall(_ack(ok=self.ack_ok, gate=self.gate).to_bytes())
+            # A gated daemon only exports after RF arrives (the ARM comes
+            # from the ingest), so wait for the sender before streaming.
+            deadline = time.monotonic() + 2.0
+            while self.rf_datagrams == 0 and time.monotonic() < deadline:
+                if self._stop.is_set():
+                    return
+                time.sleep(0.005)
             payload = bytes(proto.PIX_BYTES)
             for i in range(self.frames):
+                if self._stop.is_set():
+                    return
                 hdr = proto.FrameHeader(
                     frame_seq=i + 1, n_pw=1,
                     flags=proto.FLAG_ARM_GATE | proto.FLAG_TELEMETRY_VALID,
@@ -194,6 +206,56 @@ def test_run_mode_end_to_end_against_a_fake_board(tmp_path) -> None:
     assert result.stale == 0
     assert result.post_stop == 0
     assert board.rf_datagrams > 0, "rf_send never reached the fake ingest"
+
+
+@pytest.mark.skipif(not SENDER.is_file(), reason="host/rf_send not built")
+def test_run_mode_fails_fast_without_the_gate(tmp_path) -> None:
+    """No ARM_GATE in the ACK: do not stream for --seconds to prove it."""
+    board = FakeBoard(frames=30, interval=0.01, gate=False)
+    board.start()
+    t0 = time.monotonic()
+    try:
+        args = signoff._parse_args([
+            "--host", "127.0.0.1", "--port", str(board.port),
+            "--rf-port", str(board.rf_port), "--source", "chirp",
+            "--modes", "1", "--seconds", "5", "--idle-seconds", "0.1",
+            "--no-check-ref", "--sender", str(SENDER),
+            "--json", str(tmp_path / "out.json"),
+        ])
+        result = signoff.run_mode(args, 1)
+    finally:
+        board.stop()
+    elapsed = time.monotonic() - t0
+
+    assert not result.ok
+    assert any("fail-fast" in f for f in result.failures)
+    assert elapsed < 2.0, f"streamed for {elapsed:.1f}s despite a bad ACK"
+    assert board.rf_datagrams == 0, "rf_send started after the bad ACK"
+
+
+def test_drain_runs_before_the_sender_starts() -> None:
+    src = (REPO_ROOT / "host" / "arm_gate_signoff.py").read_text(encoding="utf-8")
+    body = src[src.index("def run_mode("):]
+    drain = body.index("_drain_buffered(sock, reader)")
+    sender = body.index("subprocess.Popen(")
+    assert drain < sender, (
+        "frames left from the previous mode must be drained before rf_send "
+        "starts, or they fail this window's freshness gate")
+
+
+def test_wrong_n_pw_and_tracker_fields_are_recorded() -> None:
+    agg = _agg()
+    agg.wrong_n_pw = 2
+    agg.walls_frames = 58
+    agg.tracker_flags_last = proto.TRACK_ANT_FOUND | proto.TRACK_POST_FOUND
+    result = signoff.evaluate(1, agg, _ack())
+    assert not result.ok
+    assert any("N_pw" in f for f in result.failures)
+    d = result.as_dict()
+    assert d["has_walls_frames"] == 58
+    assert d["tracker_flags"] == (proto.TRACK_ANT_FOUND |
+                                  proto.TRACK_POST_FOUND)
+    assert d["wrong_n_pw"] == 2
 
 
 def test_window_shorter_than_the_frame_minimum_fails() -> None:

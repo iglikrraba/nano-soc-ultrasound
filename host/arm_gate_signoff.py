@@ -109,8 +109,12 @@ class Aggregate:
     t_last: float | None = None
     post_stop: int = 0
     post_stop_stale: int = 0
+    walls_frames: int = 0
+    tracker_flags_last: int = 0
+    wrong_n_pw: int = 0
 
-    def observe(self, hdr: proto.FrameHeader, crc_ok: bool, t: float) -> None:
+    def observe(self, hdr: proto.FrameHeader, crc_ok: bool, t: float,
+                want_n_pw: int | None = None) -> None:
         if self.frames == 0:
             self.drops_first = hdr.drops
             self.missed_first = hdr.frames_missed
@@ -124,6 +128,10 @@ class Aggregate:
         self.gate_frames += int(hdr.arm_gate)
         self.no_gate += int(not hdr.arm_gate)
         self.telemetry += int(hdr.telemetry_valid)
+        self.walls_frames += int(hdr.has_walls)
+        self.tracker_flags_last = hdr.tracker_flags
+        if want_n_pw is not None and hdr.n_pw != want_n_pw:
+            self.wrong_n_pw += 1
 
     def observe_post_stop(self, hdr: proto.FrameHeader) -> None:
         self.post_stop += 1
@@ -163,6 +171,9 @@ class ModeResult:
     post_stop: int
     gate_active: bool
     check_ref_ok: bool | None = None
+    has_walls_frames: int = 0
+    tracker_flags: int = 0
+    wrong_n_pw: int = 0
     failures: list[str] = field(default_factory=list)
 
     @property
@@ -182,6 +193,9 @@ class ModeResult:
             "frames_missed_delta": self.missed_delta,
             "post_stop": self.post_stop,
             "gate_active": self.gate_active,
+            "has_walls_frames": self.has_walls_frames,
+            "tracker_flags": self.tracker_flags,
+            "wrong_n_pw": self.wrong_n_pw,
             "check_ref_ok": self.check_ref_ok,
             "failures": list(self.failures),
             "ok": self.ok,
@@ -222,6 +236,10 @@ def evaluate(n_pw: int, agg: Aggregate, ack: proto.ControlPacket, *,
         fails.append(f"ingest drops moved by {agg.drops_delta}")
     if agg.missed_delta:
         fails.append(f"frames_missed moved by {agg.missed_delta}")
+    if agg.wrong_n_pw:
+        fails.append(
+            f"{agg.wrong_n_pw} frame(s) carried N_pw != {n_pw}; the run "
+            f"mixed compounding modes")
     if agg.post_stop > allow_post_stop:
         fails.append(
             f"{agg.post_stop} frame(s) after the sender stopped "
@@ -240,8 +258,35 @@ def evaluate(n_pw: int, agg: Aggregate, ack: proto.ControlPacket, *,
         frames=agg.frames, stale=agg.stale, gate_frames=agg.gate_frames,
         telemetry=agg.telemetry, drops_delta=agg.drops_delta,
         missed_delta=agg.missed_delta, post_stop=agg.post_stop,
-        gate_active=gate_active, check_ref_ok=check_ref_ok, failures=fails,
+        gate_active=gate_active, check_ref_ok=check_ref_ok,
+        has_walls_frames=agg.walls_frames,
+        tracker_flags=agg.tracker_flags_last, wrong_n_pw=agg.wrong_n_pw,
+        failures=fails,
     )
+
+
+def _drain_buffered(sock: socket.socket, reader: proto.RecordReader,
+                    budget: float = 0.25) -> None:
+    """Discard frames queued before this mode's sender started.
+
+    The previous mode's last armed frames (or a stale record from the mode
+    switch) would otherwise be counted in this window and fail the freshness
+    gate with a frame that belongs to the previous capture.
+    """
+    old = sock.gettimeout()
+    sock.settimeout(0.02)
+    deadline = time.monotonic() + budget
+    try:
+        while time.monotonic() < deadline:
+            try:
+                data = sock.recv(1 << 20)
+            except socket.timeout:
+                break
+            if not data:
+                break
+            list(reader.feed(data))       # parse and drop; keep ACKs clean
+    finally:
+        sock.settimeout(old)
 
 
 def _sender_argv(args: argparse.Namespace, raw: Path, npw: int,
@@ -287,13 +332,31 @@ def run_mode(args: argparse.Namespace, npw: int) -> ModeResult:
                 sock.sendall(ctrl.to_bytes())
                 ack = proto.ControlPacket.from_bytes(
                     check_ref._recv_exact(sock, proto.CTRL_LEN))
+
+                # Fail fast: a rejected SET or a daemon without the gate
+                # cannot produce evidence, so do not spend --seconds
+                # streaming into a run that is already known bad.
+                if not ack.ack_ok or not ack.arm_gate:
+                    result = evaluate(
+                        npw, agg, ack,
+                        allow_post_stop=args.allow_post_stop,
+                        min_fps_ratio=args.min_fps_ratio,
+                        seconds=args.seconds, check_ref_ok=None)
+                    result.failures.insert(
+                        0, "fail-fast: control ACK is not OK+ARM_GATE "
+                           f"({ack.acks()}); sender never started")
+                    return result
+
                 # Start RF only after the control SET is acknowledged, so the
                 # first counted frame is already in the requested mode (the
                 # same ordering check_ref.capture uses).
+                reader = proto.RecordReader()
+                # Drop anything the previous mode left in flight before the
+                # sender starts, or it fails this window's freshness gate.
+                _drain_buffered(sock, reader)
                 sender = subprocess.Popen(
                     _sender_argv(args, raw, npw, src.samples),
                     stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True)
-                reader = proto.RecordReader()
                 deadline = time.monotonic() + args.seconds
                 while time.monotonic() < deadline:
                     if sender.poll() is not None:
@@ -309,7 +372,8 @@ def run_mode(args: argparse.Namespace, npw: int) -> ModeResult:
                         fatal.append("display stream closed")
                         break
                     for rec in reader.feed(data):
-                        agg.observe(rec.header, rec.crc_ok, time.monotonic())
+                        agg.observe(rec.header, rec.crc_ok,
+                                    time.monotonic(), want_n_pw=npw)
                 _stop(sender)
                 idle = time.monotonic() + args.idle_seconds
                 while time.monotonic() < idle:

@@ -21,7 +21,8 @@ from host import display as proto
 
 
 def _record(seq: int, *, stale: bool = False, fill: int = 0,
-            arm_gate: bool = False) -> proto.FrameRecord:
+            arm_gate: bool = False,
+            missed: int = 0) -> proto.FrameRecord:
     pix = bytes([fill]) * proto.PIX_BYTES
     flags = 0
     if stale:
@@ -31,6 +32,7 @@ def _record(seq: int, *, stale: bool = False, fill: int = 0,
     hdr = proto.FrameHeader(
         frame_seq=seq, n_pw=1, angle_mask=1, peak_env=1234,
         payload_crc32=proto.crc32_ieee(pix), scan_us=1000, flags=flags,
+        frames_missed=missed,
     )
     return proto.FrameRecord(hdr, pix)
 
@@ -178,6 +180,28 @@ def test_capture_refuses_a_stream_that_never_goes_fresh(udp_sink):
         check_ref.capture("127.0.0.1", daemon.port, ctrl, src,
                           min_frames=2, timeout=1.5, rf_port=udp_sink)
     daemon.join(timeout=2)
+
+
+def test_gated_scoring_requires_live_peak_env():
+    """No silent model-peak fallback when the daemon says the gate is on."""
+    ok = proto.FrameHeader(
+        peak_env=4096,
+        flags=proto.FLAG_ARM_GATE | proto.FLAG_TELEMETRY_VALID)
+    assert check_ref.telemetry_peak_error(ok) is None
+
+    no_telem = proto.FrameHeader(
+        peak_env=4096, flags=proto.FLAG_ARM_GATE)
+    assert "TELEMETRY_VALID" in check_ref.telemetry_peak_error(no_telem)
+
+    zero_peak = proto.FrameHeader(
+        peak_env=0,
+        flags=proto.FLAG_ARM_GATE | proto.FLAG_TELEMETRY_VALID)
+    assert "peak_env = 0" in check_ref.telemetry_peak_error(zero_peak)
+
+    # Ungated legacy streams keep the old behaviour: the model may derive
+    # its own reference.
+    legacy = proto.FrameHeader(peak_env=0, flags=0)
+    assert check_ref.telemetry_peak_error(legacy) is None
 
 
 def test_offline_scores_the_model_against_itself():

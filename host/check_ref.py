@@ -333,6 +333,28 @@ ROI_DEFAULT = (120, 151, 135, 295)      # --align-t0 (the default)
 ROI_LEGACY = (120, 151, 143, 280)       # --no-align-t0
 
 
+def telemetry_peak_error(h: proto.FrameHeader) -> str | None:
+    """A gated frame must carry Core 1's live peak, not a model fallback.
+
+    ``model_display(source, 0)`` silently substitutes the model's own envelope
+    peak when telemetry is missing, which turns the ref_peak half of the
+    parity check into a tautology. Under the arm gate the frame is armed by a
+    real ingest, so a zero/invalid peak is a telemetry failure that must be
+    reported, not papered over.
+    """
+    if not h.arm_gate:
+        return None
+    if not h.telemetry_valid:
+        return ("arm-gated frame has FLAG_TELEMETRY_VALID clear: Core 1 "
+                "peak_env is unavailable, refusing to score against a "
+                "model-derived reference")
+    if h.peak_env == 0:
+        return ("arm-gated frame carries peak_env = 0: Core 1 telemetry "
+                "has no FRAME_PEAK_ENV, refusing to score against a "
+                "model-derived reference")
+    return None
+
+
 def run_live(args) -> int:
     src = build_source(args.source, args.n_pw, dataset=args.data,
                        frame=args.frame, align_t0=args.align_t0)
@@ -350,6 +372,10 @@ def run_live(args) -> int:
           f"crc_ok {rec.crc_ok}, stale_rf {h.stale_rf}")
     if h.stale_rf or not rec.crc_ok or h.drops != 0:
         print("FAIL: the captured frame is not clean", file=sys.stderr)
+        return 1
+    peak_error = telemetry_peak_error(h)
+    if peak_error is not None:
+        print(f"FAIL: {peak_error}", file=sys.stderr)
         return 1
 
     model, res = model_display(src, h.peak_env, gain_shift=ctrl.gain_shift,

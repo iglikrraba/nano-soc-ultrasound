@@ -149,7 +149,13 @@ def validate(result: dict, n_pw: int,
     stale_during = sum(1 for r in fresh if r.header.stale_rf)
     post_stop_stale = sum(1 for r in post_stop if r.header.stale_rf)
     drops = hdr.drops
-    missed = hdr.frames_missed
+    # frames_missed is cumulative since the daemon started; a sign-off run
+    # must not fail because an earlier acquisition missed a frame, nor pass
+    # because the counter was already high. Only the delta over this capture
+    # is the property under test.
+    missed_total = hdr.frames_missed
+    missed = ((fresh[-1].header.frames_missed -
+               fresh[0].header.frames_missed) & 0xFFFFFFFF)
     if gated:
         idle_ok = (len(post_stop) <= allow_post_stop and
                    post_stop_stale == 0)
@@ -166,6 +172,7 @@ def validate(result: dict, n_pw: int,
         "post_stop_stale": post_stop_stale,
         "idle_export": bool(post_stop),
         "drops": drops, "frames_missed": missed,
+        "frames_missed_total": missed_total,
         "peak_env": hdr.peak_env, "mean": float(fresh[-1].image().mean()),
         "p1": float(np.percentile(fresh[-1].image(), 1)),
         "p99": float(np.percentile(fresh[-1].image(), 99)),
@@ -174,6 +181,11 @@ def validate(result: dict, n_pw: int,
         "frame_seq": hdr.frame_seq,
     }
     return ok, stats
+
+
+def ref_within_bound(diff: dict, max_lsb: int) -> bool:
+    """The vs-ref panel is a gate, not decoration: LSB parity must hold."""
+    return int(diff["max_abs_lsb"]) <= int(max_lsb)
 
 
 def save_bmode(rec: proto.FrameRecord, path: str) -> None:
@@ -258,6 +270,10 @@ def run_capture(args, source: str, n_pw: int, out: str,
               f"{diff['pearson_r']:.6f}")
         print(f"   wrote {args.vs_ref_out}")
         st["ref"] = diff
+        if not ref_within_bound(diff, args.max_lsb):
+            ok = False
+            print(f"   vs ref FAIL: max {diff['max_abs_lsb']} LSB > "
+                  f"--max-lsb {args.max_lsb}")
     st["ok"] = ok
     st["source"] = source
     st["out"] = out
@@ -295,6 +311,9 @@ def parse_args(argv=None):
     ap.add_argument("--vs-ref", action="store_true",
                     help="also write the FPGA | ref_fixed | diff panel")
     ap.add_argument("--vs-ref-out", default="host/out/live_carotid_vs_ref.png")
+    ap.add_argument("--max-lsb", type=int, default=0,
+                    help="vs-ref gate: max |FPGA - ref_fixed| in LSB "
+                         "(sign-off measures 0; raise only to diagnose)")
     ap.add_argument("--json", default="", help="write the stats as JSON")
     return ap.parse_args(argv)
 

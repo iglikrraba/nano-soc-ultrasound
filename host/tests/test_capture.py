@@ -92,6 +92,31 @@ def test_validate_rejects_a_stale_frame_inside_the_stream():
     assert not ok
 
 
+def test_validate_uses_the_frames_missed_delta_not_the_boot_total():
+    """A counter inherited from an earlier run is not this capture's loss."""
+    fresh = [_record(i, missed=123) for i in range(1, 5)]
+    ok, st = cap.validate(_result(fresh, _record(5, stale=True)), 1)
+    assert ok, st
+    assert st["frames_missed"] == 0
+    assert st["frames_missed_total"] == 123
+
+    fresh = [_record(1, missed=7), _record(2, missed=7),
+             _record(3, missed=9), _record(4, missed=9)]
+    ok, st = cap.validate(_result(fresh, _record(5, stale=True)), 1)
+    assert not ok
+    assert st["frames_missed"] == 2
+
+
+def test_vs_ref_panel_is_gated_by_max_lsb():
+    diff = {"max_abs_lsb": 0}
+    assert cap.ref_within_bound(diff, 0)
+    assert not cap.ref_within_bound({"max_abs_lsb": 1}, 0)
+    args = cap.parse_args([])
+    assert args.max_lsb >= 0
+    # The default must be the sign-off number, not a silently loose bound.
+    assert args.max_lsb == 0
+
+
 def test_validate_rejects_the_wrong_n_pw():
     ok, st = cap.validate(_result([_record(1)], _record(2, stale=True)), 3)
     assert not ok and st["n_pw"] == 1

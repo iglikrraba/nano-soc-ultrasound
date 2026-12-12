@@ -36,10 +36,12 @@ def _record(seq: int, *, stale: bool = False, walls: bool = True) -> proto.Frame
 class FakeDaemon(threading.Thread):
     """Serve N records over TCP exactly the way us_daemon does."""
 
-    def __init__(self, records: list[proto.FrameRecord], chunk: int = 65536):
+    def __init__(self, records: list[proto.FrameRecord], chunk: int = 65536,
+                 prelude: bytes = b""):
         super().__init__(daemon=True, name="fake-daemon")
         self.records = records
         self.chunk = chunk
+        self.prelude = prelude
         self.srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
         self.srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
         self.srv.bind(("127.0.0.1", 0))
@@ -51,6 +53,8 @@ class FakeDaemon(threading.Thread):
     def run(self) -> None:
         conn, _ = self.srv.accept()
         try:
+            if self.prelude:
+                conn.sendall(self.prelude)
             for rec in self.records:
                 blob = rec.to_bytes()
                 for off in range(0, len(blob), self.chunk):
@@ -166,6 +170,101 @@ def test_grid_extent_is_the_ratified_grid():
     assert right == pytest.approx(19.05)
     assert top == pytest.approx(5.0)      # imshow rows start at 5 mm
     assert bottom == pytest.approx(35.0)
+
+
+def test_record_reader_parses_ctrl_ack_without_a_resync():
+    """ACKs share the TCP stream; they are packets, not corrupt frames."""
+    ack = proto.ControlPacket(type=proto.CTRL_ACK, flags=proto.ACK_OK)
+    rec = _record(4)
+    reader = proto.RecordReader()
+
+    # Split the ACK so the parser has to buffer across feeds.
+    blob = ack.to_bytes()
+    assert list(reader.feed(blob[:7])) == []
+    out = list(reader.feed(blob[7:] + rec.to_bytes()))
+
+    assert len(out) == 1 and out[0].header.frame_seq == 4
+    assert reader.resyncs == 0
+    assert len(reader.acks) == 1
+    assert reader.acks[0].type == proto.CTRL_ACK
+    assert reader.acks[0].flags == proto.ACK_OK
+
+
+def test_reader_surfaces_a_ctrl_ack_to_the_slot():
+    ack = proto.ControlPacket(type=proto.CTRL_ACK, flags=proto.ACK_ROI_INVALID)
+    daemon = FakeDaemon([_record(1)], chunk=4096, prelude=ack.to_bytes())
+    daemon.start()
+    slot = view.FrameSlot()
+    reader = view.DisplayReader(slot, "127.0.0.1", daemon.port, timeout=2.0)
+    reader.start()
+    try:
+        deadline = time.monotonic() + 3.0
+        while slot.running and time.monotonic() < deadline:
+            time.sleep(0.02)
+        got = slot.take_ack()
+        assert got is not None and got.type == proto.CTRL_ACK
+        assert got.flags & proto.ACK_ROI_INVALID
+        assert slot.ack_count == 1
+    finally:
+        slot.stop()
+        daemon.join(timeout=2)
+
+
+def test_lumen_strip_breaks_the_line_without_walls():
+    strip = view.LumenStrip(maxlen=5)
+    for seq in range(1, 8):
+        strip.append(_record(seq, walls=(seq != 6)))
+    assert len(strip.points) == 5          # deque(maxlen=600) semantics
+    segs = strip.segments()
+    # A dropout at seq 3/4 produces two separate polylines, never a chord
+    # across the missing lumen.
+    assert len(segs) == 2, segs
+    assert all(ys for _xs, ys in segs)
+
+
+def test_hud_shows_lumen_dash_and_tracker_tags():
+    hdr = proto.FrameHeader(
+        frame_seq=8, n_pw=1, peak_env=10,
+        tracker_flags=(proto.TRACK_LOW_CONTRAST | proto.TRACK_ROI_INVALID
+                       | proto.TRACK_HOLDOVER),
+        flags=proto.FLAG_TELEMETRY_VALID,
+    )
+    rec = proto.FrameRecord(hdr, bytes(proto.PIX_BYTES))
+    slot = view.FrameSlot()
+    txt = view.hud_text(rec, slot)
+    assert "lumen --" in txt
+    assert "[LOW CONTRAST]" in txt
+    assert "[ROI INVALID]" in txt
+    assert "[HOLDOVER]" in txt
+    lost = proto.FrameHeader(frame_seq=9, flags=proto.FLAG_TRACKER_LOST)
+    assert "[TRACK LOST]" in view.hud_text(
+        proto.FrameRecord(lost, bytes(proto.PIX_BYTES)), slot)
+
+
+def test_reader_writes_telemetry_csv(tmp_path):
+    daemon = FakeDaemon([_record(1), _record(2, walls=False)], chunk=8192)
+    daemon.start()
+    slot = view.FrameSlot()
+    out = tmp_path / "telemetry.csv"
+    reader = view.DisplayReader(slot, "127.0.0.1", daemon.port, timeout=2.0,
+                                csv_path=str(out))
+    reader.start()
+    try:
+        deadline = time.monotonic() + 3.0
+        while slot.running and time.monotonic() < deadline:
+            time.sleep(0.02)
+    finally:
+        slot.stop()
+        reader.join(timeout=2)
+        daemon.join(timeout=2)
+
+    import csv as _csv
+    rows = list(_csv.reader(out.open(encoding="utf-8")))
+    assert rows[0][:3] == ["time_ns", "frame_seq", "n_pw"]
+    assert len(rows) == 3                 # header + two frames
+    assert rows[1][1] == "1" and rows[2][1] == "2"
+    assert rows[2][9] == "0"              # has_walls for the dropout frame
+    assert rows[1][10] != ""              # lumen logged when walls exist
 
 
 def test_hud_reports_the_contract_fields():
