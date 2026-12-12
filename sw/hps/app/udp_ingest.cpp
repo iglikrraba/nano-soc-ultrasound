@@ -557,7 +557,12 @@ int UdpRfReceiver::poll_once(int timeout_ms)
 			    msgs_[i].msg_len))
 			accepted++;
 	}
-	if (n > 0)
+	/* Only accepted datagrams prove the stream is alive. A batch whose
+	 * every datagram was rejected (late, duplicate, malformed) must not
+	 * refresh the idle timer: a short run followed by a restart would
+	 * otherwise stay "active" for another restart_idle_ms and the restart
+	 * would be dropped as stale, leaving the fabric on the old DDR. */
+	if (accepted > 0)
 		last_rx_ms_ = now_ms_;
 	return accepted;
 }

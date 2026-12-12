@@ -845,6 +845,84 @@ void test_single_angle()
 	CHECK_EQ(st.packets, 2ull * us::kPktPerAngle);
 }
 
+void test_rejected_datagrams_do_not_hide_a_restart()
+{
+	/* A short stream (a few frames) followed by a restart inside the idle
+	 * window must still be adopted when the only traffic in between is
+	 * rejected. `last_rx_ms_` used to advance on any received batch, so a
+	 * malformed or late datagram refreshed the idle timer and a sender that
+	 * restarted at a lower frame_seq (within restart_backjump) was treated
+	 * as stale for another restart_idle_ms - the fabric then kept
+	 * re-beamforming the previous run's DDR. */
+	us::UdpRfReceiver rx;
+	us::UdpRfReceiver::Config cfg;
+	std::string err;
+
+	printf("== rejected datagrams do not mask a restart\n");
+
+	cfg.bind_addr = "127.0.0.1";
+	cfg.port = 0;
+	cfg.batch = 32;
+	cfg.poll_timeout_ms = 100;
+	cfg.restart_idle_ms = 120;
+	cfg.restart_backjump = 1024;
+	CHECK(rx.open(cfg, &err));
+
+	std::vector<uint32_t> published;
+	rx.set_frame_callback([&](const us::RfFrame &f) {
+		published.push_back(f.frame_seq);
+	});
+
+	Sender tx;
+	CHECK(tx.open("127.0.0.1", rx.port()));
+
+	std::vector<uint8_t> payload(us::kRfDataMax, 0x5A);
+
+	auto send = [&](uint32_t seq, uint8_t angle) {
+		us::RfPktHdr h;
+
+		std::memset(&h, 0, sizeof(h));
+		h.magic = us::kRfMagic;
+		h.version = us::kRfVersion;
+		h.frame_seq = seq;
+		h.angle = angle;
+		h.n_pw = 1;
+		h.pkt_index = 0;
+		h.pkt_count = static_cast<uint16_t>(us::kPktPerAngle);
+		h.payload_len = static_cast<uint16_t>(us::kRfDataMax);
+		h.byte_offset = 0;
+		h.n_ax = us::kSamples;
+		h.n_el = us::kElements;
+		tx.send_datagram(h, payload.data(), payload.size());
+		(void)rx.poll_once(100);
+	};
+
+	/* Two frames of a run that then dies. */
+	send(500, 0);
+	send(501, 0);
+	CHECK_EQ(published.size(), 1u);
+	CHECK_EQ(published.back(), 500u);
+
+	/* The sender is gone long enough for its restart to be recognisable. */
+	std::this_thread::sleep_for(
+		std::chrono::milliseconds(cfg.restart_idle_ms + 80));
+
+	/* Rejected traffic only: same frame, angle outside n_pw=1. It must not
+	 * count as "the stream is alive". */
+	send(501, 5);
+	CHECK_EQ(rx.stats().bad, 1u);
+
+	/* Restart at 100: forward distance from 501 is 401, inside
+	 * restart_backjump, so only the idle timer can classify it. */
+	send(100, 0);
+	CHECK_EQ(rx.stats().stream_restarts, 1u);
+	CHECK_EQ(rx.stats().late_packets, 0u);
+	CHECK_EQ(published.size(), 2u);
+	CHECK_EQ(published.back(), 501u);
+
+	rx.close();
+}
+
 void test_rate()
 {
 	/* Informational: how fast this host can push 5-angle frames through
@@ -1010,6 +1088,9 @@ int main()
 	std::printf("== N_pw = 1\n");
 	test_single_angle();
 
+	std::printf("== rejected datagrams do not mask a restart\n");
+	test_rejected_datagrams_do_not_hide_a_restart();
+
 	std::printf("== batch size invariance\n");
 	test_batch_sizes();
 
@@ -1023,7 +1104,7 @@ int main()
 	test_rate();
 
 	if (g_failures == 0) {
-		std::printf("PASS udp_ingest: 15 cases\n");
+		std::printf("PASS udp_ingest: 16 cases\n");
 		return 0;
 	}
 	std::printf("FAILED udp_ingest: %d assertion(s)\n", g_failures);

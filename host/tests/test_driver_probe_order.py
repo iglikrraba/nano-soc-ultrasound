@@ -83,6 +83,78 @@ def test_stop_and_start_wait_for_idle_outside_the_spinlock():
     assert stop_wait > first_unlock, "STOP must wait after releasing bf->lock"
 
 
+def test_wait_frame_uses_the_locked_cached_sequence():
+    """WAIT_FRAME cannot race the free-running CSR against its snapshot.
+
+    Reading US_CSR_FRAME_SEQ in the wait condition and bf->frame afterwards
+    can miss the very completion the caller waited for (and a STOP cannot
+    end the sleep). The condition must read the cached descriptor under
+    bf->lock and include bf->stopping.
+    """
+    src = DRIVER.read_text()
+
+    helper_at = src.index("static bool us_bf_frame_moved(")
+    helper_end = src.index("\nstatic ", helper_at + 1)
+    helper = src[helper_at:helper_end]
+    assert "bf->frame.frame_seq" in helper
+    assert "bf->stopping" in helper
+    assert "spin_lock_irqsave(&bf->lock" in helper
+
+    start = src.index("case US_IOCTL_WAIT_FRAME:")
+    end = src.index("case US_IOCTL_SET_DROPS:", start)
+    body = src[start:end]
+    assert "us_bf_frame_moved(bf, want.frame_seq)" in body
+    assert "us_bf_rd(bf, US_CSR_FRAME_SEQ) != want.frame_seq" not in body
+
+
+def test_single_open_and_release_drains_before_returning():
+    """A second opener must not share the engine, and release must idle it."""
+    src = DRIVER.read_text()
+
+    start = src.index("static int us_bf_open(")
+    end = src.index("\nstatic ", start + 1)
+    body = src[start:end]
+    assert "test_and_set_bit" in body
+    assert "-EBUSY" in body
+
+    start = src.index("static int us_bf_release(")
+    end = src.index("\nstatic ", start + 1)
+    body = src[start:end]
+    assert "us_bf_wait_idle(bf)" in body
+    assert "stopping = false" in body
+    assert "clear_bit" in body
+    assert "log_ref_override = false" in body
+
+
+def test_n_pw_is_written_and_read_under_the_spinlock():
+    src = DRIVER.read_text()
+
+    assert "static u32 us_bf_get_n_pw(" in src
+    assert "static void us_bf_set_n_pw(" in src
+    assert "bf->n_pw = val" not in src
+    assert "info.n_pw = bf->n_pw" not in src
+    assert "sysfs_emit(buf, \"%u\\n\", bf->n_pw)" not in src
+
+    start = src.index("case US_IOCTL_SET_NPW:")
+    end = src.index("case US_IOCTL_SET_ANGLES:", start)
+    assert "us_bf_set_n_pw(bf, val)" in src[start:end]
+
+
+def test_explicit_log_reference_survives_every_arm():
+    """0 means auto-track; non-zero is an override the ARM loop preserves."""
+    src = DRIVER.read_text()
+
+    start = src.index("static void us_bf_arm_frame(")
+    end = src.index("\nstatic ", start + 1)
+    body = src[start:end]
+    assert "auto_peak && !bf->log_ref_override" in body
+
+    start = src.index("case US_IOCTL_SET_LOG_REF:")
+    end = src.index("case US_IOCTL_ARM:", start)
+    body = src[start:end]
+    assert "bf->log_ref_override = (val != 0u)" in body
+
+
 def test_release_clears_arm_state_and_leaves_control_safe():
     """A new open must not inherit a queued ARM or the START token."""
     src = DRIVER.read_text()

@@ -191,6 +191,7 @@ public:
 	}
 
 	void fail_next_n_pw(bool fail) { fail_n_pw_ = fail; }
+	void fail_next_angles(bool fail) { fail_angles_ = fail; }
 	bool set_gain(uint32_t gain, std::string *) override
 	{
 		gain_ = gain;
@@ -208,6 +209,10 @@ public:
 	}
 	bool set_angles(const us_angle *angles, size_t n, std::string *) override
 	{
+		if (fail_angles_) {
+			fail_angles_ = false;
+			return false;
+		}
 		for (size_t i = 0; i < n && i < angles_.size(); ++i)
 			angles_[i] = angles[i].theta_q21;
 		n_angles_ = n;
@@ -456,6 +461,7 @@ public:
 	uint32_t log_ref_ = 0;
 	uint32_t log_mode_ = 0;
 	bool fail_n_pw_ = false;
+	bool fail_angles_ = false;
 	size_t n_angles_ = 0;
 	std::array<int32_t, US_ANGLES_MAX> angles_{};
 	bool started_ = false;
@@ -2863,6 +2869,101 @@ void test_startup_drain_discards_prestart_rf(void)
 }
 
 /*
+ * Startup exactly across 65535 -> 0 -> 1. The frame START arms is
+ * FRAME_SEQ + 1, which here is 0, and that frame is the calibration frame.
+ * Treating 0 as "no frame yet" drops it, then 1 looks like the first
+ * completion and is dropped as a second calibration: two frames lost and the
+ * ARM credit for the calibration left held. The expected calibration
+ * completion is derived from the sequence read right after START.
+ */
+void test_frame_seq_wrap_at_startup_exports_one(void)
+{
+	MockBeamformer bf;
+	us::UdpRfReceiver rx;
+	us::SharedTelemetry shm;
+	us::FrameLink link;
+	us::FrameLink::Config lcfg;
+	std::atomic<int> rc(-99);
+	us::Daemon::Config cfg = one_frame_cfg();
+	us_frame_info fi;
+	struct us_disp_frame_hdr h;
+	std::vector<uint8_t> pix;
+	std::string e;
+
+	printf("== FRAME_SEQ wrap at startup: 65535 -> 0 -> 1 exports 1\n");
+
+	bf.support_arm(true);
+	memset(&fi, 0, sizeof(fi));
+	fi.frame_seq = 65535u;	/* fabric is one frame from the wrap */
+	fi.n_pw = 1;
+	fi.angle_mask = 1;
+	bf.set_current(fi);
+	lcfg.transport = us::FrameLink::Transport::Tcp;
+	lcfg.bind_addr = "127.0.0.1";
+	lcfg.port = 0;
+	CHECK(link.open(lcfg, &e));
+
+	us::UdpRfReceiver::Config rcfg;
+
+	rcfg.bind_addr = "127.0.0.1";
+	rcfg.port = 0;
+	rcfg.rcvbuf = us::kRcvbufFloor;
+	CHECK(rx.open(rcfg, &e));
+	rx.attach_arena(bf.rf_bank(0), bf.rf_bank(1));
+
+	cfg.frames = 0;
+	us::daemon_clear_stop();
+	us::Daemon daemon(cfg, bf, rx, shm, link);
+	std::thread runner([&] { rc = daemon.run(); });
+
+	int cli = connect_tcp(link.port());
+	CHECK(cli >= 0);
+	uint16_t local_port = 0;
+	int rf_sock = udp_client(&local_port);
+	CHECK(rf_sock >= 0);
+
+	/* START armed frame 65535; it completes as 0 and is the calibration
+	 * frame. */
+	memset(&fi, 0, sizeof(fi));
+	fi.frame_seq = 0;
+	fi.n_pw = 1;
+	fi.angle_mask = 1;
+	bf.fill_pixels(0, 0x11);
+	bf.signal_frame(fi);
+	CHECK(wait_for([&] { return daemon.stats().frames_calibration >= 1; },
+		       5000));
+
+	/* The next completion, 1, is an ordinary image and must reach the
+	 * wire. */
+	send_rf_angle(rf_sock, rx.port(), 2, 1, 0);
+	kick_next_frame(rf_sock, rx.port(), 3);
+	CHECK(wait_for([&] { return rx.stats().frames_complete >= 1; }, 10000));
+	CHECK(wait_for([&] { return bf.arm_calls() >= 2; }, 10000));
+	bf.fill_pixels(1, 0x22);
+	memset(&fi, 0, sizeof(fi));
+	fi.frame_seq = 1;
+	fi.n_pw = 1;
+	fi.angle_mask = 1;
+	bf.signal_frame(fi);
+	CHECK(wait_for([&] { return daemon.stats().frames_exported >= 1; },
+		       5000));
+
+	us::daemon_request_stop();
+	runner.join();
+	us::daemon_clear_stop();
+
+	CHECK_EQ(rc.load(), 0);
+	CHECK(read_frame_record(cli, &h, &pix));
+	CHECK_EQ(h.frame_seq, 1u);
+	CHECK((h.flags & US_DISP_FLAG_STALE_RF) == 0u);
+	CHECK_EQ(daemon.stats().frames_calibration, 1u);
+	CHECK_EQ(daemon.stats().frames_stale, 0u);
+
+	close(cli);
+	close(rf_sock);
+}
+
+/*
  * FRAME_SEQ is a 16-bit counter. The wrapped values 0 and 1 are ordinary
  * completions: 0 is the 65536th completed frame (bank 1), and 1 after a
  * previous 0 is the next one, not a second calibration frame. Both must be
@@ -3262,12 +3363,102 @@ void test_bad_control_never_half_commits(void)
 	CHECK_EQ(bf.log_ref_, 0u);
 	CHECK_EQ(mailbox(shared)->seq, 0u);	/* no ROI write */
 
+	/* An invalid ROI is rejected before the first hardware ioctl: the
+	 * ACK says ROI_INVALID and n_pw/gain/log never move. */
+	c = make_control(3, 1);
+	c.roi_ant1 = c.roi_post0;	/* overlapping wall windows */
+	memset(&ack, 0, sizeof(ack));
+	CHECK(daemon.apply_control(c, &ack));
+	CHECK((ack.flags & US_DISP_ACK_ROI_INVALID) != 0u);
+	CHECK_EQ(bf.n_pw_, 0u);
+	CHECK_EQ(bf.n_angles_, 0u);
+	CHECK_EQ(bf.gain_, 0u);
+	CHECK_EQ(bf.log_ref_, 0u);
+	CHECK_EQ(mailbox(shared)->seq, 0u);
+
 	/* A datagram that is not a SET is refused before anything happens. */
 	c = make_control(2, 1);
 	c.type = US_DISP_CTRL_ACK;
 	CHECK(!daemon.apply_control(c, &ack));
 	CHECK_EQ(bf.n_pw_, 0u);
 	CHECK_EQ(mailbox(shared)->seq, 0u);
+}
+
+/*
+ * A failure late in the ioctl sequence must put the earlier writes back, and
+ * a rejected SET must echo the ROI that is actually active. Otherwise the
+ * fabric keeps n_pw/gain/log from a command the daemon reports as failed, and
+ * a viewer that resends after BAD_FIELD overwrites its own good geometry.
+ */
+void test_control_rollback_and_active_roi_echo(void)
+{
+	MockBeamformer bf;
+	us::UdpRfReceiver rx;
+	us::SharedTelemetry shm;
+	us::FrameLink link;
+	std::vector<uint8_t> shared(US_CORE1_SHARED_SIZE, 0);
+	us::Daemon::Config cfg = one_frame_cfg();
+	struct us_disp_ctrl c;
+	struct us_disp_ctrl ack;
+	std::string e;
+
+	printf("== control failure rolls back and echoes active ROI\n");
+
+	shm.attach(shared.data(), shared.size());
+	us::daemon_clear_stop();
+	us::Daemon daemon(cfg, bf, rx, shm, link);
+
+	c = make_control(1, 3);
+	c.gain_shift = 5;
+	c.log_ref_peak = 222;
+	for (uint32_t i = 0; i < 3; ++i)
+		c.theta_q21[i] = static_cast<int32_t>(100 * (i + 1));
+	CHECK(daemon.apply_control(c, &ack));
+	CHECK((ack.flags & US_DISP_ACK_OK) != 0u);
+	CHECK_EQ(bf.n_pw_, 3u);
+	CHECK_EQ(bf.gain_, 5u);
+	CHECK_EQ(bf.log_ref_, 222u);
+	CHECK_EQ(bf.angles_[0], 100);
+	CHECK_EQ(mailbox(shared)->seq, 1u);
+
+	/* SET_ANGLES fails after SET_NPW/GAIN/LOG_REF landed. */
+	bf.fail_next_angles(true);
+	c = make_control(2, 1);
+	c.gain_shift = 9;
+	c.log_ref_peak = 99;
+	c.theta_q21[0] = -500;
+	memset(&ack, 0, sizeof(ack));
+	CHECK(daemon.apply_control(c, &ack));
+	CHECK((ack.flags & US_DISP_ACK_BAD_FIELD) != 0u);
+	CHECK_EQ(bf.n_pw_, 3u);		/* rolled back */
+	CHECK_EQ(bf.n_angles_, 3u);
+	CHECK_EQ(bf.gain_, 5u);
+	CHECK_EQ(bf.log_ref_, 222u);
+	CHECK_EQ(bf.angles_[0], 100);
+	CHECK_EQ(mailbox(shared)->seq, 1u);	/* no second ROI write */
+
+	/* A rejected field still reports the geometry the tracker runs. */
+	c = make_control(3, 1);
+	c.gain_shift = 99;		/* BAD_FIELD */
+	c.roi_x0 = 100;
+	c.roi_x1 = 130;
+	c.roi_z0 = 120;
+	c.roi_z1 = 300;
+	c.roi_ant0 = 120;
+	c.roi_ant1 = 180;
+	c.roi_post0 = 220;
+	c.roi_post1 = 300;
+	c.roi_min_span = 8;
+	c.roi_max_span = 180;
+	memset(&ack, 0, sizeof(ack));
+	CHECK(daemon.apply_control(c, &ack));
+	CHECK((ack.flags & US_DISP_ACK_BAD_FIELD) != 0u);
+	CHECK_EQ(ack.n_pw, 3u);
+	CHECK_EQ(ack.gain_shift, 5u);	/* active, not the packet's 99 */
+	CHECK_EQ(ack.roi_x0, 112u);	/* active, not the packet's 100 */
+	CHECK_EQ(ack.roi_x1, 143u);
+	CHECK_EQ(ack.roi_z0, 96u);
+	CHECK_EQ(ack.roi_z1, 384u);
 }
 
 /*
@@ -3377,10 +3568,12 @@ int main(void)
 	test_export_worker_drops_instead_of_blocking();
 	test_startup_drain_discards_prestart_rf();
 	test_frame_seq_wrap_publishes_zero_and_one();
+	test_frame_seq_wrap_at_startup_exports_one();
 	test_skipped_start_arm_keeps_the_credit();
 	test_sender_frame_seq_wrap_is_not_a_restart();
 	test_exported_n_pw_is_the_armed_value();
 	test_bad_control_never_half_commits();
+	test_control_rollback_and_active_roi_echo();
 	test_udp_control_learning_requires_a_valid_set();
 
 	if (failures != 0) {

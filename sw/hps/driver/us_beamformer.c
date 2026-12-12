@@ -27,6 +27,7 @@
  * Register map: sw/include/us_csr_map.h (shared with Core 1 and user space).
  * UAPI: sw/include/us_beamformer_uapi.h.
  */
+#include <linux/bitops.h>
 #include <linux/cdev.h>
 #include <linux/fs.h>
 #include <linux/interrupt.h>
@@ -120,6 +121,8 @@ struct us_bf {
 	bool started;
 	bool stopping;		/* STOP in progress: do not re-arm on FRAME_DONE */
 	bool have_frame;	/* at least one completion since open: poll EPOLLIN */
+	bool log_ref_override;	/* SET_LOG_REF named an explicit reference */
+	unsigned long open_flag;	/* one daemon per fabric instance */
 	u32 n_pw;
 	u32 drops;
 
@@ -157,6 +160,28 @@ static inline u32 us_bf_rd(struct us_bf *bf, u32 off)
 static inline void us_bf_wr(struct us_bf *bf, u32 off, u32 val)
 {
 	writel(val, bf->csr + off);
+}
+
+/* n_pw is latched by the IRQ handler (angle_mask/n_pw of the cached frame),
+ * so every other reader and writer takes the same spinlock. */
+static u32 us_bf_get_n_pw(struct us_bf *bf)
+{
+	unsigned long flags;
+	u32 v;
+
+	spin_lock_irqsave(&bf->lock, flags);
+	v = bf->n_pw;
+	spin_unlock_irqrestore(&bf->lock, flags);
+	return v;
+}
+
+static void us_bf_set_n_pw(struct us_bf *bf, u32 v)
+{
+	unsigned long flags;
+
+	spin_lock_irqsave(&bf->lock, flags);
+	bf->n_pw = v;
+	spin_unlock_irqrestore(&bf->lock, flags);
 }
 
 /*
@@ -223,8 +248,12 @@ static void us_bf_arm_frame(struct us_bf *bf)
 	 * previous value; latch its peak for the next one. PIXEL_POOL stays 192 KiB
 	 * uint8 and there is no second DDR3 pass (ADR-0003 amendment). Both peak
 	 * registers are 18-bit raw envelope magnitudes, so a zero peak means the
-	 * frame produced no envelope and must not overwrite a good reference. */
-	if (auto_peak) {
+	 * frame produced no envelope and must not overwrite a good reference.
+	 *
+	 * SET_LOG_REF writes 0 to hand the reference back to this loop and a
+	 * non-zero value to name an explicit reference; without the override
+	 * flag every ARM would replace the calibration the daemon just chose. */
+	if (auto_peak && !bf->log_ref_override) {
 		u32 peak = us_bf_rd(bf, US_CSR_FRAME_PEAK_ENV) & US_PEAK_ENV_MASK;
 
 		if (peak != 0u)
@@ -261,6 +290,26 @@ static int us_bf_wait_idle(struct us_bf *bf)
 	if (rc == 0)
 		return -ETIMEDOUT;
 	return 0;
+}
+
+/*
+ * WAIT_FRAME must compare against the *cached* descriptor, not the CSR.
+ * FRAME_SEQ is free-running and can move between the wait condition and the
+ * snapshot, which loses a frame the caller was told about; worse, the raw CSR
+ * read is not synchronized with STOP, so a stopped device can leave the
+ * waiter asleep for a full timeout. Reading bf->frame.frame_seq and
+ * bf->stopping under bf->lock makes the condition and the snapshot one
+ * monotonic sequence, and STOP wakes the queue to end the wait early.
+ */
+static bool us_bf_frame_moved(struct us_bf *bf, u32 seq)
+{
+	unsigned long flags;
+	bool moved;
+
+	spin_lock_irqsave(&bf->lock, flags);
+	moved = bf->frame.frame_seq != seq || bf->stopping;
+	spin_unlock_irqrestore(&bf->lock, flags);
+	return moved;
 }
 
 /* ------------------------------------------------------------------------- */
@@ -533,7 +582,7 @@ static int us_bf_program_angles(struct us_bf *bf, const struct us_angle *angles,
 		us_bf_wr(bf, US_CSR_ANGLE_SIN(i), (u32)sin_q21);
 	}
 
-	bf->n_pw = n_pw;
+	us_bf_set_n_pw(bf, n_pw);
 	us_bf_wr(bf, US_CSR_N_PW, n_pw);
 	return 0;
 }
@@ -557,7 +606,7 @@ static long us_bf_ioctl(struct file *filp, unsigned int cmd, unsigned long arg)
 		info.depth = us_bf_rd(bf, US_CSR_DEPTH);
 		info.elements = us_bf_rd(bf, US_CSR_ELEMENTS);
 		info.samples = us_bf_rd(bf, US_CSR_SAMPLES);
-		info.n_pw = bf->n_pw;
+		info.n_pw = us_bf_get_n_pw(bf);
 		info.log_mode = us_bf_rd(bf, US_CSR_LOG_MODE);
 		info.gain_shift = us_bf_rd(bf, US_CSR_GAIN_SHIFT);
 		info.mmap_window = US_MMAP_WINDOW_SIZE;
@@ -605,7 +654,7 @@ static long us_bf_ioctl(struct file *filp, unsigned int cmd, unsigned long arg)
 		if (val != 1u && val != 3u && val != 5u)
 			return -EINVAL;
 		mutex_lock(&bf->ioctl_lock);
-		bf->n_pw = val;
+		us_bf_set_n_pw(bf, val);
 		us_bf_wr(bf, US_CSR_N_PW, val);
 		mutex_unlock(&bf->ioctl_lock);
 		break;
@@ -617,7 +666,8 @@ static long us_bf_ioctl(struct file *filp, unsigned int cmd, unsigned long arg)
 		if (copy_from_user(angles, uarg, sizeof(angles)))
 			return -EFAULT;
 		mutex_lock(&bf->ioctl_lock);
-		n_pw = bf->n_pw ? bf->n_pw : 1u;
+		n_pw = us_bf_get_n_pw(bf);
+		n_pw = n_pw ? n_pw : 1u;
 		ret = us_bf_program_angles(bf, angles, n_pw);
 		mutex_unlock(&bf->ioctl_lock);
 		break;
@@ -664,7 +714,7 @@ static long us_bf_ioctl(struct file *filp, unsigned int cmd, unsigned long arg)
 			return -EFAULT;
 
 		ret = wait_event_interruptible_timeout(
-			bf->wait, us_bf_rd(bf, US_CSR_FRAME_SEQ) != want.frame_seq,
+			bf->wait, us_bf_frame_moved(bf, want.frame_seq),
 			msecs_to_jiffies(1000));
 		if (ret == 0)
 			return -ETIMEDOUT;
@@ -694,20 +744,30 @@ static long us_bf_ioctl(struct file *filp, unsigned int cmd, unsigned long arg)
 		mutex_unlock(&bf->ioctl_lock);
 		break;
 
-	case US_IOCTL_SET_LOG_REF:
+	case US_IOCTL_SET_LOG_REF: {
+		unsigned long flags;
+
 		/* Explicit 1-frame-lagged log reference: the raw 18-bit envelope
 		 * peak of the previous frame (`FRAME_PEAK_ENV`). The fabric keeps
 		 * 18 bits, so a wider value is rejected instead of silently
 		 * truncated - a truncated reference is a wrong 0 dB point on
-		 * every pixel with no diagnostic. 0 = nothing latched yet. */
+		 * every pixel with no diagnostic.
+		 *
+		 * 0 is not "nothing latched yet": it hands the reference back
+		 * to the automatic FRAME_PEAK_ENV track. Any non-zero value is
+		 * an explicit override that every later ARM must preserve. */
 		if (copy_from_user(&val, uarg, sizeof(val)))
 			return -EFAULT;
 		if (val > US_PEAK_ENV_MASK)
 			return -EINVAL;
 		mutex_lock(&bf->ioctl_lock);
+		spin_lock_irqsave(&bf->lock, flags);
+		bf->log_ref_override = (val != 0u);
+		spin_unlock_irqrestore(&bf->lock, flags);
 		us_bf_wr(bf, US_CSR_LOG_REF_PEAK, val);
 		mutex_unlock(&bf->ioctl_lock);
 		break;
+	}
 
 	case US_IOCTL_ARM: {
 		/*
@@ -904,6 +964,10 @@ static long us_bf_ioctl(struct file *filp, unsigned int cmd, unsigned long arg)
 			us_bf_wr(bf, US_CSR_CONTROL, 0u);
 			spin_unlock_irqrestore(&bf->lock, flags);
 
+			/* End a US_IOCTL_WAIT_FRAME promptly: `stopping` is part
+			 * of its condition, but only this wake makes it run. */
+			wake_up_interruptible(&bf->wait);
+
 			/* Let the frame already in flight finish before the
 			 * ioctl returns. The next START then sees IDLE and its
 			 * pulse is not lost. */
@@ -934,7 +998,15 @@ static int us_bf_open(struct inode *inode, struct file *filp)
 {
 	/* container_of() on the inode gives us this instance's cdev, and the
 	 * cdev lives inside struct us_bf. */
-	filp->private_data = container_of(inode->i_cdev, struct us_bf, cdev);
+	struct us_bf *bf = container_of(inode->i_cdev, struct us_bf, cdev);
+
+	/* One owner for the frame engine. Two openers would each negotiate
+	 * their own ARM/STOP cadence against the same bank pair, and the
+	 * second one's release would silently stop the first one's stream. */
+	if (test_and_set_bit(0, &bf->open_flag))
+		return -EBUSY;
+
+	filp->private_data = bf;
 	return 0;
 }
 
@@ -961,9 +1033,22 @@ static int us_bf_release(struct inode *inode, struct file *filp)
 	/* Back to the module's configured cadence for the next open; an ARM
 	 * negotiated by the closing daemon must not persist. */
 	bf->arm_on_demand = arm_gate;
+	bf->log_ref_override = false;
 	us_bf_wr(bf, US_CSR_CONTROL, 0u);
 	spin_unlock_irqrestore(&bf->lock, flags);
+	wake_up_interruptible(&bf->wait);
+
+	/* Let the in-flight frame drain before the next open can pulse
+	 * START: the sequencer only samples `start` in IDLE, so returning
+	 * while a frame is still running loses that pulse and wedges the
+	 * device until the next STOP. */
+	(void)us_bf_wait_idle(bf);
+	spin_lock_irqsave(&bf->lock, flags);
+	bf->stopping = false;
+	spin_unlock_irqrestore(&bf->lock, flags);
 	mutex_unlock(&bf->ioctl_lock);
+
+	clear_bit(0, &bf->open_flag);
 	return 0;
 }
 
@@ -1017,7 +1102,7 @@ static ssize_t n_pw_show(struct device *dev, struct device_attribute *attr,
 	struct us_bf *bf = dev_get_drvdata(dev);
 
 	(void)attr;
-	return sysfs_emit(buf, "%u\n", bf->n_pw);
+	return sysfs_emit(buf, "%u\n", us_bf_get_n_pw(bf));
 }
 
 static ssize_t n_pw_store(struct device *dev, struct device_attribute *attr,
@@ -1035,7 +1120,7 @@ static ssize_t n_pw_store(struct device *dev, struct device_attribute *attr,
 		return -EINVAL;
 
 	mutex_lock(&bf->ioctl_lock);
-	bf->n_pw = val;
+	us_bf_set_n_pw(bf, val);
 	us_bf_wr(bf, US_CSR_N_PW, val);
 	mutex_unlock(&bf->ioctl_lock);
 

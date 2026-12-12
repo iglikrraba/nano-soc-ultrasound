@@ -33,6 +33,7 @@
  * available, frames still stream and the header says telemetry is invalid.
  */
 #include "us_daemon.hpp"
+#include "us_roi_validate.h"
 
 #include "us_angle_q21.h"	/* Q2.21 steering bounds, one definition */
 
@@ -86,24 +87,29 @@ bool set_sock_timeouts(int fd, int send_s, int recv_ms)
 	return true;
 }
 
+void roi_shape_from_ctrl(const struct us_disp_ctrl &c,
+			 struct us_roi_shape *roi)
+{
+	roi->x0 = c.roi_x0;
+	roi->x1 = c.roi_x1;
+	roi->z0 = c.roi_z0;
+	roi->z1 = c.roi_z1;
+	roi->ant0 = c.roi_ant0;
+	roi->ant1 = c.roi_ant1;
+	roi->post0 = c.roi_post0;
+	roi->post1 = c.roi_post1;
+	roi->min_span = c.roi_min_span;
+	roi->max_span = c.roi_max_span;
+	roi->xstep = c.roi_xstep;
+	roi->smooth = c.roi_smooth;
+}
+
 bool valid_roi_shape(const struct us_disp_ctrl &c)
 {
-	if (c.roi_x0 > c.roi_x1 || c.roi_x1 >= US_DISP_WIDTH)
-		return false;
-	if (c.roi_z0 > c.roi_z1 || c.roi_z1 >= US_DISP_HEIGHT)
-		return false;
-	if (c.roi_xstep == 0 || c.roi_xstep > 16)
-		return false;
-	if (c.roi_smooth == 0 || c.roi_smooth > 15 ||
-	    (c.roi_smooth & 1u) == 0u)
-		return false;
-	if (c.roi_ant0 > c.roi_ant1 || c.roi_post0 > c.roi_post1)
-		return false;
-	if (c.roi_ant1 >= c.roi_post0)
-		return false;
-	if (c.roi_min_span == 0 || c.roi_min_span > c.roi_max_span)
-		return false;
-	return true;
+	struct us_roi_shape roi;
+
+	roi_shape_from_ctrl(c, &roi);
+	return us_roi_validate(&roi, nullptr, nullptr) == US_ROI_OK;
 }
 
 }  // namespace
@@ -670,6 +676,7 @@ void FrameLink::close_client()
 			::close(fd);
 	}
 	ctrl_len_ = 0;
+	peer_closed_ = false;
 }
 
 void FrameLink::close()
@@ -928,7 +935,16 @@ int FrameLink::recv_ctrl(struct us_disp_ctrl *out, std::string *err)
 			return -1;
 		}
 		if (n == 0) {
-			close_client();
+			/* Do not close the client here: that path takes the
+			 * TCP write lock, and the export worker may be inside a
+			 * send with a 2 s timeout - the loop thread must never
+			 * block on the writer. Half-close the socket so a
+			 * blocked send returns immediately, flag the EOF, and
+			 * let run_once() do the actual close under the lock. */
+			int fd = client_fd_.load();
+
+			if (fd >= 0)
+				(void)::shutdown(fd, SHUT_RDWR);
 			peer_closed_ = true;
 			return 0;
 		}
@@ -1186,6 +1202,13 @@ bool Daemon::arm_at_start()
 		return true;		/* legacy path, retried per ingest */
 	}
 
+	/* The frame START armed completes at FRAME_SEQ + 1, modulo the
+	 * 16-bit counter: at 65535 that is 0, which is a completed frame,
+	 * not "nothing yet". Remember the expected value so the first
+	 * completion can be recognised as the calibration frame even then. */
+	start_completion_seq_ = (fi.frame_seq + 1u) & 0xffffu;
+	have_start_completion_ = true;
+
 	/* A stream restart is dropping completions until the frame this START
 	 * armed is done. FRAME_SEQ is a completed-frame count, so that frame
 	 * completes at FRAME_SEQ + 1; a completion still pending from before
@@ -1417,7 +1440,9 @@ bool Daemon::apply_control(const struct us_disp_ctrl &in,
 	 * leave a half-applied display configuration. The steering table is
 	 * part of that contract - the driver rejects |theta| > 21 deg with
 	 * -ERANGE, so checking it here means a bad packet never reaches the
-	 * first SET_NPW and cannot change n_pw without its angles. */
+	 * first SET_NPW and cannot change n_pw without its angles. The ROI
+	 * uses the same shared rule as Core 1: an invalid geometry returns
+	 * US_DISP_ACK_ROI_INVALID synchronously and changes nothing. */
 	if ((in.n_pw != 1 && in.n_pw != 3 && in.n_pw != 5) ||
 	    in.gain_shift > 31 || in.debug_x2 > 1 ||
 	    in.log_ref_peak > US_PEAK_ENV_MASK)
@@ -1428,17 +1453,29 @@ bool Daemon::apply_control(const struct us_disp_ctrl &in,
 			    in.theta_q21[i] < -US_TX_THETA_Q21_MAX)
 				flags |= US_DISP_ACK_BAD_FIELD;
 
+	if (!valid_roi_shape(in))
+		flags |= US_DISP_ACK_ROI_INVALID;
+
 	if (flags == US_DISP_ACK_OK) {
 		/* Stage the whole command and commit only if every ioctl
-		 * succeeded. An overwritten cache after a failed SET_NPW would
-		 * make the daemon believe n_pw = 3 while the fabric still runs
-		 * one angle, and the frame header would then advertise a
-		 * compounding depth that is not in the image. */
+		 * succeeded. A partial failure is rolled back to the cached
+		 * active state, so the fabric and the daemon's idea of it
+		 * cannot diverge: an overwritten cache after a failed SET_NPW
+		 * would make the daemon believe n_pw = 3 while the fabric
+		 * still runs one angle. */
 		struct us_angle staged[US_ANGLES_MAX];
+		struct us_angle previous[US_ANGLES_MAX];
+		uint32_t old_n_pw = n_pw_;
+		uint32_t old_n_angles = n_angles_;
+		uint32_t old_gain = gain_shift_;
+		uint32_t old_debug = debug_x2_;
+		uint32_t old_ref = log_ref_peak_;
 		bool ok = true;
 
-		for (uint32_t i = 0; i < US_ANGLES_MAX; ++i)
+		for (uint32_t i = 0; i < US_ANGLES_MAX; ++i) {
 			staged[i] = angles_[i];
+			previous[i] = angles_[i];
+		}
 		for (uint32_t i = 0; i < in.n_pw; ++i)
 			staged[i].theta_q21 = in.theta_q21[i];
 
@@ -1464,6 +1501,19 @@ bool Daemon::apply_control(const struct us_disp_ctrl &in,
 			log_ref_peak_ = in.log_ref_peak;
 			ctrl_seq_ = in.seq;
 		} else {
+			std::string re;
+
+			/* Best effort: put back exactly what was active before
+			 * the first write. n_pw = 0 means no SET has been
+			 * accepted yet, so there is nothing to restore there. */
+			if (old_n_pw != 0)
+				(void)bf_.set_n_pw(old_n_pw, &re);
+			(void)bf_.set_gain(old_gain, &re);
+			(void)bf_.set_log_mode(old_debug, &re);
+			(void)bf_.set_log_ref(old_ref, &re);
+			if (old_n_angles != 0)
+				(void)bf_.set_angles(previous, old_n_angles,
+						     &re);
 			flags |= US_DISP_ACK_BAD_FIELD;
 		}
 	}
@@ -1472,10 +1522,7 @@ bool Daemon::apply_control(const struct us_disp_ctrl &in,
 	 * Core 1 owns the tracker and the 4 KiB block is already reserved.
 	 * Only an accepted SET may write it: a packet rejected above must not
 	 * half-commit the tracker configuration either. */
-	if (flags != US_DISP_ACK_OK) {
-		if (!valid_roi_shape(in))
-			flags |= US_DISP_ACK_ROI_INVALID;
-	} else if (valid_roi_shape(in)) {
+	if (flags == US_DISP_ACK_OK) {
 		if (shm_.attached()) {
 			uint32_t seq = 0;
 
@@ -1493,8 +1540,10 @@ bool Daemon::apply_control(const struct us_disp_ctrl &in,
 		} else {
 			flags |= US_DISP_ACK_NO_SHARED;
 		}
-	} else {
-		flags |= US_DISP_ACK_ROI_INVALID;
+		if (flags == US_DISP_ACK_OK) {
+			have_active_roi_ = true;
+			active_roi_ = in;
+		}
 	}
 
 	out.flags = static_cast<uint16_t>(flags);
@@ -1504,19 +1553,31 @@ bool Daemon::apply_control(const struct us_disp_ctrl &in,
 	out.gain_shift = static_cast<uint8_t>(gain_shift_);
 	out.debug_x2 = static_cast<uint8_t>(debug_x2_);
 	out.log_ref_peak = log_ref_peak_;
-	out.roi_x0 = in.roi_x0;
-	out.roi_x1 = in.roi_x1;
-	out.roi_z0 = in.roi_z0;
-	out.roi_z1 = in.roi_z1;
-	out.roi_ant0 = in.roi_ant0;
-	out.roi_ant1 = in.roi_ant1;
-	out.roi_post0 = in.roi_post0;
-	out.roi_post1 = in.roi_post1;
-	out.roi_min_span = in.roi_min_span;
-	out.roi_max_span = in.roi_max_span;
-	out.roi_min_contrast_q8 = in.roi_min_contrast_q8;
-	out.roi_xstep = in.roi_xstep;
-	out.roi_smooth = in.roi_smooth;
+
+	/* On a rejected SET echo the geometry the tracker is actually using,
+	 * not the bad packet. Control fields already come from the caches. */
+	{
+		const struct us_disp_ctrl *state = &in;
+
+		if ((flags & (US_DISP_ACK_BAD_FIELD |
+			      US_DISP_ACK_ROI_INVALID)) != 0 &&
+		    have_active_roi_)
+			state = &active_roi_;
+
+		out.roi_x0 = state->roi_x0;
+		out.roi_x1 = state->roi_x1;
+		out.roi_z0 = state->roi_z0;
+		out.roi_z1 = state->roi_z1;
+		out.roi_ant0 = state->roi_ant0;
+		out.roi_ant1 = state->roi_ant1;
+		out.roi_post0 = state->roi_post0;
+		out.roi_post1 = state->roi_post1;
+		out.roi_min_span = state->roi_min_span;
+		out.roi_max_span = state->roi_max_span;
+		out.roi_min_contrast_q8 = state->roi_min_contrast_q8;
+		out.roi_xstep = state->roi_xstep;
+		out.roi_smooth = state->roi_smooth;
+	}
 	for (uint32_t i = 0; i < US_ANGLES_MAX; ++i)
 		out.theta_q21[i] = angles_[i].theta_q21;
 
@@ -1613,16 +1674,20 @@ void Daemon::export_worker()
 			});
 			if (exp_stop_)
 				return;
-			if (exp_staged_) {
+			/* ACKs first: they are 80-byte writes and acknowledge a
+			 * control SET the viewer is waiting on. Draining them
+			 * behind a 192 KiB frame stalls the client's state
+			 * machine for a whole record. */
+			if (!exp_acks_.empty()) {
+				ack = exp_acks_.front();
+				exp_acks_.pop_front();
+				have_ack = true;
+			} else if (exp_staged_) {
 				hdr = exp_hdr_;
 				idx = exp_staged_idx_;
 				exp_send_idx_ = idx;
 				exp_staged_ = false;
 				have_frame = true;
-			} else if (!exp_acks_.empty()) {
-				ack = exp_acks_.front();
-				exp_acks_.pop_front();
-				have_ack = true;
 			}
 		}
 
@@ -1920,8 +1985,14 @@ int Daemon::run_once(int timeout_ms)
 				stats_.control_rx++;
 				(void)handle_control(c);
 			}
-			if (link_.peer_closed())
+			if (link_.peer_closed()) {
 				log("TCP viewer disconnected\n");
+				/* recv_ctrl() only shut the socket down; close it
+				 * now so the next poll watches listen_fd_ and a
+				 * new viewer can reconnect without waiting out
+				 * the old writer's timeout. */
+				link_.close_client();
+			}
 		}
 	}
 
@@ -2039,7 +2110,10 @@ int Daemon::run_once(int timeout_ms)
 
 				if (!seen_calibration_since_start_) {
 					calibration =
-						frame_is_calibration(fi.frame_seq);
+						frame_is_calibration(fi.frame_seq) ||
+						(have_start_completion_ &&
+						 start_completion_seq_ == 0u &&
+						 fi.frame_seq == 0u);
 					seen_calibration_since_start_ = true;
 				}
 				if (calibration) {
@@ -2086,6 +2160,8 @@ int Daemon::run()
 		arms_outstanding_ = 1;
 		reset_armed_npw(n_pw_);
 		seen_calibration_since_start_ = false;
+		have_start_completion_ = false;
+		start_completion_seq_ = 0;
 		/* ADR-0004: arm the same frame again to switch the driver to
 		 * armed-on-demand before the calibration frame can complete.
 		 * From here the cadence is the ingest's: one compounded frame

@@ -133,7 +133,9 @@ struct us_arm {
 #define US_IOCTL_START          _IO(US_IOC_MAGIC, 10)
 #define US_IOCTL_STOP           _IO(US_IOC_MAGIC, 11)
 #define US_IOCTL_SET_DROPS      _IOW(US_IOC_MAGIC, 12, uint32_t)
-#define US_IOCTL_SET_LOG_REF    _IOW(US_IOC_MAGIC, 13, uint32_t)  /* 0 = in-frame */
+/* 0 = hand the reference back to the automatic FRAME_PEAK_ENV track;
+ * non-zero is an explicit override that every ARM preserves. */
+#define US_IOCTL_SET_LOG_REF    _IOW(US_IOC_MAGIC, 13, uint32_t)
 #define US_IOCTL_ARM            _IOW(US_IOC_MAGIC, 14, struct us_arm)
 #define US_IOCTL_LAST           US_IOCTL_ARM
 

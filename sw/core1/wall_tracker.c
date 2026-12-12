@@ -33,6 +33,7 @@
  * fails on any VFP/NEON instruction.
  */
 #include "wall_tracker.h"
+#include "us_roi_validate.h"
 
 /* ------------------------------------------------------------------------- */
 /* Small helpers                                                             */
@@ -255,87 +256,67 @@ void wall_tracker_carotid_defaults(wall_roi_t *roi)
  * the first WT_ERR_*, and reports the word count and the number of distinct
  * 32-byte lines the strip spans.
  */
+static void wt_roi_shape(const wall_roi_t *roi, struct us_roi_shape *shape)
+{
+	shape->x0 = roi->x0;
+	shape->x1 = roi->x1;
+	shape->z0 = roi->z0;
+	shape->z1 = roi->z1;
+	shape->ant0 = roi->ant0;
+	shape->ant1 = roi->ant1;
+	shape->post0 = roi->post0;
+	shape->post1 = roi->post1;
+	shape->min_span = roi->min_span;
+	shape->max_span = roi->max_span;
+	shape->xstep = roi->xstep;
+	shape->smooth = roi->smooth;
+}
+
 static int wt_validate_roi(const wall_roi_t *roi, uint32_t *cost_out,
 			   uint32_t *nload_out)
 {
+	struct us_roi_shape shape;
 	uint32_t cost;
-	uint32_t cols;
-	uint32_t xl;
-	uint32_t xi;
-	uint32_t n = 0u;
-	uint32_t last_line = 0xFFFFFFFFu;
+	uint32_t nload;
+	int rc;
 
 	if (roi == 0)
 		return WT_ERR_BAD_MAGIC;
 
-	if (roi->x1 >= WT_FRAME_STRIDE || roi->x0 > roi->x1)
+	/* Core 0 validates the same geometry before it writes the mailbox;
+	 * one implementation means the ACK and Core 1 cannot disagree. */
+	wt_roi_shape(roi, &shape);
+	rc = us_roi_validate(&shape, &cost, &nload);
+	switch (rc) {
+	case US_ROI_OK:
+		break;
+	case US_ROI_ERR_BOUNDS:
 		return WT_ERR_BOUNDS;
-	if (roi->z1 >= WT_FRAME_DEPTH || roi->z0 > roi->z1)
-		return WT_ERR_BOUNDS;
-	if (roi->xstep == 0u || roi->xstep > 16u)
-		return WT_ERR_BOUNDS;
-
-	if ((roi->smooth & 1u) == 0u || roi->smooth > 15u)
+	case US_ROI_ERR_WINDOW:
+		return WT_ERR_WINDOW;
+	case US_ROI_ERR_SPAN:
+		return WT_ERR_SPAN;
+	case US_ROI_ERR_SMOOTH:
 		return WT_ERR_SMOOTH;
-
-	if (roi->ant0 < roi->z0 || roi->ant1 > roi->z1 ||
-	    roi->ant0 > roi->ant1)
-		return WT_ERR_WINDOW;
-	if (roi->post0 < roi->z0 || roi->post1 > roi->z1 ||
-	    roi->post0 > roi->post1)
-		return WT_ERR_WINDOW;
-	/* Anterior and posterior must be distinct, ordered windows: the whole
-	 * point is that one peak cannot satisfy both. */
-	if (roi->ant1 >= roi->post0)
-		return WT_ERR_WINDOW;
-
-	if (roi->min_span == 0u || roi->min_span > roi->max_span)
-		return WT_ERR_SPAN;
-	if (roi->max_span > (uint16_t)(roi->z1 - roi->z0))
-		return WT_ERR_SPAN;
-
-	cost = wall_tracker_scan_cost(roi);
-	if (cost == 0u || cost > WT_MAX_READS)
+	default:
 		return WT_ERR_TOO_LARGE;
-
-	/* Column map limits: the window and the line reader are fixed-size. */
-	cols = wt_cols(roi);
-	if (cols == 0u || cols > WT_MAX_COLS)
-		return WT_ERR_TOO_LARGE;
-
-	xl = (uint32_t)roi->x0 & ~7u;
-	for (xi = 0u; xi < cols; xi++) {
-		uint32_t line = ((uint32_t)roi->x0 + xi * roi->xstep - xl) >> 3;
-
-		if (line != last_line) {
-			n++;
-			last_line = line;
-		}
 	}
-	if (n == 0u || n > WT_MAX_LINES)
-		return WT_ERR_TOO_LARGE;
 
 	if (cost_out != 0)
 		*cost_out = cost;
 	if (nload_out != 0)
-		*nload_out = n;
+		*nload_out = nload;
 	return WT_OK;
 }
 
 uint32_t wall_tracker_scan_cost(const wall_roi_t *roi)
 {
-	uint32_t cols;
-	uint32_t rows;
+	struct us_roi_shape shape;
 
-	if (roi == 0 || roi->xstep == 0u || roi->x1 < roi->x0 ||
-	    roi->z1 < roi->z0)
+	if (roi == 0)
 		return 0u;
-
-	cols = (uint32_t)(roi->x1 - roi->x0) / roi->xstep + 1u;
-	rows = (uint32_t)(roi->z1 - roi->z0) + 1u;
-	/* +4: the 5-sample RMS window reads two rows before z0 and two after
-	 * z1, so the cost is rows + 4 per column, not rows. */
-	return cols * (rows + 4u);
+	wt_roi_shape(roi, &shape);
+	return us_roi_scan_cost(&shape);
 }
 
 uint32_t wall_tracker_scan_loads(const wall_tracker_t *wt,

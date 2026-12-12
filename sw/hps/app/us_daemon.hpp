@@ -411,7 +411,14 @@ private:
 	 * only the first frame of a run uses the raw test. */
 	bool frame_seq_acceptable(uint32_t frame_seq) const
 	{
-		return frame_seq_valid(frame_seq) || have_last_seq_;
+		/* 0 is "nothing completed" only before the first completion of
+		 * this run. It is also the 65536th completion, which is exactly
+		 * what START arms when FRAME_SEQ was 65535; accepting the
+		 * expected post-START sequence keeps that frame (and the ARM
+		 * credit it consumes) from being dropped. */
+		return frame_seq_valid(frame_seq) || have_last_seq_ ||
+		       (have_start_completion_ &&
+			start_completion_seq_ == 0u && frame_seq == 0u);
 	}
 
 	/* STOP/START for a sender restart, serviced on the loop thread at the
@@ -478,6 +485,13 @@ private:
 	 * can only be the 16-bit wrap, never a calibration frame. */
 	bool seen_calibration_since_start_ = false;
 
+	/* FRAME_SEQ value of the frame START armed (FRAME_SEQ + 1 at the time
+	 * of the idempotent ARM retry), modulo 16 bits. The first completion
+	 * of a run is the calibration frame even when that value is 0 after a
+	 * 65535 -> 0 wrap. */
+	bool have_start_completion_ = false;
+	uint32_t start_completion_seq_ = 0;
+
 	/* n_pw that was live when each outstanding ARM was accepted, oldest
 	 * first. A control SET during a frame changes n_pw_, not the
 	 * compounding the fabric actually ran, so the header must carry the
@@ -519,6 +533,12 @@ private:
 	/* RF completeness at the previous export, for the stale-DDR gate. */
 	uint64_t rf_complete_at_export_ = 0;
 	uint64_t stale_logs_ = 0;
+
+	/* Last ROI the tracker accepted. A rejected SET must echo the active
+	 * geometry, not the bad packet, so a viewer can resync its controls
+	 * without a second round trip. */
+	bool have_active_roi_ = false;
+	struct us_disp_ctrl active_roi_ {};
 
 	/* ADR-0004: accepted ARMs whose fabric completion has not arrived yet.
 	 * One ARM buys exactly one fabric frame, so the count is the honest

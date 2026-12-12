@@ -167,7 +167,8 @@ struct us_disp_ctrl {
 	uint16_t type;              /* SET or ACK                         */
 	uint16_t len;               /* 80                                 */
 	uint16_t flags;             /* US_DISP_ACK_* (ACK only)           */
-	uint32_t log_ref_peak;      /* CSR LOG_REF_PEAK, 0 = in-frame     */
+	uint32_t log_ref_peak;      /* CSR LOG_REF_PEAK: 0 = auto-track
+				     * FRAME_PEAK_ENV, non-zero = explicit */
 	uint16_t seq;               /* host command sequence              */
 	uint8_t n_pw;               /* 1, 3 or 5                          */
 	uint8_t gain_shift;         /* 0..31                              */
