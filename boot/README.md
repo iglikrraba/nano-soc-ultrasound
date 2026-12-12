@@ -394,9 +394,12 @@ ssh root@192.168.10.2 /tmp/us/install_on_board.sh
 `install_on_board.sh` installs the .ko (into `/lib/modules/$(uname -r)/extra`
 and `/boot`), `core1.bin` (`/boot` and `/lib/firmware`), `us_daemon`,
 `core1_loader`, `c1_peek`, the unit, the sysctl and the ifupdown fragment,
-enables the unit, clears the cold-boot marker and restarts it. It is idempotent
-and never touches the SD card layout. `scp`/`ssh` are run by the operator; the
-agent never runs an interactive session.
+enables the unit and restarts the daemon. It **does not** clear
+`/run/us-core1.loaded`: CPU1 is already running Core 1, so a new `core1.bin`
+takes effect at the next reboot, which is when the tmpfs marker disappears and
+the unit's `ExecStartPre` loads it once. It is idempotent and never touches the
+SD card layout. `scp`/`ssh` are run by the operator; the agent never runs an
+interactive session.
 
 If a future environment cannot run user namespaces, `--mode=unshare` is not the
 only path: the same script accepts `MMD_MODE=root` and then needs real root. The

@@ -276,10 +276,14 @@ sysctl -q -p /etc/sysctl.d/99-us-beamformer.conf 2>/dev/null || true
 say "Service"
 systemctl daemon-reload
 systemctl enable us-beamformer.service
-# A fresh install deploys the new Core 1 image: clear the cold-boot marker so
-# the unit re-runs core1_loader once (a single release; see the ExecStartPre
-# comment - releasing twice wedges PPI 29).
-rm -f /run/us-core1.loaded
+# A new core1.bin is applied on the next reboot, never in place. CPU1 is
+# already running Core 1, and core1_loader memsets the OCRAM window and
+# releases the core again: rewriting the image under a live CPU1 resets it in
+# the middle of core1_main and wedges PPI 29 (ADR-0005 A1). The
+# /run/us-core1.loaded marker is deliberately left set, so restarting the
+# service here only restarts the daemon; once /run is cleared by a reboot the
+# unit's ExecStartPre loads the new image exactly once.
+say "Core 1: /boot/core1.bin installed; reboot to load it (CPU1 left running)"
 systemctl restart us-beamformer.service
 systemctl --no-pager --full status us-beamformer.service || true
 
