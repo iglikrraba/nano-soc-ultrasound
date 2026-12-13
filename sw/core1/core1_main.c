@@ -44,11 +44,29 @@
 	((volatile struct us_tracker_control *)(uintptr_t) \
 	 (CORE1_SHARED_BLOCK_ADDR + US_TRACKER_CTRL_OFFSET))
 
-/* The compounded int32 accumulator is not banked: the tracker reads the ROI
- * immediately after FRAME_DONE and the caller measures how long that takes. */
-#define CORE1_ACC_BASE \
+/* The compounded int32 accumulator is banked (ADR-0003 amendment 2026-12-12,
+ * A2).  Frame n compounds into ACC0/ACC1 by n & 1, the fabric derives that
+ * bank from FRAME_SEQ itself, and FRAME_SEQ counts *completed* frames — so the
+ * bank of the frame that just landed is US_BANK_OF_COMPLETED_FRAME(FRAME_SEQ),
+ * the same `(FRAME_SEQ - 1) & 1` a Core 0 consumer uses for PIXEL_POOL.
+ *
+ * The tracker reads the ROI immediately after FRAME_DONE, while the fabric is
+ * already compounding the next frame into the other bank, so it must read the
+ * completed bank or it reads a half-written image.  CORE1_ACC0 is bank 0 and
+ * US_ACC_BANK_OFFSET() is the distance to bank 1 (0x126000 — the banks are not
+ * adjacent, so it is not one bank's size). */
+#define CORE1_ACC0 \
 	((const volatile int32_t *)(uintptr_t) \
 	 (US_POOL_PHYS_BASE + US_POOL_ACC_OFFSET))
+
+static const volatile int32_t *acc_bank_base(uint32_t frame_seq)
+{
+	uintptr_t base = (uintptr_t)CORE1_ACC0 +
+			 (uintptr_t)US_ACC_BANK_OFFSET(
+				 US_BANK_OF_COMPLETED_FRAME(frame_seq));
+
+	return (const volatile int32_t *)base;
+}
 
 #define CORE1_TASK_STACK_WORDS  512u
 #define CORE1_TASK_PRIORITY     (tskIDLE_PRIORITY + 2u)
@@ -373,7 +391,9 @@ static uint32_t ns_per_op(uint64_t ticks, uint32_t ops)
 
 static void acc_read_probe(void)
 {
-	const volatile int32_t *acc = CORE1_ACC_BASE;
+	/* Latency probe only: bank 0 is as good as bank 1 for a line-vs-word
+	 * comparison, and the probe runs outside the frame path. */
+	const volatile int32_t *acc = CORE1_ACC0;
 	volatile uint32_t sink = 0u;
 	uint64_t t0;
 	uint64_t t1;
@@ -475,7 +495,10 @@ static void tracking_task(void *arg)
 		ctrl_flags = tracker_poll_control();
 
 		t0 = core1_gtimer_ticks();
-		rc = wall_tracker_process(&s_tracker, CORE1_ACC_BASE,
+		/* `frame` is the FRAME_SEQ snapshot taken on the line above, so
+		 * the bank is the one the fabric finished writing and not the one
+		 * it is compounding now (A2). */
+		rc = wall_tracker_process(&s_tracker, acc_bank_base(frame),
 					  WT_FRAME_STRIDE, frame, now, &res);
 		t1 = core1_gtimer_ticks();
 
@@ -586,14 +609,15 @@ void core1_main(void)
 	 *
 	 * Acknowledge any latch left over from a previous boot first: the GIC
 	 * is level-sensitive and the source is W1C, so a stale bit would
-	 * deliver one phantom frame. The read-modify-write keeps Core 0's bits
-	 * intact (Core 1 boots before Linux reaches the driver probe, and the
-	 * driver preserves bit 0 from its side).
+	 * deliver one phantom frame.
+	 *
+	 * IRQ_ENABLE is write-1-to-set (ADR-0003 A5), so this is a single
+	 * store: no read-modify-write, and Core 0's bits 1-2 cannot be lost to
+	 * a read that raced its probe. The driver only ever sets bit 0 again
+	 * after a soft reset cleared the whole mask (see us_bf_soft_reset()).
 	 */
 	us_csr_irq_ack(CORE1_CSR_BASE, US_IRQ_FRAME_DONE_CORE1);
-	us_csr_write(CORE1_CSR_BASE, US_CSR_IRQ_ENABLE,
-		     us_csr_read(CORE1_CSR_BASE, US_CSR_IRQ_ENABLE) |
-		     US_IRQ_FRAME_DONE_CORE1);
+	us_csr_irq_enable_set(CORE1_CSR_BASE, US_IRQ_FRAME_DONE_CORE1);
 
 	configASSERT(xTaskCreateStatic(tracking_task, "track", CORE1_TASK_STACK_WORDS,
 				       NULL, CORE1_TASK_PRIORITY, s_task_stack,
