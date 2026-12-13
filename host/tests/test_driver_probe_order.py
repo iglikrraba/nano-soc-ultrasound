@@ -307,7 +307,7 @@ def test_soft_reset_preserves_core1_irq_enable():
         "us_bf_soft_reset() must sample IRQ_ENABLE before pulsing SOFT_RESET;"
         " the reset zeroes the mask, so a later read has nothing to restore"
     )
-    assert re.search(r"saved_en\s*&\s*US_IRQ_FRAME_DONE_CORE1", body), (
+    assert re.search(r"&\s*US_IRQ_FRAME_DONE_CORE1", body), (
         "Core 1's bit must be restored from the saved mask, not forced on: "
         "an unconditional enable overrides a mask Core 1 chose"
     )

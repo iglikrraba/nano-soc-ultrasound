@@ -89,7 +89,7 @@ Interfaces are frozen. Changing any of these is an ADR first (see ADR-0002).
    + 2 row constants = 66**. The two shared `18×25` steering multiplies (2), the
    15-tap Hilbert (8), the envelope (1) and the two `cpcw_sequencer` multiplies
    (`Mult0`/`Mult1`, 2) are the rest. Exact fit proof
-   (`quartus/output_files/nano_soc_us.fit.rpt:8075-8174`): `64` lane
+   (`quartus/output_files/nano_soc_us.fit.rpt:8232-8332`): `64` lane
    (`das_lane[0..15]` × `Mult0..Mult3`) + `2` row (`das_array|Mult0~8`,
    `Mult1~mac`) + `2` steer (`tx_steer|Mult0~8` ×2) + `8` Hilbert
    (`hilbert_fir` ×8) + `1` envelope + `2` `cpcw_sequencer|Mult0~mac`/

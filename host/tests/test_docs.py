@@ -86,9 +86,11 @@ def test_agents_dsp_invariant_has_the_measured_breakdown() -> None:
                      agents.index("RF ring is 128 M10K")]
     for part in ("`64` lane", "`2` row", "`2` steer", "`8` Hilbert",
                  "`1` envelope", "`2` `cpcw_sequencer",
-                 "= **79 of 84 DSP blocks**",
-                 "nano_soc_us.fit.rpt:8075-8174"):
+                 "= **79 of 84 DSP blocks**"):
         assert part in section, (part, section)
+    assert re.search(r"nano_soc_us\.fit\.rpt:\d+-\d+", section), (
+        "AGENTS.md must cite the fit report lines that hold the DSP proof"
+    )
     assert "11,897 ALMs" in section and "103.56 MHz" in section
 
 
@@ -133,10 +135,26 @@ def test_log_ref_zero_means_auto_not_a_constant() -> None:
 FIT = REPO / "quartus" / "output_files" / "nano_soc_us.fit.rpt"
 
 
+def _dsp_proof_lines() -> tuple[int, int]:
+    """The line range AGENTS.md pins for the DSP proof in the fit report.
+
+    The range moves whenever the fitter is re-run, so AGENTS.md is the single
+    source of truth and this test proves the citation still points at the
+    table rather than keeping a second copy of a number that rots.
+    """
+    match = re.search(r"nano_soc_us\.fit\.rpt:(\d+)-(\d+)",
+                      _read(REPO / "AGENTS.md"))
+    assert match, "AGENTS.md must cite nano_soc_us.fit.rpt:LINE-LINE"
+    lo, hi = int(match.group(1)), int(match.group(2))
+    assert lo < hi, (lo, hi)
+    return lo, hi
+
+
 @pytest.mark.skipif(not FIT.is_file(), reason="Quartus fit report not present")
-def test_fit_report_lines_8075_8174_are_the_79_dsp_proof() -> None:
+def test_cited_fit_report_lines_are_the_79_dsp_proof() -> None:
     lines = FIT.read_text(encoding="utf-8", errors="replace").splitlines()
-    blob = "\n".join(lines[8074:8174])
+    lo, hi = _dsp_proof_lines()
+    blob = "\n".join(lines[lo - 1:hi])
     assert re.search(r"Total number of DSP blocks\s*;\s*79\b", blob)
     for entity in ("cpcw_sequencer:u_seq|Mult0~mac",
                    "cpcw_sequencer:u_seq|Mult1~8",

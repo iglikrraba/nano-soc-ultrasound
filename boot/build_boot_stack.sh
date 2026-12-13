@@ -229,8 +229,11 @@ build_c1_peek() {
 	mkdir -p "$C1PEEK_SRC/sw/hps" "$C1PEEK_SRC/sw/core1/build"
 	cp -a "$REPO/sw/hps/tools" "$C1PEEK_SRC/sw/hps/tools"
 	cp -a "$REPO/sw/include" "$C1PEEK_SRC/sw/include"
-	cp "$REPO/sw/core1/mmu_core1.c" "$REPO/sw/core1/mmu_core1.h" \
-		"$C1PEEK_SRC/sw/core1/"
+	cp "$REPO/sw/core1/mmu_core1.c" "$C1PEEK_SRC/sw/core1/"
+	# c1_peek.c also includes core1_boot.h for the OCRAM layout, and the tools
+	# Makefile puts ../../core1 on the include path; mirror every Core 1 header
+	# exactly as the daemon stage does.
+	cp "$REPO"/sw/core1/*.h "$C1PEEK_SRC/sw/core1/"
 	cp "$CORE1_OUT/core1.bin" "$CORE1_OUT/core1_stub.bin" \
 		"$C1PEEK_SRC/sw/core1/build/"
 	make -C "$C1PEEK_SRC/sw/hps/tools" CROSS="$CROSS" STATIC=-static \

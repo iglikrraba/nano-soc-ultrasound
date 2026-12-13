@@ -20,8 +20,8 @@
   **103.69/106.79 MHz**.
 - **Software wired to that contract**: Core 1 reads the completed bank and sets
   its IRQ with W1S; the driver is W1S/W1C only and escalates a drain timeout to
-  the drained soft reset, restoring Core 1's enable bit; `core1.bin` crc32
-  **0x8af0555c**, 24,596 B.
+  the drained soft reset, restoring Core 1's enable bit; merged `core1.bin`
+  crc32 **0x2d817b93**, 24,596 B (the feat-only build was `0x8af0555c`).
 - Driver: STOP drains in-flight, START waits for IDLE; restart resync keeps an
   early s+1 credit; aliased banks skip, not TORN; boot releases CPU1 **once**
   (ADR-0005 A1), `c1_peek --release` is manual hung-core recovery only.
