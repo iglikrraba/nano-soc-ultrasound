@@ -28,6 +28,7 @@
  * UAPI: sw/include/us_beamformer_uapi.h.
  */
 #include <linux/cdev.h>
+#include <linux/delay.h>
 #include <linux/fs.h>
 #include <linux/interrupt.h>
 #include <linux/io.h>
@@ -264,6 +265,75 @@ static int us_bf_wait_idle(struct us_bf *bf)
 }
 
 /* ------------------------------------------------------------------------- */
+/* Drained soft reset                                                        */
+/* ------------------------------------------------------------------------- */
+/*
+ * Post-reset STATUS.IDLE poll. Same 200 ms budget as the interruptible wait
+ * STOP uses, but counted in 1 ms sleeps instead of waiting on the wake queue:
+ * a drained abort raises no interrupt (it clears the source), so a wait_event
+ * here would only ever wake on its own timeout and report a timeout for a
+ * fabric that is already idle.
+ */
+#define US_IDLE_POLL_MS 200u
+
+static int us_bf_poll_idle(struct us_bf *bf)
+{
+	unsigned int i;
+
+	for (i = 0u; i < US_IDLE_POLL_MS; i++) {
+		if ((us_bf_rd(bf, US_CSR_STATUS) & US_STATUS_IDLE) != 0u)
+			return 0;
+		msleep(1);
+	}
+	return -ETIMEDOUT;
+}
+
+/*
+ * CONTROL.SOFT_RESET is a *drained abort* since ADR-0003 amendment 2026-12-12
+ * (A3): the sequencer stops issuing, lets every AXI master leave the bus,
+ * clears its sticky errors and returns to IDLE without resetting das_array, the
+ * ring or the post-DAS pipeline. Two consequences sit on this side:
+ *
+ *   - software must wait for STATUS.IDLE before arming again, so the wait is
+ *     the same bounded one STOP uses and a timeout is *reported*, never spun
+ *     on: a fabric that will not drain must not wedge the caller;
+ *   - the CSR's soft reset clears the whole IRQ_ENABLE mask, including Core 1's
+ *     bit 0, because the mask is part of the enable state. Core 1 only writes
+ *     its bit at boot, so the driver re-arms the mask with one write-1-to-set
+ *     store (A5). That is an *enable*, not an acknowledgement: it cannot steal
+ *     or clear Core 1's frame interrupt, it only restores the gate after the
+ *     reset that wiped it.
+ *
+ * Returns 0 when the fabric is idle again, -ETIMEDOUT when it is not (the
+ * caller then degrades: STOP/START report the timeout, release logs and
+ * continues).
+ */
+static int us_bf_soft_reset(struct us_bf *bf)
+{
+	int ret;
+
+	us_bf_wr(bf, US_CSR_CONTROL, US_CTRL_SOFT_RESET);
+	ret = us_bf_poll_idle(bf);
+
+	/* Drop any latch the reset could not clear (it clears them itself, but a
+	 * handler that ran in between may have set one again). */
+	us_bf_wr(bf, US_CSR_IRQ_STATUS, US_IRQ_FRAME_DONE_CORE0 | US_IRQ_ERROR);
+
+	if (ret == 0) {
+		us_bf_wr(bf, US_CSR_IRQ_ENABLE,
+			 US_IRQ_FRAME_DONE_CORE1 | US_IRQ_FRAME_DONE_CORE0 |
+			 US_IRQ_ERROR);
+	} else {
+		/* Still stuck. Leave ERROR masked so a sticky source cannot
+		 * storm GIC 73, but keep both frame-done gates armed: those are
+		 * the lines the tracker and the daemon live on. */
+		us_bf_wr(bf, US_CSR_IRQ_ENABLE,
+			 US_IRQ_FRAME_DONE_CORE1 | US_IRQ_FRAME_DONE_CORE0);
+	}
+	return ret;
+}
+
+/* ------------------------------------------------------------------------- */
 /* Interrupt                                                                 */
 /* ------------------------------------------------------------------------- */
 /*
@@ -278,7 +348,7 @@ static int us_bf_wait_idle(struct us_bf *bf)
  *     latches a bus/watermark error until the fabric is reset, so clearing
  *     IRQ_STATUS alone re-latches it on the next clock and the level line
  *     would storm GIC 73 forever with a hard IRQ handler that cannot make
- *     progress. Masking IRQ_ENABLE[2] drops the line; the event stays
+ *     progress. Clearing IRQ_ENABLE[2] drops the line; the event stays
  *     visible in `fabric_errors` and the kernel log.
  */
 static irqreturn_t us_bf_irq(int irq, void *data)
@@ -318,10 +388,11 @@ static irqreturn_t us_bf_irq(int irq, void *data)
 	if ((status & enabled & US_IRQ_ERROR) != 0u) {
 		/* Mask first, then W1C: err_r is sticky in the fabric, so the
 		 * order is what guarantees the line drops even though the
-		 * status bit re-latches. `enabled` is the read of the whole
-		 * register, so writing it back with bit 2 cleared preserves
-		 * bit 0 (Core 1) and bit 1. */
-		us_bf_wr(bf, US_CSR_IRQ_ENABLE, enabled & ~US_IRQ_ERROR);
+		 * status bit re-latches. The clear is a write-1-to-clear on
+		 * its own register (ADR-0003 A5), so there is no
+		 * read-modify-write here and Core 1's bit 0 cannot be lost to
+		 * a read that raced its boot. */
+		us_bf_wr(bf, US_CSR_IRQ_ENABLE_CLR, US_IRQ_ERROR);
 		us_bf_wr(bf, US_CSR_IRQ_STATUS, US_IRQ_ERROR);
 		spin_lock_irqsave(&bf->lock, flags);
 		bf->fabric_errors++;
@@ -865,6 +936,15 @@ static long us_bf_ioctl(struct file *filp, unsigned int cmd, unsigned long arg)
 			 * silently lost. Outside bf->lock, because the FRAME_DONE
 			 * IRQ must run to wake us. */
 			ret = us_bf_wait_idle(bf);
+			if (ret == -ETIMEDOUT) {
+				/* A frame parked on a sticky error never
+				 * drains; the drained soft reset is the A3 way
+				 * out, and its own IDLE wait decides whether
+				 * the fabric is usable. */
+				dev_warn(bf->dev,
+					 "START: frame did not drain, drained SOFT_RESET\n");
+				ret = us_bf_soft_reset(bf);
+			}
 			if (ret) {
 				mutex_unlock(&bf->ioctl_lock);
 				return ret;
@@ -908,6 +988,11 @@ static long us_bf_ioctl(struct file *filp, unsigned int cmd, unsigned long arg)
 			 * ioctl returns. The next START then sees IDLE and its
 			 * pulse is not lost. */
 			ret = us_bf_wait_idle(bf);
+			if (ret == -ETIMEDOUT) {
+				dev_warn(bf->dev,
+					 "STOP: frame did not drain, drained SOFT_RESET\n");
+				ret = us_bf_soft_reset(bf);
+			}
 			if (ret) {
 				mutex_unlock(&bf->ioctl_lock);
 				return ret;
@@ -963,6 +1048,19 @@ static int us_bf_release(struct inode *inode, struct file *filp)
 	bf->arm_on_demand = arm_gate;
 	us_bf_wr(bf, US_CSR_CONTROL, 0u);
 	spin_unlock_irqrestore(&bf->lock, flags);
+
+	/* CONTROL=0 only stops the *next* frame. A close must not leave a frame
+	 * running for the next open to trip over, but it must also not reset a
+	 * healthy fabric (a soft reset zeroes FRAME_SEQ and the enable mask).
+	 * So wait the same bounded time STOP does and escalate to the drained
+	 * abort only when the frame genuinely will not finish; a timeout there
+	 * is logged and the close still completes. */
+	if (us_bf_wait_idle(bf) == -ETIMEDOUT) {
+		dev_warn(bf->dev,
+			 "release: frame did not drain, drained SOFT_RESET\n");
+		if (us_bf_soft_reset(bf) != 0)
+			dev_warn(bf->dev, "release: SOFT_RESET did not reach IDLE\n");
+	}
 	mutex_unlock(&bf->ioctl_lock);
 	return 0;
 }
@@ -1226,15 +1324,14 @@ static int us_bf_probe(struct platform_device *pdev)
 		return ret;
 	}
 
-	/* Enable only our bits, preserving bit 0. Bit 0 belongs to Core 1
-	 * (GIC 72): Core 1 sets it at boot and the level line is its frame
-	 * interrupt, so a blind write here would silently kill the tracker.
-	 * Bit 2 (ERROR) is enabled because a fabric error is worth a line;
-	 * the handler masks it on the first occurrence because the fabric's
-	 * `err_r` is sticky until a reset (see us_bf_irq()). */
-	us_bf_wr(bf, US_CSR_IRQ_ENABLE,
-		 (us_bf_rd(bf, US_CSR_IRQ_ENABLE) & US_IRQ_FRAME_DONE_CORE1) |
-		 US_IRQ_FRAME_DONE_CORE0 | US_IRQ_ERROR);
+	/* Enable our bits with a single write-1-to-set store (ADR-0003 A5).
+	 * IRQ_ENABLE cannot be cleared by a plain store any more, so this
+	 * cannot silence Core 1's bit 0 (GIC 72) even if Core 1 sets it in the
+	 * same instant: the two writers only ever add their own bit. Bit 2
+	 * (ERROR) is enabled because a fabric error is worth a line; the
+	 * handler clears it on the first occurrence because the fabric's
+	 * `err_r` is sticky until a soft reset (see us_bf_irq()). */
+	us_bf_wr(bf, US_CSR_IRQ_ENABLE, US_IRQ_FRAME_DONE_CORE0 | US_IRQ_ERROR);
 	us_bf_wr(bf, US_CSR_IRQ_STATUS,
 		 US_IRQ_FRAME_DONE_CORE0 | US_IRQ_ERROR);	/* own stale latches only */
 
@@ -1288,10 +1385,11 @@ static void us_bf_remove(struct platform_device *pdev)
 	struct us_bf *bf = platform_get_drvdata(pdev);
 
 	mutex_lock(&bf->ioctl_lock);
-	/* Preserve Core 1's bit: unloading the module must not disarm the
-	 * tracker's GIC 72 source. */
-	us_bf_wr(bf, US_CSR_IRQ_ENABLE,
-		 us_bf_rd(bf, US_CSR_IRQ_ENABLE) & US_IRQ_FRAME_DONE_CORE1);
+	/* Clear our bits only, with the W1C twin (ADR-0003 A5): unloading the
+	 * module must not disarm the tracker's GIC 72 source, and a
+	 * read-modify-write could lose Core 1's bit 0 to a concurrent set. */
+	us_bf_wr(bf, US_CSR_IRQ_ENABLE_CLR,
+		 US_IRQ_FRAME_DONE_CORE0 | US_IRQ_ERROR);
 	us_bf_wr(bf, US_CSR_CONTROL, 0);
 	mutex_unlock(&bf->ioctl_lock);
 
