@@ -17,6 +17,7 @@ core1/test/test_core1_gic
 core1/test/test_mmu_core1
 core1/test/test_wall_tracker
 core1/test/test_core1_tick
+core1/test/test_bank_select
 hps/tools/c1_peek
 hps/tools/c1_peek_host
 hps/app/udp_ingest

@@ -81,6 +81,10 @@ entity axi3_dma_write is
         done        : out std_logic;   -- one-clock pulse after the run's final BRESP
         frame_done  : out std_logic;   -- one-clock pulse after the final PIXEL BRESP
         acc_drained : out std_logic;   -- no ACC write outstanding
+        -- Synchronous abort: return to IDLE and drop the sticky error. The
+        -- caller asserts it only when the port is drained (no AW/W/B in flight
+        -- and no queued command), so no AXI transfer is abandoned.
+        clr         : in  std_logic := '0';
         err         : out std_logic
     );
 end entity axi3_dma_write;
@@ -193,6 +197,18 @@ begin
                 cmd_pixel   <= '0';
                 cmd_base    <= (others => '0');
                 cmd_bytes   <= (others => '0');
+            elsif clr = '1' then
+                state        <= IDLE;
+                awvalid_r    <= '0';
+                wvalid_r     <= '0';
+                bready_r     <= '0';
+                wlast_r      <= '0';
+                acc_out      <= '0';
+                done_r       <= '0';
+                frame_done_r <= '0';
+                err_r        <= '0';
+                start_d      <= '0';
+                cmd_pending  <= '0';
             else
                 done_r       <= '0';
                 frame_done_r <= '0';

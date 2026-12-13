@@ -20,6 +20,22 @@ just completed are in bank ``(FRAME_SEQ - 1) & 1``, never ``FRAME_SEQ & 1``
 
 Default ``make`` runs scaled-row smoke frames (fast).  ``CPCW_TOP_SLOW=1``
 runs the full 256 x 768 frame.
+
+The A1-A5 correctness pass (ADR-0003 amendment 2026-12-12) added four checks
+that the old fabric failed:
+
+* ``acc_pool_*`` compares ``ACC_POOL`` against ``res.i_q4`` **bit for bit** at
+  ``N_pw`` 1, 3 and 5.  The final angle used to write nothing, so ``N_pw = 1``
+  left the pool empty and ``N_pw = 5`` was one angle short (A1).  The two-frame
+  case also proves the ``ACC0``/``ACC1`` isolation: after frame 1, the bank of
+  frame 0 still holds frame 0 (A2).
+* ``midframe_cos_sin_log_mode_latched`` overwrites ``ANGLE_COS_SIN`` and
+  ``LOG_MODE`` while the frame runs; the frame must still be the armed frame
+  (A4).
+* ``npw_six_clamps_to_five`` writes ``N_PW = 6`` and checks the clamped 5-angle
+  frame is bit-exact (A5.2).
+* ``soft_reset_drained_abort`` parks a frame on the watermark error, recovers it
+  with ``CONTROL.SOFT_RESET`` and proves the next frame is bit-exact (A3).
 """
 
 from __future__ import annotations
@@ -102,6 +118,13 @@ def completed_bank(frame_seq: int) -> int:
 
 ANGLE_STRIDE = 0x0007_0000       # 448 KiB per angle
 ACC_ROW = 1024
+# ACC0 -> ACC1 offset, from the documented layout: US_POOL_ACC1_OFFSET
+# (0x586000) - US_POOL_ACC_OFFSET (0x460000) = 0x126000.  It is NOT the
+# 0xC0000 size of one bank: the two banks are not adjacent, and adding the size
+# lands inside PIX_A.  Derived here from the addresses, deliberately not copied
+# from the RTL constant, so a wrong stride in the RTL fails this suite.
+ACC_BANK = 0x0012_6000
+ACC_BANK_BYTES = 0x000C_0000     # extent of one accumulator bank
 PIX_ROW = 256
 
 # --------------------------------------------------------------------- bus
@@ -673,10 +696,15 @@ async def program_geom(csr, geo, angles_deg: list[float], rows: int) -> int:
     return (hi_last >> 6) + 2
 
 
-async def wait_frames(dut, want: int, max_cycles: int) -> None:
+async def wait_frames(dut, want: int, max_cycles: int,
+                      midframe=None) -> None:
+    fired = False
     for _ in range(max_cycles):
         if int(dut.dbg_frame_seq.value) >= want:
             return
+        if midframe is not None and not fired and int(dut.dbg_seq_state.value) >= 8:
+            fired = True
+            await midframe()
         await RisingEdge(dut.clk)
     raise AssertionError(
         f"timeout: FRAME_SEQ {int(dut.dbg_frame_seq.value)} < {want} "
@@ -685,20 +713,27 @@ async def wait_frames(dut, want: int, max_cycles: int) -> None:
 
 async def arm_and_wait(rig: Rig, dut, npw: int, angles_deg: list[float],
                        rf_base: int, pix_base: int, log_ref: int,
-                       rows: int, max_cycles: int) -> tuple[int, int, int]:
+                       rows: int, max_cycles: int,
+                       npw_write: int | None = None,
+                       midframe=None) -> tuple[int, int, int]:
     """Arm one frame and return (FRAME_PEAK_ENV, FRAME_SEQ, elapsed clocks).
 
     The clock count spans the CSR_CTRL write to the FRAME_SEQ increment, so it
     is the arm-to-FRAME_SEQ clock count under whatever AXI3
     backpressure the rig is driving.  It is the throughput number the Path A
     budget tests assert on.
+
+    `npw_write` writes a different value than the depth the fixture models, so
+    the N_PW clamp can be proven (write 6, run the 5-angle frame it clamps to).
+    `midframe` runs once, the first time the sequencer is past ROW_GEOM, so a
+    test can write a CSR in the middle of a frame.
     """
     csr = rig.csr
     for i, deg in enumerate(angles_deg):
         c, s = cos_sin(deg)
         await csr.write(CSR_ANGLE_COS_SIN + 8 * i, c & 0xFFFFFFFF)
         await csr.write(CSR_ANGLE_COS_SIN + 8 * i + 4, s & 0xFFFFFFFF)
-    await csr.write(CSR_N_PW, npw)
+    await csr.write(CSR_N_PW, npw if npw_write is None else npw_write)
     await csr.write(CSR_GAIN, 6)
     await csr.write(CSR_LOG_MODE, 0)
     await csr.write(CSR_LOG_REF, log_ref & 0x3FFFF)
@@ -710,7 +745,8 @@ async def arm_and_wait(rig: Rig, dut, npw: int, angles_deg: list[float],
     assert got_npw == npw, f"N_PW readback {got_npw} != {npw}"
     t_arm = now_ns()
     await csr.write(CSR_CTRL, CTRL_ARM)
-    await wait_frames(dut, before + 1, max_cycles)
+    cb = None if midframe is None else (lambda: midframe(dut, rig))
+    await wait_frames(dut, before + 1, max_cycles, midframe=cb)
     await RisingEdge(dut.clk)
     t_done = now_ns()
     assert int(dut.dbg_err.value) == 0, "sequencer/DMA error sticky bit is set"
@@ -726,6 +762,38 @@ def read_pixels(mem: dict[int, int], base: int, rows: int,
     return np.frombuffer(raw, np.uint8).reshape(rows, cols)
 
 
+def read_acc(mem: dict[int, int], base: int, rows: int,
+             cols: int) -> np.ndarray:
+    """The int32 compound of `cols` columns x `rows` rows from an ACC bank."""
+    raw = bytes(mem.get((base + i) & 0xFFFFFFFF, 0)
+                for i in range(rows * ACC_ROW))
+    return np.frombuffer(raw, "<i4").reshape(rows, ACC_ROW // 4)[:, :cols]
+
+
+def acc_bank_base(bank: int) -> int:
+    """Physical base of accumulator bank `bank` (0 = ACC0, 1 = ACC1)."""
+    return ACC + (ACC_BANK if bank else 0)
+
+
+def check_acc(mem: dict[int, int], bank: int, res, rows: int,
+              cols: int) -> None:
+    """ACC_POOL must be bit-exact `res.i_q4`, the Q28.4 compound (A1).
+
+    The fabric writes one 1 KiB row per output row on *every* angle now, so the
+    pool holds the whole N_pw-angle compound.  A host that reads it must get
+    exactly the image the pixels were made from, not one angle short (or, at
+    N_pw = 1, an empty pool).
+    """
+    got = read_acc(mem, acc_bank_base(bank), rows, cols)
+    want = np.ascontiguousarray(res.i_q4[:cols, :].T)
+    if not np.array_equal(got, want):
+        bad = np.argwhere(got != want)
+        r, c = bad[0]
+        raise AssertionError(
+            f"ACC bank {bank}: {len(bad)} words differ, first at row {r} "
+            f"col {c}: rtl {int(got[r, c])} != model {int(want[r, c])}")
+
+
 def compare(rtl: np.ndarray, display: np.ndarray, cols: int) -> tuple[int, int]:
     # rtl[row, col] is memory order; the model is display[x, z].
     want = np.ascontiguousarray(display[:cols, :].T)          # (rows, cols)
@@ -738,7 +806,9 @@ async def run_case(dut, rows: int, npw: int, angles_deg: list[float],
                    z1: float = 35.0, override: bool = False,
                    cols: int = 256, cycles: int | None = None,
                    p_ready: float = 0.65, max_b_delay: int = 4,
-                   max_r_delay: int = 3) -> dict:
+                   max_r_delay: int = 3, check_acc_pool: bool = False,
+                   npw_write: int | None = None,
+                   midframe=None) -> dict:
     rig = Rig(dut, seed=seed, p_ready=p_ready, max_b_delay=max_b_delay,
               max_r_delay=max_r_delay)
     dut.cfg_rows.value = rows
@@ -783,7 +853,8 @@ async def run_case(dut, rows: int, npw: int, angles_deg: list[float],
     # the frame's own pixels are directly comparable and only one frame runs.
     log_ref0 = peak0_model
     rtl_peak0, seq0, frame_cycles = await arm_and_wait(
-        rig, dut, npw, angles_deg, RF_A, PIX_A, log_ref0, rows, cycles)
+        rig, dut, npw, angles_deg, RF_A, PIX_A, log_ref0, rows, cycles,
+        npw_write=npw_write, midframe=midframe)
     assert seq0 == 1, f"FRAME_SEQ {seq0} != 1"
     # The frame just completed is FRAME_SEQ - 1 and lives in PIX bank
     # (FRAME_SEQ - 1) & 1; PIX_A was programmed for it (ADR-0003 amendment
@@ -796,6 +867,11 @@ async def run_case(dut, rows: int, npw: int, angles_deg: list[float],
         f"envelope scale {scale:.3f} outside a plausible fixed-point range")
     assert rtl_peak0 == peak0_model, (
         f"FRAME_PEAK_ENV {rtl_peak0} != model env peak {peak0_model}")
+
+    if check_acc_pool:
+        # A1: the pool holds the whole compound, in the same bank parity the
+        # pixels use (A2).
+        check_acc(rig.mem, completed_bank(seq0), res, rows, cols)
 
     # BVALID barrier: angle 0's ACC writes must all have seen their BRESP
     # before angle 1's first F2S_1 read is issued.  N_pw = 1 has no readback.
@@ -831,6 +907,13 @@ async def run_case(dut, rows: int, npw: int, angles_deg: list[float],
             f"frame1 pixels differ: max {dmax1} LSB, {nbad1} over 1 LSB")
         assert abs(got_peak1 - expect1) <= max(4, expect1 // 10), (
             f"frame1 peak {got_peak1} does not scale from model {model_peak1}")
+        if check_acc_pool:
+            # Frame 1 compounded into the *other* bank, and frame 0's bank is
+            # still exactly what frame 0 left there: the double buffer is what
+            # lets a consumer read a completed frame while the next one runs
+            # (ADR-0003 amendment 2026-12-12, A2).
+            check_acc(rig.mem, completed_bank(seq1), res1, rows, cols)
+            check_acc(rig.mem, completed_bank(seq0), res, rows, cols)
         out = dict(peak0=rtl_peak0, peak1=got_peak1, dmax=dmax1, nbad=nbad1,
                    cycles=frame_cycles, cycles1=frame1_cycles)
     else:
@@ -850,6 +933,8 @@ async def run_case(dut, rows: int, npw: int, angles_deg: list[float],
     rig.assert_ok()
     out["events_rd1"] = list(rig.rd1.events)
     out["events_rd2"] = list(rig.rd2.events)
+    out["mem"] = rig.mem
+    out["res"] = res
     return out
 
 
@@ -979,6 +1064,216 @@ async def default_geom_steering_bounds(dut):
                   int(span.max()), worst_lo, worst_hi, f2s0_rows)
 
 
+# ------------------------------------------------------- A1/A2: the compound
+# The accumulator pool is the host-visible Q28.4 image.  Before ADR-0003
+# amendment 2026-12-12 the final angle never wrote it, so N_pw = 1 left the
+# pool empty and N_pw = 5 was one angle short.  These tests compare the pool
+# against `res.i_q4` bit for bit, at all three depths, in both banks.
+
+@cocotb.test()
+async def acc_pool_npw1_bit_exact(dut):
+    """N_pw = 1: the only angle writes the pool (it used to write nothing)."""
+    out = await run_case(dut, rows=16, npw=1, angles_deg=[0.0], seed=101,
+                         two_frames=False, z0=0.5, z1=0.8, override=True,
+                         cols=16, check_acc_pool=True)
+    dut._log.info("acc npw1: peak %d, pixels %d LSB/%d bad, %d clocks",
+                  out["peak0"], out["dmax"], out["nbad"], out["cycles"])
+
+
+@cocotb.test()
+async def acc_pool_npw3_two_banks(dut):
+    """N_pw = 3 over two frames: full compound, and bank isolation (A2)."""
+    out = await run_case(dut, rows=8, npw=3, angles_deg=[-2.0, 0.0, 2.0],
+                         seed=103, two_frames=True, z0=0.8, z1=1.0,
+                         override=True, cols=32, check_acc_pool=True,
+                         p_ready=0.7, max_b_delay=3, max_r_delay=3)
+    dut._log.info("acc npw3 x2: peaks %d/%d, pixels %d LSB/%d bad",
+                  out["peak0"], out["peak1"], out["dmax"], out["nbad"])
+    # Frame 0 must compound into ACC0 and frame 1 into ACC1, and *only* there:
+    # an ACC write outside the two documented windows means the bank stride is
+    # wrong (the 0xC0000 mistake puts ACC1 inside PIX_A of the real map).
+    banks = [e["addr"] for e in out["events_rd2"]
+             if e["kind"] == "AW" and e["addr"] < PIX_A]
+    bank0 = [a for a in banks if ACC <= a < ACC + ACC_BANK_BYTES]
+    bank1 = [a for a in banks
+             if ACC + ACC_BANK <= a < ACC + ACC_BANK + ACC_BANK_BYTES]
+    assert bank0, "no ACC write went to ACC0"
+    assert bank1, (
+        f"no ACC write at ACC1 base {ACC + ACC_BANK:#x}: the bank stride is "
+        "not 0x126000")
+    assert len(bank0) + len(bank1) == len(banks), (
+        f"{len(banks) - len(bank0) - len(bank1)} ACC writes landed outside "
+        f"ACC0/ACC1 (first {sorted(set(banks) - set(bank0) - set(bank1))[0]:#x})")
+
+
+# ------------------------------------------------------ A4: frame-start shadow
+
+async def scramble_steering(dut, rig: Rig) -> None:
+    """Overwrite ANGLE_COS_SIN and LOG_MODE in the middle of a frame."""
+    csr = rig.csr
+    for i in range(5):
+        await csr.write(CSR_ANGLE_COS_SIN + 8 * i, 0)
+        await csr.write(CSR_ANGLE_COS_SIN + 8 * i + 4, 0)
+    await csr.write(CSR_LOG_MODE, 1)
+
+
+@cocotb.test()
+async def midframe_cos_sin_log_mode_latched(dut):
+    """A CSR write inside a frame must not steer or rescale the rest of it.
+
+    Without the frame-start shadow the rows still to come are computed with
+    cos=sin=0 and the last part of the image is compressed at 0.47 dB/LSB
+    instead of 0.235, so the pixels stop matching the model of the frame that
+    was armed.  With it, the whole frame is the armed frame (A4).
+    """
+    out = await run_case(dut, rows=16, npw=3, angles_deg=[-2.0, 0.0, 2.0],
+                         seed=107, two_frames=False, z0=0.8, z1=1.0,
+                         override=True, cols=16, midframe=scramble_steering)
+    dut._log.info("latched: peak %d, pixels %d LSB/%d bad, %d clocks",
+                  out["peak0"], out["dmax"], out["nbad"], out["cycles"])
+
+
+# ------------------------------------------------------------ A5: N_PW clamp
+
+@cocotb.test()
+async def npw_six_clamps_to_five(dut):
+    """N_PW = 6 is clamped to 5, and the 5-angle frame is still bit-exact.
+
+    A stored 6 walked a sixth angle: past the five ANGLE_COS_SIN pairs, past
+    the 5-angle RF arena and into the F2S_1 read of an accumulator row the
+    angle never wrote (A5.2).
+    """
+    out = await run_case(dut, rows=8, npw=5,
+                         angles_deg=[-4.0, -2.0, 0.0, 2.0, 4.0],
+                         seed=109, two_frames=False, z0=0.8, z1=1.0,
+                         override=True, cols=32, npw_write=6, p_ready=0.8,
+                         max_b_delay=2, max_r_delay=2, check_acc_pool=True)
+    dut._log.info("npw 6->5: peak %d, pixels %d LSB/%d bad, %d clocks",
+                  out["peak0"], out["dmax"], out["nbad"], out["cycles"])
+
+
+# -------------------------------------------------------- A3: drained abort
+
+async def program_raw_geom(csr, rows: int, word_fn) -> None:
+    for i in range(rows):
+        word = word_fn(i)
+        for sel, chunk in enumerate(((word >> 0) & 0xFFFFFFFF,
+                                     (word >> 32) & 0xFFFFFFFF,
+                                     (word >> 64) & 0xFFFFFFFF,
+                                     (word >> 80) & 0xFFFF)):
+            await csr.write(CSR_GEOM_ROW, i)
+            await csr.write(CSR_GEOM_SEL, sel)
+            await csr.write(CSR_GEOM_DATA, chunk)
+            await csr.write(CSR_GEOM_WE, 1)
+
+
+@cocotb.test()
+async def soft_reset_drained_abort(dut):
+    """SOFT_RESET recovers a frame parked on a geometry error (A3).
+
+    The bad table asks for a 600-sample window, which cannot fit the
+    512-sample ring: F2S_0 raises the sticky watermark error and parks in
+    WM_WAIT, and the sequencer waits for a `row_ready` that can never come.
+    Before A3 only a fabric reset (which also resets `das_array`) left that
+    state.  Now SOFT_RESET stops the frame, lets every master leave the bus,
+    returns to IDLE and clears the sticky errors, and the next armed frame is
+    bit-exact.
+    """
+    rows, cols, npw = 8, 32, 3
+    angles = [-2.0, 0.0, 2.0]
+    rig = Rig(dut, seed=71)
+    dut.cfg_rows.value = rows
+    dut.cfg_cols.value = cols
+    await rig.start()
+    ds, grid, geo, res, cfg = build_case(
+        rows, angles, seed=71, z0_mm=0.8, z1_mm=1.0,
+        require_lambda4=False, cols=cols)
+    global _geom_programmed
+    _geom_programmed = True
+    load_rf(rig.mem, RF_A, ds.samples, len(angles))
+
+    def bad_word(i: int) -> int:
+        z = int(geo.z_q6[i])
+        inv = (1 << 22) // z
+        gain = int(geo.gain_q15[i])
+        rmax = 600 << 6                  # 600 samples > the 511-sample ring
+        return ((gain << 80) | ((rmax & 0x1FFFF) << 51) | (0 << 34) |
+                ((inv & 0x3FFFF) << 16) | (z & 0xFFFF))
+
+    try:
+        await program_raw_geom(rig.csr, rows, bad_word)
+        csr = rig.csr
+        await csr.write(CSR_N_PW, npw)
+        await csr.write(CSR_ACC_POOL, ACC)
+        await csr.write(CSR_RF_POOL, RF_A)
+        await csr.write(CSR_PIXEL_POOL, PIX_A)
+        await csr.write(CSR_LOG_REF, 1)
+        t_arm = now_ns()
+        await csr.write(CSR_CTRL, CTRL_ARM)
+
+        # Park: the watermark error is sticky and the FSM sits in ROW_WAIT.
+        parked = False
+        for _ in range(400_000):
+            if int(dut.dbg_err.value) == 1 and int(dut.dbg_seq_state.value) == 6:
+                parked = True
+                break
+            await RisingEdge(dut.clk)
+        assert parked, (
+            f"frame never parked: err {int(dut.dbg_err.value)}, state "
+            f"{int(dut.dbg_seq_state.value)}")
+        assert int(dut.dbg_busy.value) == 1
+        assert (await csr.read(CSR_STATUS)) & 0x10, "ERR_BVALID did not latch"
+        assert (await csr.read(CSR_FRAME_SEQ)) == 0, "a frame completed while parked"
+        dut._log.info("parked after %d clocks, err=%d state=%d",
+                      (now_ns() - t_arm) // CLK_PERIOD_NS,
+                      int(dut.dbg_err.value), int(dut.dbg_seq_state.value))
+
+        # Abort.  IDLE is the handshake: the FSM is back, nothing is on the bus.
+        await csr.write(CSR_CTRL, 0x0000_0002)
+        idle = False
+        for _ in range(4000):
+            if (await csr.read(CSR_STATUS)) & 0x2:
+                idle = True
+                break
+        assert idle, f"SOFT_RESET never reached IDLE (state {int(dut.dbg_seq_state.value)})"
+        # The abort is drained asynchronously: the engines' own sticky bits are
+        # cleared by the one-cycle `dma_clr` after the FSM returns, so wait a
+        # bounded number of clocks for the error to fall rather than sampling
+        # one cycle after the STATUS read.
+        cleared = False
+        for _ in range(200):
+            if int(dut.dbg_err.value) == 0 and int(dut.dbg_busy.value) == 0:
+                cleared = True
+                break
+            await RisingEdge(dut.clk)
+        assert cleared, "sticky error survived SOFT_RESET"
+        assert int(dut.dbg_busy.value) == 0
+        assert (await csr.read(CSR_FRAME_SEQ)) == 0, "abort incremented FRAME_SEQ"
+        assert (await csr.read(CSR_STATUS)) & 0x3C == 0, "sticky bits survived"
+        dut._log.info("abort drained after %d clocks",
+                      (now_ns() - t_arm) // CLK_PERIOD_NS)
+
+        # The fabric is usable again: a sane geometry and a normal frame.
+        await program_geom(csr, geo, angles, rows)
+        peak0_model = int(res.env_mag[:cols].max())
+        peak, seq, cycles = await arm_and_wait(
+            rig, dut, npw, angles, RF_A, PIX_A, peak0_model, rows, 600_000)
+        assert seq == 1, f"FRAME_SEQ {seq} after recovery"
+        assert peak == peak0_model, f"recovered peak {peak} != {peak0_model}"
+        display = fx.log_compress_u8(res.env_mag, peak=peak,
+                                     db_per_lsb=fx.DB_PER_LSB)
+        rtl = read_pixels(rig.mem, PIX_A, rows, cols)
+        dmax, nbad = compare(rtl, display, cols)
+        dut._log.info("recovered frame: %d LSB, %d bad, %d clocks",
+                      dmax, nbad, cycles)
+        assert nbad == 0 and dmax <= 1, (
+            f"recovered frame differs: max {dmax} LSB, {nbad} over 1 LSB")
+        check_acc(rig.mem, 0, res, rows, cols)
+    finally:
+        rig.stop()
+        rig.assert_ok()
+
+
 # --------------------------------------------------------------------- Path A
 # Throughput budgets (ADR-0002 Amendment 7).  The pre-overlap sequencer
 # serialised F2S_1 and F2S_2 per row; the ping-pong schedule hides both under
@@ -1032,7 +1327,7 @@ async def patha_npw5_cycle_budget(dut):
                          angles_deg=[-4.0, -2.0, 0.0, 2.0, 4.0],
                          seed=93, two_frames=False, z0=0.8, z1=1.0,
                          override=True, cols=32, p_ready=0.8,
-                         max_b_delay=2, max_r_delay=2)
+                         max_b_delay=2, max_r_delay=2, check_acc_pool=True)
     dut._log.info("patha npw5: %d clocks (budget %d), %d LSB, %d bad",
                   out["cycles"], NPW5_CYCLE_BUDGET, out["dmax"], out["nbad"])
     assert out["cycles"] <= NPW5_CYCLE_BUDGET, (

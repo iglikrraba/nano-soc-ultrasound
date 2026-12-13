@@ -167,6 +167,22 @@ int main(void)
 	CHECK((US_POOL_PHYS_BASE >> 20) < 1024u);
 	check_normal_nc_section("RF pool", l1[US_POOL_PHYS_BASE >> 20]);
 
+	/* ACC1 (0x3F586000, ADR-0003 A2) shares its 1 MiB section with the
+	 * shared telemetry block and the Core 1 tables, so one section
+	 * descriptor covers all three.  It must be Normal Non-Cacheable for the
+	 * same reason the RF pool is: the fabric writes it, no core maintains a
+	 * dirty line for it, and Core 1 reads it straight after FRAME_DONE.
+	 * The two regions must not overlap either — a collision would corrupt
+	 * frames silently. */
+	check_normal_nc_section("ACC1",
+				l1[(US_POOL_PHYS_BASE + US_POOL_ACC1_OFFSET) >> 20]);
+	CHECK(((US_POOL_PHYS_BASE + US_POOL_ACC1_OFFSET) >> 20) ==
+	      ((US_POOL_PHYS_BASE + US_CORE1_SHARED_OFFSET) >> 20));
+	CHECK(US_POOL_ACC1_OFFSET >=
+	      US_CORE1_SHARED_OFFSET + US_CORE1_SHARED_SIZE);
+	CHECK(US_POOL_ACC1_OFFSET > US_POOL_ACC_OFFSET);
+	CHECK(US_POOL_ACC_OFFSET + US_POOL_ACC_SIZE <= US_POOL_PIX_A_OFFSET);
+
 	/* ---- holes ---------------------------------------------------------- */
 	CHECK(l1[0x400] == 0u);            /* 0x40000000 */
 	CHECK(l1[0x800] == 0u);            /* 0x80000000 */

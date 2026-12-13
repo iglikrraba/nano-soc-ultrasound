@@ -36,15 +36,16 @@ fabric/A9 coherency (ADR-0002 #2), so no pool is cacheable.
 | --- | --- | --- | --- |
 | `0x000000` | `0x3F000000` | 2,293,760 B (`0x230000`) | `RF_A` — 5 angles × 1,792 × 128 int16, sample-major |
 | `0x230000` | `0x3F230000` | 2,293,760 B | `RF_B` — second RF bank |
-| `0x460000` | `0x3F460000` | 786,432 B (`0xC0000`) | int32 accumulator, 256 × 768 Q28.4 |
+| `0x460000` | `0x3F460000` | 786,432 B (`0xC0000`) | `ACC0` — int32 compound, 256 × 768 Q28.4 |
 | `0x520000` | `0x3F520000` | 196,608 B (`0x30000`) | `PIX_A` — uint8, 256 × 768, 0.235 dB/LSB |
 | `0x550000` | `0x3F550000` | 196,608 B | `PIX_B` — second pixel bank |
 | `0x580000` | `0x3F580000` | 16 KiB | Core 1 L1 translation table, 16 KiB aligned |
 | `0x584000` | `0x3F584000` | 1 KiB | Core 1 L2 table for the top 1 MiB |
 | `0x585000` | `0x3F585000` | 4 KiB | `struct core1_shared` telemetry |
-| `0x586000`–`0x7FFFFF` | | 2.6 MiB | unused, still reserved |
+| `0x586000` | `0x3F586000` | 786,432 B (`0xC0000`) | `ACC1` — second accumulator bank |
+| `0x646000`–`0x7FFFFF` | | 1.78 MiB | unused, still reserved |
 
-`US_POOL_USED` is `0x586000`; the rest of the 8 MiB stay reserved so the region
+`US_POOL_USED` is `0x646000`; the rest of the 8 MiB stay reserved so the region
 can be described with one power-of-two node.
 
 ### Double buffering
@@ -58,11 +59,18 @@ completed one is `US_BANK_OF_COMPLETED_FRAME(FRAME_SEQ)` = `(FRAME_SEQ - 1) & 1`
 (ADR-0003 §6, amendment 2026-11-24). The kernel derives both from the register,
 never from its own toggle (`sw/hps/driver/us_beamformer.c: us_bf_arm_frame`).
 
+The accumulator is double-buffered the same way, but **without a register**: the
+fabric adds `(FRAME_SEQ & 1) * US_POOL_ACC_BANK_BYTES` (`0x126000`) to `ACC_POOL` at frame
+start, so frame `n` compounds into `ACC0`/`ACC1` by `n & 1` and a consumer reads
+the completed frame's compound from `US_BANK_OF_COMPLETED_FRAME(FRAME_SEQ)`,
+exactly like the pixels (ADR-0003 amendment 2026-12-12, A2). `ACC_POOL` always
+names `ACC0`.
+
 | mmap selector | Window | Maps |
 | --- | --- | --- |
 | `0x000000` | 4 MiB | `RF_A` (`0x3F000000`) |
 | `0x400000` | 4 MiB | `RF_B` (`0x3F230000`) |
-| `0x800000` | 4 MiB | accumulator (`0x3F460000`) |
+| `0x800000` | 4 MiB | `ACC0` (`0x3F460000`), with `ACC1` at `+0x126000` |
 | `0xC00000` | 4 MiB | `PIX_A`, with `PIX_B` at `+0x30000` (`0xC30000`) |
 
 The driver selects a window with `offset & ~(US_MMAP_WINDOW_SIZE - 1)`, so every
@@ -114,9 +122,10 @@ sources are the carve-out addresses above:
 | Master | Direction | Address |
 | --- | --- | --- |
 | `F2S_0` | read | `RF_POOL` = `0x3F000000` or `0x3F230000` |
-| `F2S_1` | read | `ACC_POOL` = `0x3F460000` (int32, compounded) |
-| `F2S_2` | write | `ACC_POOL` during angles 1…K−1, then `PIXEL_POOL` = `0x3F520000` or `0x3F550000` on the final angle |
+| `F2S_1` | read | `ACC_POOL + bank·0x126000` (int32 compound) |
+| `F2S_2` | write | `ACC_POOL + bank·0x126000` on every angle, then `PIXEL_POOL` = `0x3F520000` or `0x3F550000` on the final angle |
 
 All three are 64-bit AXI3 masters: 16-beat maximum, no QoS, no AXI4 features,
 and the `BVALID` barrier of ADR-0002 #3 is the only ordering guarantee between a
-compounded angle's accumulator write and the next angle's read.
+compounded angle's accumulator write and the next angle's read. `bank` is
+`FRAME_SEQ & 1` sampled at frame start (ADR-0003 amendment 2026-12-12).

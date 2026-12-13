@@ -222,6 +222,14 @@ package cpcw_pkg is
     type t_x_arr    is array (0 to C_LANES-1) of t_x_q6;
     type t_hilb_arr is array (0 to C_HILB_ROWS-1) of t_hilb;
 
+    -- Q2.21 steering coefficient per angle (ADR-0003 amendment 2026-11-19).
+    -- Five entries because ANGLE_COS_SIN holds N_pw <= 5 pairs; the frame-start
+    -- shadow (A4) copies all five so a mid-frame CSR write cannot steer the
+    -- rows that are still to come.
+    constant C_ANGLES_MAX : natural := 5;
+    subtype t_q21 is signed(23 downto 0);          -- Q2.21 steer coefficient
+    type t_q21_arr is array (0 to C_ANGLES_MAX-1) of t_q21;
+
     ---------------------------------------------------------------------------
     -- Helpers. Two's-complement rounding, ties toward +infinity.
     ---------------------------------------------------------------------------

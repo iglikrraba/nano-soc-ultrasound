@@ -229,6 +229,7 @@ architecture rtl of cpcw_core is
     -- CSR outputs / inputs
     ---------------------------------------------------------------------------
     signal csr_enable, csr_start : std_logic;
+    signal csr_soft_reset : std_logic;
     signal csr_npw    : unsigned(2 downto 0);
     signal csr_gain   : unsigned(4 downto 0);
     signal csr_debug  : std_logic;
@@ -241,6 +242,13 @@ architecture rtl of cpcw_core is
     signal dbg_ovr    : std_logic;
     signal csr_cos    : signed(23 downto 0);
     signal csr_sin    : signed(23 downto 0);
+    signal csr_cos_all, csr_sin_all : t_q21_arr;
+    -- Frame-start shadow of ANGLE_COS_SIN + LOG_MODE (ADR-0003 A4): 5 x 2 x
+    -- 24 bits + 1 = 241 FFs.  A CSR write during a frame takes effect at the
+    -- next frame_start, exactly like the pool registers.
+    signal cos_sh, sin_sh : t_q21_arr := (others => (others => '0'));
+    signal log_mode_sh    : std_logic := '0';
+    signal cos_dp, sin_dp : signed(23 downto 0);
     signal csr_xfirst : t_x_arr;
     signal csr_logref : unsigned(17 downto 0);
     signal angle_sel  : unsigned(2 downto 0);
@@ -303,11 +311,14 @@ architecture rtl of cpcw_core is
     signal f2s0_dout_valid : std_logic;
     signal f2s0_busy, f2s0_done, f2s0_err, f2s0_wm_err : std_logic;
     signal f2s0_row_ready  : std_logic;
+    signal f2s0_axi_idle   : std_logic;
     signal f2s1_dout       : std_logic_vector(63 downto 0);
     signal f2s1_dout_valid : std_logic;
     signal f2s1_busy, f2s1_done, f2s1_err : std_logic;
+    signal f2s1_axi_idle   : std_logic;
     signal f2s2_busy, f2s2_done, f2s2_err : std_logic;
     signal f2s2_din_ready  : std_logic;
+    signal dma_clr         : std_logic;
     signal f2s0_count, f2s1_count, f2s2_count : unsigned(15 downto 0) := (others => '0');
 
     ---------------------------------------------------------------------------
@@ -395,7 +406,10 @@ begin
             gain_shift => csr_gain, debug_x2 => csr_debug,
             xp_q6 => csr_xp, z_q6 => csr_z, pitch_q6 => csr_pitch,
             two_fnum => csr_fnum, inv_z => csr_invz, tx_q6 => csr_tx,
-            cos_q21 => csr_cos, sin_q21 => csr_sin, x_first => csr_xfirst,
+            cos_q21 => csr_cos, sin_q21 => csr_sin,
+            cos_all => csr_cos_all, sin_all => csr_sin_all,
+            soft_reset => csr_soft_reset,
+            x_first => csr_xfirst,
             log_ref => csr_logref, angle_sel => angle_sel,
             row_index => open, col_index => open,
             rf_pool => csr_rf_pool, acc_pool => csr_acc_pool,
@@ -427,6 +441,7 @@ begin
         port map (
             clk => clk_100, rst_n => rst_n,
             enable => csr_enable, start => csr_start,
+            soft_reset => csr_soft_reset,
             n_pw => csr_npw, gain_shift => csr_gain, log_ref => csr_logref,
             x_first => csr_xfirst, pitch_q6 => csr_pitch, two_fnum => csr_fnum,
             rf_pool => csr_rf_pool, acc_pool => csr_acc_pool, pix_pool => csr_pix_pool,
@@ -447,10 +462,13 @@ begin
             f2s0_row_min => seq_f2s0_rmin, f2s0_row_max => seq_f2s0_rmax,
             f2s0_row_ready => f2s0_row_ready, f2s0_done => f2s0_done,
             f2s0_busy => f2s0_busy,
+            f2s0_axi_idle => f2s0_axi_idle,
             f2s0_err => f2s0_err or f2s0_wm_err, fill_rst => seq_fill_rst,
             f2s1_start => seq_f2s1_start, f2s1_base => seq_f2s1_base,
             f2s1_dout => f2s1_dout, f2s1_dvalid => f2s1_dout_valid,
-            f2s1_done => f2s1_done, f2s1_err => f2s1_err,
+            f2s1_done => f2s1_done, f2s1_busy => f2s1_busy,
+            f2s1_axi_idle => f2s1_axi_idle, f2s1_err => f2s1_err,
+            dma_clr => dma_clr,
             f2s2_start => seq_f2s2_start, f2s2_is_pixel => seq_f2s2_is_pixel,
             f2s2_base => seq_f2s2_base, f2s2_bytes => seq_f2s2_bytes,
             f2s2_din => seq_f2s2_din, f2s2_dbytes => seq_f2s2_dbytes,
@@ -475,6 +493,31 @@ begin
         );
 
     any_err <= f2s0_err or f2s1_err or f2s2_err or f2s0_wm_err or seq_err;
+
+    ---------------------------------------------------------------------------
+    -- Frame-start shadow of ANGLE_COS_SIN and LOG_MODE (ADR-0003 A4).
+    --
+    -- The CSR keeps the live registers; the datapath reads this copy, latched
+    -- on the arm pulse with the pools.  A mid-frame write therefore cannot
+    -- steer the rows still to come, which is the whole point: rows already
+    -- computed used the old coefficients.  5 x 2 x 24 + 1 = 241 FFs.
+    ---------------------------------------------------------------------------
+    process (clk_100)
+    begin
+        if rising_edge(clk_100) then
+            if seq_frame_start = '1' then
+                cos_sh      <= csr_cos_all;
+                sin_sh      <= csr_sin_all;
+                log_mode_sh <= csr_debug;
+            end if;
+        end if;
+    end process;
+
+    -- Defensive index clamp: the sequencer's npw_l is clamped to <= 5 so
+    -- angle_sel is 0..4, but a regression that let it reach 5 would index past
+    -- the table.  Costs one comparator and one mux entry.
+    cos_dp <= cos_sh(to_integer(angle_sel)) when angle_sel <= 4 else cos_sh(4);
+    sin_dp <= sin_sh(to_integer(angle_sel)) when angle_sel <= 4 else sin_sh(4);
 
     ---------------------------------------------------------------------------
     -- Row geometry table + apodisation shadow LUT.  The sequencer owns the
@@ -523,7 +566,7 @@ begin
         port map (
             clk => clk_100, rst_n => rst_n,
             z_q6 => seq_z_tx, xp_q6 => seq_xp_tx, xc_q6 => to_signed(0, 16),
-            cos_q21 => csr_cos, sin_q21 => csr_sin,
+            cos_q21 => cos_dp, sin_q21 => sin_dp,
             tx_q6 => tx_q6_dp
         );
 
@@ -569,7 +612,8 @@ begin
             dout_ready => not fill_act,
             write_k => open, k_valid => open, row_ready => f2s0_row_ready,
             wm_block => open, wm_err => f2s0_wm_err,
-            busy => f2s0_busy, done => f2s0_done, err => f2s0_err
+            busy => f2s0_busy, axi_idle => f2s0_axi_idle,
+            clr => dma_clr, done => f2s0_done, err => f2s0_err
         );
 
     f2s_0_awaddr  <= (others => '0');
@@ -609,7 +653,8 @@ begin
             dout => f2s1_dout, dout_valid => f2s1_dout_valid, dout_ready => '1',
             write_k => open, k_valid => open, row_ready => open,
             wm_block => open, wm_err => open,
-            busy => f2s1_busy, done => f2s1_done, err => f2s1_err
+            busy => f2s1_busy, axi_idle => f2s1_axi_idle,
+            clr => dma_clr, done => f2s1_done, err => f2s1_err
         );
 
     f2s_1_awaddr  <= (others => '0');
@@ -651,7 +696,7 @@ begin
             m_bvalid => f2s_2_bvalid, m_bready => f2s_2_bready,
             busy => f2s2_busy, done => f2s2_done,
             frame_done => open, acc_drained => open,
-            err => f2s2_err
+            clr => dma_clr, err => f2s2_err
         );
 
     f2s_2_araddr  <= (others => '0');
@@ -785,7 +830,7 @@ begin
         port map (
             clk => clk_100, rst_n => rst_n,
             mag => env_mag, valid_in => env_valid,
-            ref_log2 => seq_logref, debug_x2 => csr_debug,
+            ref_log2 => seq_logref, debug_x2 => log_mode_sh,
             pixel => pix_code, pix_valid => pix_valid
         );
 

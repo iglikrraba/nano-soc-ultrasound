@@ -298,7 +298,8 @@ more.
 | 10 | `log2` LUT → uint8 | 2 | 0.235 dB/LSB, CSR-selectable range |
 | 11 | `F2S_2` pixel write | — | 256 × 768 bytes per compounded frame |
 
-Angles 1…K−1 stop at stage 7: they only add into the accumulator. The Hilbert, envelope
+Angles 1…K−1 stop at stage 7: they only add into the accumulator. Every angle,
+including the final one, writes stage 7 back. The Hilbert, envelope
 and `log2` run **once per frame on the final angle**, streaming through a 16-row ×
 256-column × 32-bit circular line buffer (131,072 bit ≈ 13 data M10K, ~16 with banking)
 before the uint8 write. This is what keeps the post-DAS DSP cost off the per-angle
@@ -561,8 +562,8 @@ is `nano_soc_us.fit.rpt:8075-8174`.
 | --- | --- | --- | --- |
 | `F2S_0` RF read | 5 × 458,752 B | 2.29 MB | 29.2 |
 | `F2S_1` accumulator reads | 4 × 786,432 B | 3.15 MB | 40.0 |
-| `F2S_2` accumulator writes + pixels | 4 × 786,432 B + 196,608 B | 3.34 MB | 42.5 |
-| **Total** | | **8,781,824 B** | **111.67** |
+| `F2S_2` accumulator writes + pixels | 5 × 786,432 B + 196,608 B | 4.13 MB | 52.5 |
+| **Total** | | **9,568,256 B** | **121.7** |
 
 Unit arithmetic, so the table can be re-derived rather than trusted[^f2s]:
 
@@ -570,11 +571,14 @@ Unit arithmetic, so the table can be re-derived rather than trusted[^f2s]:
   128 el × 1,792 × 2 B), `768 KiB = 786,432 B` (one int32 accumulator frame:
   256 × 768 × 4 B), `192 KiB = 196,608 B` (one uint8 pixel frame: 256 × 768 B).
 * MB means 10⁶ B.
-* There are **four** accumulator writes, not five: angles 1…4 write the int32
-  accumulator (4 × 768 KiB), and the **final angle** runs the on-chip Hilbert and writes
-  uint8 pixels (192 KiB). The compounded frame is finished by that write, so the
-  per-angle Hilbert costs no extra accumulator pass — only the 192 KiB pixel write.
-* 8,781,824 B × 12.72 FPS = **111.67 MB/s**.
+* There are **five** accumulator writes, one per angle: **every** angle — including
+  the final one — writes its compounded row back, so `ACC_POOL` holds the full `N_pw`
+  compound and a host can read the same Q28.4 image the pixels were made from
+  (ADR-0003 amendment 2026-12-12, A1; before it the final angle's sum existed only on
+  chip and `N_pw = 1` left the accumulator empty). The final angle additionally runs
+  the on-chip Hilbert and writes the 192 KiB of uint8 pixels.
+* 9,568,256 B × 12.72 FPS = **121.7 MB/s**, still ~25 % of one port's ~480 MB/s
+  sustainable bandwidth.
 
 [^f2s]: An earlier revision quoted 24.4 / 39.0 / 41.4 MB/s and ~105 MB/s total. Those
     divide the same frame bytes at the old 1,536-sample slice (`5 × 384 KiB = 1.97 MB`,
@@ -590,13 +594,16 @@ change. At 1 PW the same frame costs about a fifth of this.
 ### `F2S_2` dual-stream ordering
 
 `F2S_2` carries **two streams with different burst lengths**: 16-beat (128 B) int32
-`ACC_POOL` writes during angles 1…K−1, and 256 B-per-row uint8 `PIXEL_POOL` writes
-(two 16-beat bursts) on the final angle. The ordering is part of the interface, not a
-scheduling detail:
+`ACC_POOL` writes on **every** angle, and 256 B-per-row uint8 `PIXEL_POOL` writes
+(two 16-beat bursts) on the final angle, where both streams share the port inside one
+2,048-clock row. The ordering is part of the interface, not a scheduling detail:
 
 1. The write engine is **drained at every stream switch**. It does not assert the next
    `AWVALID`/`WVALID` until the previous burst's `BVALID` has returned, so an ACC burst
-   and a pixel burst are never interleaved, split or coalesced.
+   and a pixel burst are never interleaved, split or coalesced. On the final angle the
+   row sequence is: accumulator row (128 beats) → its `BVALID` → pixel row (32 beats) →
+   its `BVALID`; the accumulator is granted first and a pixel row starts only when no
+   accumulator row is queued or in flight.
 2. Before angle *a+1* issues its first `F2S_1` read, **every `ACC_POOL` write of angle
    *a* has returned its final `BRESP`** (the `BVALID` barrier). `WLAST` is not a
    completion point.
@@ -717,9 +724,13 @@ pixel `>> 2` is added, and `F2S_2` writes the row back from the other bank
 (ADR-0002 Amendment 7). Row z+1's read and row z's write run under row z's
 DAS compute; only the inter-angle `BVALID` barrier is serialised — every
 `ACC_POOL` write of angle *a* must see its final `BRESP` before angle *a+1*'s
-first read. The final angle instead adds the running compound into the line
-buffer, runs the centred 15-tap Hilbert, the envelope and the `log2` LUT, and
-writes 256 B pixel rows. Seven zero input rows (768..774) flush the last seven
+first read. The final angle does all of that **and** adds the running compound
+into the line buffer, runs the centred 15-tap Hilbert, the envelope and the
+`log2` LUT, and writes 256 B pixel rows: since 2026-12-12 the last angle writes
+its `ACC_POOL` row as well, so the pool holds the full `N_pw`-angle compound
+(ADR-0003 A1). Its 128-beat accumulator row and 32-beat pixel row share
+`F2S_2` inside the same 2,048-clock row slot, in that order, each drained by
+its own `BVALID`. Seven zero input rows (768..774) flush the last seven
 output rows; `FRAME_DONE` is registered from the final pixel `BRESP`.
 
 `row_geom_table` is 768 x 96 bit: the ratified 80-bit word plus a 16-bit Q1.15

@@ -6,9 +6,10 @@
 -- for that angle's 448 KiB slice and consumes it row by row: the reader's
 -- two-sided watermark decides when output row z's last active tap is resident,
 -- the 16-lane array emits 256 pixels, and the result is either compounded in
--- the int32 accumulator (angles 0..N_pw-2, F2S_1 read then F2S_2 write) or,
--- on the final angle, run through the Hilbert/envelope/log chain and written
--- to PIXEL_POOL (F2S_2, uint8).
+-- the int32 accumulator (F2S_1 read, F2S_2 write) or, on the final angle, run
+-- through the Hilbert/envelope/log chain and written to PIXEL_POOL (F2S_2,
+-- uint8).  Since ADR-0003 amendment 2026-12-12 (A1) the final angle writes the
+-- accumulator too, so ACC_POOL holds the full N_pw-angle compound.
 --
 -- Contract points, each one a place this block is deliberately strict:
 --
@@ -27,12 +28,23 @@
 --     compute (ADR-0002 Amendment 7): `acc_mem` and the result rows are
 --     ping-ponged, row z+1's F2S_1 read and row z's F2S_2 write run while the
 --     lanes form row z, and only the inter-angle barrier is serialised.
+--   * the final angle puts *both* F2S_2 streams in one 2,048-clock row slot:
+--     the accumulator row (128 beats) drains, then the pixel row (32 beats).
+--     One arbiter owns the port, grants the accumulator first, and starts a
+--     pixel row only with no accumulator row queued or in flight, so the two
+--     streams never interleave.
 --   * the last 7 pixel rows come from a zero flush (input rows 768..774), so
 --     output row 767 is a full centred-Hilbert window and FRAME_DONE fires
 --     strictly after its final PIXEL_POOL BRESP.
 --   * RF/ACC/PIX bases, N_pw, GAIN_SHIFT, LOG_REF_PEAK and the element
 --     geometry are latched on the arm pulse; a register write during a frame
---     therefore cannot tear it (ADR-0003 2.1).
+--     therefore cannot tear it (ADR-0003 2.1).  The accumulator base gets the
+--     (FRAME_SEQ & 1) bank offset there too (A2), and ANGLE_COS_SIN/LOG_MODE
+--     are shadowed in cpcw_core for the same reason (A4).
+--   * CONTROL.SOFT_RESET is a *drained* abort (A3): stop issuing, keep the
+--     writers fed (zeros for the tail of an abandoned row), wait until all
+--     three masters are off the bus, then clear the FSM, `err_r` and the DMA
+--     engines' sticky errors.  The datapath is not reset.
 --
 -- The reader/writer handshakes are level-valid: this block never assumes a
 -- store has drained, it waits for the engine's own completion pulse.
@@ -54,6 +66,7 @@ entity cpcw_sequencer is
         -- ------------------------------------------------------------------
         enable      : in  std_logic;
         start       : in  std_logic;                    -- one-clock arm
+        soft_reset  : in  std_logic;                    -- one-clock drained abort
         n_pw        : in  unsigned(2 downto 0);
         gain_shift  : in  unsigned(4 downto 0);
         log_ref     : in  unsigned(17 downto 0);
@@ -114,6 +127,7 @@ entity cpcw_sequencer is
         f2s0_row_ready: in  std_logic;
         f2s0_done     : in  std_logic;
         f2s0_busy     : in  std_logic;
+        f2s0_axi_idle : in  std_logic := '1';
         f2s0_err      : in  std_logic;
         fill_rst      : out std_logic;
 
@@ -123,7 +137,13 @@ entity cpcw_sequencer is
         f2s1_dout   : in  std_logic_vector(63 downto 0);
         f2s1_dvalid : in  std_logic;
         f2s1_done   : in  std_logic;
+        f2s1_busy   : in  std_logic := '0';
+        f2s1_axi_idle : in std_logic := '1';
         f2s1_err    : in  std_logic;
+
+        -- Drain-latched abort to all three DMA engines (A3). One clock wide,
+        -- asserted only when nothing is on the bus.
+        dma_clr     : out std_logic;
 
         -- F2S_2 dual-stream writer
         f2s2_start   : out std_logic;
@@ -178,7 +198,8 @@ architecture rtl of cpcw_sequencer is
 
     type t_state is (
         IDLE, CLEAR, ANGLE_SETUP, ANGLE_PRE, ANGLE_PRE2, ROW_GEOM, ROW_WAIT,
-        APOD_LOAD, ROW_RUN, ROW_DRAIN, ROW_NEXT, ANGLE_END, FLUSH, FRAME_END
+        APOD_LOAD, ROW_RUN, ROW_DRAIN, ROW_NEXT, ANGLE_END, FLUSH, FRAME_END,
+        ABORT
     );
     signal state : t_state := IDLE;
 
@@ -188,6 +209,11 @@ architecture rtl of cpcw_sequencer is
     constant C_ANGLE_STRIDE : unsigned(31 downto 0) := to_unsigned(16#00070000#, 32);
     constant C_ACC_ROW      : unsigned(31 downto 0) := to_unsigned(1024, 32);
     constant C_PIX_ROW      : unsigned(31 downto 0) := to_unsigned(256, 32);
+    -- ACC0 -> ACC1 offset (ADR-0003 amendment 2026-12-12, A2). It is the
+    -- distance between the two documented bases (0x586000 - 0x460000), NOT one
+    -- bank size: ACC1 sits after the pixel banks and the Core 1 tables, so
+    -- adding 0xC0000 to ACC0 would land inside PIX_A.
+    constant C_ACC_BANK     : unsigned(31 downto 0) := to_unsigned(16#00126000#, 32);
 
     -- Latched frame configuration
     signal npw_l    : unsigned(2 downto 0) := to_unsigned(1, 3);
@@ -282,6 +308,16 @@ architecture rtl of cpcw_sequencer is
     signal pix_din     : std_logic_vector(63 downto 0) := (others => '0');
     signal pix_dvalid  : std_logic := '0';
 
+    -- Drain-latched abort (A3)
+    signal abort_run   : std_logic := '0';
+    signal dma_clr_r   : std_logic := '0';
+
+    -- F2S_2 ownership: exactly one of the two writers owns the port, and the
+    -- hand-off happens only at a drained boundary (ADR-0003 §5, A1).
+    signal acc_go      : std_logic;
+    signal pix_go      : std_logic;
+    signal port_owner_pix : std_logic;
+
     -- ACC writer: streaming feed + intra-angle bank ping-pong
     type t_aw_state is (AW_IDLE, AW_FEED);
     type t_res_base is array (0 to 1) of unsigned(31 downto 0);
@@ -304,7 +340,6 @@ architecture rtl of cpcw_sequencer is
     signal pf_beat     : unsigned(6 downto 0) := (others => '0');
     signal pf_done     : std_logic := '0';
     signal need_rd     : std_logic;
-    signal need_wr     : std_logic;
 
     -- ACC writer command/feed ports
     signal accw_start  : std_logic := '0';
@@ -443,8 +478,9 @@ begin
                 case aw_state is
                     when AW_IDLE =>
                         aw_mv     <= '0';
-                        if aw_outstanding = '0' and
-                           res_pending(to_integer(aw_next)) = '1' then
+                        -- acc_go is the arbiter's grant: the port is free, no
+                        -- pixel row is in flight, and this bank has a result.
+                        if acc_go = '1' then
                             aw_bank    <= aw_next;
                             accw_base  <= res_base(to_integer(aw_next));
                             accw_start <= '1';
@@ -501,13 +537,34 @@ begin
     accw_dvalid <= '1' when aw_state = AW_FEED and sk_n > 0 else '0';
 
     ---------------------------------------------------------------------------
+    -- F2S_2 arbitration (A1).  One port, two producers, one rule: the
+    -- accumulator has priority, and a pixel row may only start when no result
+    -- row is queued or in flight.  That is what makes the per-row sequence
+    -- "ACC row -> its BVALID -> pixel row -> its BVALID" hold on the final
+    -- angle, where both streams are live in the same 2,048-clock row.
+    ---------------------------------------------------------------------------
+    acc_go <= '1' when aw_state = AW_IDLE and aw_outstanding = '0' and
+                       pw_state = P_IDLE and
+                       res_pending(to_integer(aw_next)) = '1' else '0';
+
+    pix_go <= '1' when pix_en = '1' and pw_state = P_IDLE and pbuf_n > 0 and
+                       aw_state = AW_IDLE and aw_outstanding = '0' and
+                       res_pending = "00" and acc_go = '0' else '0';
+
+    -- Held for the whole of a pixel run: the start pulse is registered into
+    -- P_FEED, so `pw_state /= P_IDLE` covers every cycle the port is the pixel
+    -- writer's, including the cycle f2s2_start is high.
+    port_owner_pix <= '1' when pw_state /= P_IDLE else '0';
+
+    ---------------------------------------------------------------------------
     -- Pixel beat FIFO + writer.  The log pipeline is free-running (one code
     -- per 8 clocks), so a row's 32 beats must survive a random BRESP latency.
     -- Push and pop are in one process so `pbuf_n` has a single driver.
     ---------------------------------------------------------------------------
-    pix_din    <= pbuf(to_integer(pbuf_rp));
+    pix_din    <= pbuf(to_integer(pbuf_rp)) when pbuf_n > 0 else (others => '0');
     pix_dvalid <= '1' when pix_en = '1' and pw_state = P_FEED and
-                           pbuf_n > 0 and pix_fed < cols_beats else '0';
+                           (pbuf_n > 0 or abort_run = '1') and
+                           pix_fed < cols_beats else '0';
 
     process (clk)
         variable nnext : unsigned(5 downto 0);
@@ -528,34 +585,46 @@ begin
                 pix_start <= '0';
                 nnext := pbuf_n;
 
-                -- Push a packed beat whenever the log packer presents one.
-                if px_valid = '1' then
-                    if pbuf_n = 32 then
-                        pbuf_ovf <= '1';
-                    else
-                        pbuf(to_integer(pbuf_wp)) <= px_beat;
-                        pbuf_wp <= pbuf_wp + 1;
-                        nnext := nnext + 1;
-                        px_beats <= px_beats + 1;
+                if abort_run = '1' then
+                    -- An abandoned frame's beats are worthless and a started
+                    -- AXI run must never be left short of AWLEN, so the FIFO is
+                    -- dropped and the in-flight row is finished with zeros
+                    -- (pix_dvalid above).
+                    pbuf_wp  <= (others => '0');
+                    pbuf_rp  <= (others => '0');
+                    pbuf_n   <= (others => '0');
+                    pbuf_ovf <= '0';
+                else
+                    -- Push a packed beat whenever the log packer presents one.
+                    if px_valid = '1' then
+                        if pbuf_n = 32 then
+                            pbuf_ovf <= '1';
+                        else
+                            pbuf(to_integer(pbuf_wp)) <= px_beat;
+                            pbuf_wp <= pbuf_wp + 1;
+                            nnext := nnext + 1;
+                            px_beats <= px_beats + 1;
+                        end if;
                     end if;
+
+                    -- Pop on the writer's accepted handshake.
+                    if pix_dvalid = '1' and f2s2_dready = '1' then
+                        pbuf_rp <= pbuf_rp + 1;
+                        nnext := nnext - 1;
+                    end if;
+                    pbuf_n <= nnext;
                 end if;
 
-                -- Pop on the writer's accepted handshake.
-                if pix_dvalid = '1' and f2s2_dready = '1' then
-                    pbuf_rp <= pbuf_rp + 1;
-                    nnext := nnext - 1;
-                end if;
-                pbuf_n <= nnext;
-
-                if pix_en = '0' then
-                    pw_state <= P_IDLE;
-                    pix_fed  <= (others => '0');
+                if pix_en = '0' and pw_state = P_IDLE then
+                    -- Idle with no row in flight: nothing to do until the next
+                    -- frame enables the writer.
+                    pix_fed <= (others => '0');
                 else
                     case pw_state is
                         when P_IDLE =>
                             if pix_row >= resize(rows_cfg, 10) then
                                 pix_all_done <= '1';
-                            elsif pbuf_n > 0 then
+                            elsif pix_go = '1' then
                                 pix_start <= '1';
                                 pix_base  <= pix_l + pix_row_bytes;
                                 pix_fed   <= (others => '0');
@@ -587,16 +656,18 @@ begin
     end process;
 
     ---------------------------------------------------------------------------
-    -- F2S_2 output mux.  The two writers are mutually exclusive by angle.
+    -- F2S_2 output mux.  The two writers are mutually exclusive by ownership,
+    -- not by angle: the final angle drives both, one drained run at a time.
     ---------------------------------------------------------------------------
-    f2s2_din_m  <= pix_din    when pix_en = '1' else accw_din;
-    f2s2_dby_m  <= to_unsigned(8, 4) when pix_en = '1' else to_unsigned(8, 4);
-    f2s2_dv_m   <= pix_dvalid when pix_en = '1' else accw_dvalid;
+    f2s2_din_m  <= pix_din    when port_owner_pix = '1' else accw_din;
+    f2s2_dby_m  <= to_unsigned(8, 4) when port_owner_pix = '1' else to_unsigned(8, 4);
+    f2s2_dv_m   <= pix_dvalid when port_owner_pix = '1' else accw_dvalid;
 
-    f2s2_start    <= pix_start when pix_en = '1' else accw_start;
-    f2s2_is_pixel <= pix_en;
-    f2s2_base     <= pix_base when pix_en = '1' else accw_base;
-    f2s2_bytes    <= resize(cols_cfg, 20) when pix_en = '1' else to_unsigned(1024, 20);
+    f2s2_start    <= pix_start when port_owner_pix = '1' else accw_start;
+    f2s2_is_pixel <= port_owner_pix;
+    f2s2_base     <= pix_base when port_owner_pix = '1' else accw_base;
+    f2s2_bytes    <= resize(cols_cfg, 20) when port_owner_pix = '1'
+                     else to_unsigned(1024, 20);
     f2s2_din      <= f2s2_din_m;
     f2s2_dbytes   <= f2s2_dby_m;
     f2s2_dvalid   <= f2s2_dv_m;
@@ -683,6 +754,10 @@ begin
                 g_gain       <= (others => '0');
                 last_rmax    <= (others => '0');
                 err_r        <= '0';
+                abort_run    <= '0';
+                dma_clr_r    <= '0';
+                pacc_min     <= (others => '1');
+                pacc_max     <= (others => '0');
                 npw_l        <= to_unsigned(1, 3);
                 gain_l       <= (others => '0');
                 log_l        <= (others => '0');
@@ -707,6 +782,13 @@ begin
                 rowe_we    <= '0';
                 rowo_we    <= '0';
                 res_we     <= '0';
+                dma_clr_r  <= '0';
+
+                if soft_reset = '1' then
+                    -- Abort request: remembered until the drained ABORT state
+                    -- completes (A3).
+                    abort_run <= '1';
+                end if;
 
                 if f2s0_err = '1' or f2s1_err = '1' or f2s2_err = '1' then
                     err_r <= '1';
@@ -764,6 +846,9 @@ begin
                 end if;
 
                 if pv_d = '1' then
+                    -- The final angle feeds the Hilbert chain *and* writes its
+                    -- result row back, so ACC_POOL holds the whole N_pw-angle
+                    -- compound (ADR-0003 amendment 2026-12-12, A1).
                     if last_ang = '1' then
                         post_we     <= '1';
                         if row_i >= 7 then
@@ -774,16 +859,15 @@ begin
                         post_col    <= oc_d;
                         post_row    <= row_i(3 downto 0);
                         post_data   <= comb;
+                    end if;
+                    if oc_d(0) = '0' then
+                        rowe_we   <= '1';
+                        rowe_addr <= acc_bank & oc_d(7 downto 1);
+                        rowe_data <= comb;
                     else
-                        if oc_d(0) = '0' then
-                            rowe_we   <= '1';
-                            rowe_addr <= acc_bank & oc_d(7 downto 1);
-                            rowe_data <= comb;
-                        else
-                            rowo_we   <= '1';
-                            rowo_addr <= acc_bank & oc_d(7 downto 1);
-                            rowo_data <= comb;
-                        end if;
+                        rowo_we   <= '1';
+                        rowo_addr <= acc_bank & oc_d(7 downto 1);
+                        rowo_data <= comb;
                     end if;
                 end if;
 
@@ -802,22 +886,60 @@ begin
                 -----------------------------------------------------------------
                 -- Main FSM
                 -----------------------------------------------------------------
+                if abort_run = '1' and state /= IDLE and state /= ABORT then
+                    -- Freeze this cycle: no new command, no result hand-off.
+                    -- The ABORT state below owns the rest of the sequence.
+                    state    <= ABORT;
+                    das_run  <= '0';
+                    fill_rst <= '1';
+                else
                 case state is
                     when IDLE =>
                         frame_active <= '0';
                         das_run      <= '0';
                         pix_en       <= '0';
-                        if start = '1' and enable = '1' then
+                        -- A cleared error must not resurrect.  `err_r` is a
+                        -- level re-latch of the three engines' sticky error
+                        -- bits, so after a drained abort it would come back on
+                        -- the cycle before the engines' own `clr` lands and stay
+                        -- set for ever.  Hold it at 0 while every source is
+                        -- clear; each one is sticky in its own engine, so a
+                        -- real error is still remembered there (and re-latched
+                        -- here) until the next reset.
+                        if f2s0_err = '0' and f2s1_err = '0' and
+                           f2s2_err = '0' then
+                            err_r <= '0';
+                        end if;
+                        if abort_run = '1' then
+                            -- Abort that found the fabric already idle.  The
+                            -- FIFO's overflow flag is cleared by its own
+                            -- process (single driver), which also sees
+                            -- abort_run.
+                            abort_run <= '0';
+                            dma_clr_r <= '1';
+                            err_r     <= '0';
+                            fill_rst  <= '1';
+                        elsif start = '1' and enable = '1' then
                             -- Atomic frame latch (ADR-0003 2.1).
-                            if n_pw /= 0 then
-                                npw_l <= n_pw;
+                            if n_pw >= 5 then
+                                npw_l <= "101";
+                            elsif n_pw >= 3 then
+                                npw_l <= "011";
                             else
-                                npw_l <= to_unsigned(1, 3);
+                                npw_l <= "001";
                             end if;
                             gain_l  <= gain_shift;
                             log_l   <= log_ref;
                             rf_l    <= rf_pool;
-                            acc_l   <= acc_pool;
+                            -- ACC0/ACC1 by the same FRAME_SEQ parity the RF and
+                            -- pixel banks use, so a consumer reads the completed
+                            -- frame's compound from the same bank index it uses
+                            -- for the pixels (A2).
+                            if seq_cnt(0) = '1' then
+                                acc_l <= acc_pool + C_ACC_BANK;
+                            else
+                                acc_l <= acc_pool;
+                            end if;
                             pix_l   <= pix_pool;
                             xf_l    <= x_first;
                             pitch_l <= pitch_q6;
@@ -829,6 +951,9 @@ begin
                             pcol    <= (others => '0');
                             pbeat   <= (others => '0');
                             pix_en  <= '0';
+                            -- Per-frame debug rails (A5.5).
+                            pacc_min <= (others => '1');
+                            pacc_max <= (others => '0');
                             frame_active <= '1';
                             frame_start  <= '1';
                             clr_col  <= (others => '0');
@@ -951,14 +1076,13 @@ begin
                     when ROW_WAIT =>
                         -- The reader raises row_ready when write_k has reached
                         -- floor(row_max)+1, i.e. the interpolation partner of
-                        -- the last active tap is resident.  A compounded row
-                        -- also waits for its prefetched accumulator bank and
-                        -- for the result bank it is about to overwrite to have
-                        -- been drained by the writer.
+                        -- the last active tap is resident.  Every angle now
+                        -- writes its result row, so every row also waits for
+                        -- the prefetched accumulator bank and for the result
+                        -- bank it is about to overwrite to have been drained.
                         if f2s0_row_ready = '1' and
                            (need_rd = '0' or pf_done = '1') and
-                           (need_wr = '0' or
-                            res_pending(to_integer(acc_bank)) = '0') then
+                           res_pending(to_integer(acc_bank)) = '0' then
                             wait_cnt <= (others => '0');
                             state    <= ROW_RUN;
                         end if;
@@ -995,18 +1119,16 @@ begin
                         if out_count >= resize(cols_cfg, 9) and pv_d = '0' then
                             out_count <= (others => '0');
                             out_col   <= (others => '0');
-                            if angle_i = npw_l - 1 then
-                                state <= ROW_NEXT;
-                            else
-                                -- Hand the completed result row to the streaming
-                                -- writer; the write itself overlaps the next
-                                -- row's compute (ADR-0002 Amendment 7).
-                                res_we     <= '1';
-                                res_bank_w <= acc_bank;
-                                res_base_w <= acc_l +
-                                              shift_left(resize(row_i, 32), 10);
-                                state      <= ROW_NEXT;
-                            end if;
+                            -- Every angle hands its completed row to the
+                            -- streaming writer; the write overlaps the next
+                            -- row's compute (ADR-0002 Amendment 7).  On the
+                            -- final angle this is the write that makes
+                            -- ACC_POOL the full compound (A1).
+                            res_we     <= '1';
+                            res_bank_w <= acc_bank;
+                            res_base_w <= acc_l +
+                                          shift_left(resize(row_i, 32), 10);
+                            state      <= ROW_NEXT;
                         end if;
 
                     when ROW_NEXT =>
@@ -1027,9 +1149,17 @@ begin
                         -- final BRESP: `aw_outstanding` clears on the engine's
                         -- done pulse (WLAST is not completion) and
                         -- `res_pending` proves the last row was actually fed.
+                        --
+                        -- The final angle drains here too, before the pixel
+                        -- flush.  The flush feeds the pixel packer one row per
+                        -- `cols` clocks — up to eight times faster than a DAS
+                        -- row — and the 32-beat packer FIFO cannot hold four
+                        -- rows plus two accumulator rows' worth of port time.
+                        -- Draining first leaves the flush with the whole port,
+                        -- exactly as it had before A1, and makes FRAME_END's
+                        -- accumulator-drained condition trivially true.
                         if (f2s0_done = '1' or f2s0_busy = '0') and
-                           (angle_i = npw_l - 1 or
-                            (aw_outstanding = '0' and res_pending = "00")) then
+                           aw_outstanding = '0' and res_pending = "00" then
                             if angle_i = npw_l - 1 then
                                 fl_row <= (others => '0');
                                 fl_col <= (others => '0');
@@ -1060,30 +1190,57 @@ begin
                         end if;
 
                     when FRAME_END =>
-                        -- Wait for all 768 pixel rows and the final BRESP.
-                        if pix_all_done = '1' and pbuf_n = 0 then
+                        -- Wait for all 768 pixel rows and the final BRESP, and
+                        -- for the accumulator to be drained: the frame is not
+                        -- complete while any F2S_2 run is still outstanding.
+                        if pix_all_done = '1' and pbuf_n = 0 and
+                           aw_outstanding = '0' and res_pending = "00" then
                             frame_done   <= '1';
                             seq_cnt      <= seq_cnt + 1;
                             frame_active <= '0';
                             pix_en       <= '0';
                             state        <= IDLE;
                         end if;
+
+                    when ABORT =>
+                        -- Drained abort (A3).  Nothing new is issued; the
+                        -- writers finish whatever run they had started and the
+                        -- readers are allowed to park.  Only when all three
+                        -- masters are off the bus does the FSM clear — a
+                        -- transfer is never abandoned, and the datapath
+                        -- (das_array, ring, post chain) is not reset.
+                        fill_rst <= '1';
+                        das_run  <= '0';
+                        if f2s0_axi_idle = '1' and f2s1_axi_idle = '1' and
+                           f2s1_busy = '0' and
+                           aw_outstanding = '0' and res_pending = "00" and
+                           pw_state = P_IDLE and f2s2_busy = '0' then
+                            dma_clr_r    <= '1';
+                            abort_run    <= '0';
+                            err_r        <= '0';
+                            frame_active <= '0';
+                            pix_en       <= '0';
+                            out_col      <= (others => '0');
+                            out_count    <= (others => '0');
+                            state        <= IDLE;
+                        end if;
                 end case;
+                end if;
             end if;
         end if;
     end process;
 
     last_ang <= '1' when angle_i = npw_l - 1 else '0';
-    -- Every angle except the first reads the running compound; every angle
-    -- except the final one writes it back.  The final angle reads it so its
-    -- own DAS can be added before the Hilbert chain (N_pw = 1 is both).
+    -- Every angle except the first reads the running compound.  Every angle
+    -- *writes* it, including the final one, so ACC_POOL is the full compound
+    -- (ADR-0003 amendment 2026-12-12, A1).
     need_rd  <= '1' when angle_i /= 0 else '0';
-    need_wr  <= '1' when angle_i /= npw_l - 1 else '0';
 
     frame_seq <= seq_cnt;
     angle_seq <= angle_i;
     busy      <= '0' when state = IDLE else '1';
     err       <= err_r or pbuf_ovf;
+    dma_clr   <= dma_clr_r;
     dbg_state <= to_unsigned(t_state'pos(state), 5);
     dbg_pix_l <= pix_l;
     dbg_pix_base <= pix_base;

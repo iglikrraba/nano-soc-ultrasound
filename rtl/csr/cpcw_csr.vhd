@@ -8,15 +8,17 @@
 -- SAMPLES to prove the address map it compiled against is the one in front of
 -- it. Nothing in this block may be renumbered without a superseding ADR.
 --
---   0x000 VERSION          RO   0x0002_0000 (major 2: Q2.21 steering, lagged peak)
---   0x004 CONTROL          RW   [0] ENABLE, [1] SOFT_RESET (self-clearing),
---                               [2] IRQ_GLOBAL_EN, [3] SINGLE_SHOT (one arm)
---   0x008 STATUS           RO   [0] BUSY, [1] IDLE, [2] TABLE_LOADED,
---                               [3] ACC_IN_DDR, [4] ERR_BVALID
+--   0x000 VERSION          RO   0x0002_0100 (major 2: banked ACC, W1S IRQ mask)
+--   0x004 CONTROL          RW   [0] ENABLE, [1] SOFT_RESET (self-clearing,
+--                               drained abort), [2] IRQ_GLOBAL_EN,
+--                               [3] SINGLE_SHOT (one arm)
+--   0x008 STATUS           RO   [0] BUSY, [1] IDLE, [2] TABLE_LOADED (all ten
+--                               ANGLE_COS_SIN words written), [3] ACC_IN_DDR,
+--                               [4] ERR_BVALID
 --   0x00C IRQ_STATUS       W1C  [0] frame done Core 1, [1] frame done Core 0,
 --                               [2] error
---   0x010 IRQ_ENABLE       RW   same three bits; reset masked (0)
---   0x014 N_PW             RW   {1,3,5}
+--   0x010 IRQ_ENABLE       W1S  same three bits; read = mask, reset masked (0)
+--   0x014 N_PW             RW   clamped to {1,3,5} on write
 --   0x018 FRAME_SEQ        RO   frame in PIXEL_POOL
 --   0x01C ANGLE_SEQ        RO   angle index in flight
 --   0x020 ANGLE_TABLE      RW   5 x u32 Q1.15 rad (0x020..0x033)
@@ -27,7 +29,8 @@
 --   0x048 ELEMENTS         RO   128
 --   0x04C SAMPLES          RO   1,792  (n_ax, not the 512-deep ring)
 --   0x050 RF_POOL          RW   RF bank base for the next frame
---   0x054 ACC_POOL         RW   int32 accumulator pool base
+--   0x054 ACC_POOL         RW   ACC0 base; the sequencer adds (FRAME_SEQ & 1)
+--                               * 0xC0000 for the bank
 --   0x058 PIXEL_POOL       RW   PIX bank base for the next frame
 --   0x05C FRAME_COUNT      RO   completed-frame count
 --   0x060 DROP_COUNT       RW   host-ingest drops, last frame
@@ -36,6 +39,7 @@
 --   0x070 ANGLE_COS_SIN    RW   10 x i32 Q2.21, interleaved (cos,sin) per angle
 --   0x098 LOG_REF_PEAK     RW   raw Q0 envelope peak, 18-bit, one frame lagged
 --   0x09C FRAME_PEAK_ENV   RO   envelope peak of the last frame (18-bit)
+--   0x0A0 IRQ_ENABLE_CLR   W1C  clears IRQ_ENABLE bits; reads 0
 --
 -- STATUS is read-only; its sticky bits (TABLE_LOADED, ACC_IN_DDR, ERR_BVALID)
 -- are cleared by CONTROL.SOFT_RESET, never by a write to STATUS. IRQ_STATUS is
@@ -109,6 +113,9 @@ entity cpcw_csr is
         -- Datapath control
         enable      : out std_logic;
         start       : out std_logic;
+        -- One-clock pulse on a CONTROL write with bit 1 set (the drained abort
+        -- command, ADR-0003 amendment 2026-12-12 A3). Not stored.
+        soft_reset  : out std_logic;
         n_pw        : out unsigned(2 downto 0);
         gain_shift  : out unsigned(4 downto 0);
         debug_x2    : out std_logic;
@@ -123,6 +130,11 @@ entity cpcw_csr is
         tx_q6       : out t_tx_q6;
         cos_q21     : out signed(23 downto 0);
         sin_q21     : out signed(23 downto 0);
+        -- All five Q2.21 pairs, for the frame-start shadow (A4). The muxed
+        -- pair above stays for the AXI harness and for a static single-angle
+        -- probe; the datapath uses the shadow.
+        cos_all     : out t_q21_arr;
+        sin_all     : out t_q21_arr;
         x_first     : out t_x_arr;
         log_ref     : out unsigned(17 downto 0);
         -- Angle whose Q2.21 cos/sin pair the delay engine is using. The
@@ -184,7 +196,7 @@ end entity cpcw_csr;
 
 architecture rtl of cpcw_csr is
 
-    constant C_VERSION : std_logic_vector(31 downto 0) := x"0002_0000";
+    constant C_VERSION : std_logic_vector(31 downto 0) := x"0002_0100";
 
     -- Geometry reported to the driver. These are the values in
     -- sw/include/us_csr_map.h, derived from cpcw_pkg so they cannot drift.
@@ -250,12 +262,18 @@ architecture rtl of cpcw_csr is
     signal log_mode_r    : std_logic := '0';
     signal start_r       : std_logic := '0';
     signal dbg_ovr       : std_logic := '0';
+    signal any_err_d     : std_logic := '0';   -- rising-edge detect for ERR
 
     type t_u32_arr5  is array (0 to 4) of std_logic_vector(31 downto 0);
     type t_u32_arr10 is array (0 to 9) of std_logic_vector(31 downto 0);
 
     signal angle_tbl : t_u32_arr5 := (others => (others => '0'));
     signal cos_sin   : t_u32_arr10 := (others => (others => '0'));
+    -- Which of the ten Q2.21 words have been written since reset. TABLE_LOADED
+    -- is "all ten seen", not "any Q1.15 word seen": the delay engine multiplies
+    -- with ANGLE_COS_SIN, so that is the table whose completeness matters
+    -- (ADR-0003 amendment 2026-12-12, A5.4).
+    signal cs_seen   : std_logic_vector(9 downto 0) := (others => '0');
 
     signal rf_pool_r   : std_logic_vector(31 downto 0) := (others => '0');
     signal acc_pool_r  : std_logic_vector(31 downto 0) := (others => '0');
@@ -338,6 +356,8 @@ begin
         variable soft : boolean;
         variable m    : std_logic_vector(31 downto 0);
         variable idx  : natural;
+        variable seen : std_logic_vector(9 downto 0);
+        variable npw_v : std_logic_vector(2 downto 0);
     begin
         if rising_edge(clk) then
             if rst_n = '0' then
@@ -350,8 +370,10 @@ begin
                 log_mode_r    <= '0';
                 start_r       <= '0';
                 dbg_ovr       <= '0';
+                any_err_d     <= '0';
                 angle_tbl     <= (others => (others => '0'));
                 cos_sin       <= (others => (others => '0'));
+                cs_seen       <= (others => '0');
                 rf_pool_r     <= (others => '0');
                 acc_pool_r    <= (others => '0');
                 pix_pool_r    <= (others => '0');
@@ -419,11 +441,24 @@ begin
                             irq_status_r <= irq_status_r and
                                             not (wdata(2 downto 0) and m(2 downto 0));
                         when 16#010# =>
-                            irq_enable_r <= (irq_enable_r and not m(2 downto 0)) or
-                                            (wdata(2 downto 0) and m(2 downto 0));
+                            -- IRQ_ENABLE is write-1-to-SET (A5.1). A store can
+                            -- only add enables, so Core 1's bit 0 and Core 0's
+                            -- bits 1-2 cannot lose each other to a lost
+                            -- read-modify-write.
+                            irq_enable_r <= irq_enable_r or (wdata(2 downto 0) and m(2 downto 0));
                         when 16#014# =>
-                            npw_r <= (npw_r and not m(2 downto 0)) or
+                            -- N_PW is clamped to {1, 3, 5} on write (A5.2), so a
+                            -- stored 6/7 can never walk a sixth angle past the
+                            -- five-entry ANGLE_COS_SIN table or the RF arena.
+                            npw_v := (npw_r and not m(2 downto 0)) or
                                      (wdata(2 downto 0) and m(2 downto 0));
+                            if unsigned(npw_v) <= 1 then
+                                npw_r <= "001";
+                            elsif unsigned(npw_v) <= 3 then
+                                npw_r <= "011";
+                            else
+                                npw_r <= "101";
+                            end if;
                         when 16#018# | 16#01C# =>
                             null;                       -- FRAME_SEQ / ANGLE_SEQ RO
                         when 16#038# =>
@@ -445,6 +480,10 @@ begin
                         when 16#098# =>
                             logref_r <= (logref_r and not m(17 downto 0)) or
                                         (wdata(17 downto 0) and m(17 downto 0));
+                        when 16#0A0# =>
+                            -- IRQ_ENABLE_CLR: write-1-to-clear (A5.1).
+                            irq_enable_r <= irq_enable_r and
+                                            not (wdata(2 downto 0) and m(2 downto 0));
                         ---------------------------------------------------------
                         -- Provisional Phase-0 debug block
                         ---------------------------------------------------------
@@ -476,15 +515,20 @@ begin
                                 idx := (addr_i - 16#020#) / 4;
                                 angle_tbl(idx) <= merge_strb(angle_tbl(idx),
                                                              wdata, strb);
-                                -- Any write to the Q1.15 table means the
-                                -- angle set has been programmed (the driver
-                                -- writes both tables in one pass).
-                                status_sticky(0) <= '1';
                             elsif addr_i >= 16#070# and addr_i <= 16#097# and
                                   (addr_i mod 4) = 0 then
                                 idx := (addr_i - 16#070#) / 4;
                                 cos_sin(idx) <= merge_strb(cos_sin(idx),
                                                            wdata, strb);
+                                -- TABLE_LOADED means "all ten Q2.21 words
+                                -- written", because these are the coefficients
+                                -- the delay engine multiplies with (A5.4).
+                                seen := cs_seen;
+                                seen(idx) := '1';
+                                cs_seen <= seen;
+                                if seen = "1111111111" then
+                                    status_sticky(0) <= '1';
+                                end if;
                             elsif addr_i >= 16#120# and addr_i <= 16#15C# and
                                   (addr_i mod 4) = 0 then
                                 idx := (addr_i - 16#120#) / 4;
@@ -506,7 +550,10 @@ begin
                     frame_cnt     <= (others => '0');
                     start_r       <= '0';
                     dbg_ovr       <= '0';
+                    cs_seen       <= (others => '0');
                 end if;
+
+                any_err_d <= any_err;
 
                 -- 3. Sticky events / interrupt sources, after the W1C clear.
                 if frame_done = '1' then
@@ -517,7 +564,14 @@ begin
                 if f2s2_done = '1' then
                     status_sticky(1) <= '1';  -- ACC_IN_DDR (final BVALID seen)
                 end if;
-                if any_err = '1' then
+                -- The error flags latch on the *rising edge* of `any_err`, not
+                -- on its level.  The fabric's error source is sticky until
+                -- SOFT_RESET, and since A3 the reset is a drained command: the
+                -- source stays high for the whole drain, so a level latch
+                -- re-armed the bit on every clock after the reset was written
+                -- and software was left staring at an error the fabric had
+                -- already cleared (ADR-0003 amendment 2026-12-12, A3/A5).
+                if any_err = '1' and any_err_d = '0' then
                     irq_status_r(2)  <= '1';
                     status_sticky(2) <= '1';  -- ERR_BVALID
                 end if;
@@ -616,6 +670,10 @@ begin
     ---------------------------------------------------------------------------
     enable     <= ctrl_r(0);
     start      <= start_r;
+    -- Same condition the write decode uses for `soft`: CONTROL byte 0 with
+    -- bit 1 set. One fabric clock wide, never stored.
+    soft_reset <= '1' when we = '1' and addr_i = 16#004# and strb(0) = '1' and
+                           wdata(1) = '1' else '0';
     n_pw       <= unsigned(npw_r);
     gain_shift <= unsigned(gain_r);
     debug_x2   <= log_mode_r;
@@ -628,6 +686,11 @@ begin
     -- table is programmed for the per-angle walk.
     cos_q21 <= signed(cos_sin(2 * to_integer(angle_sel))(23 downto 0));
     sin_q21 <= signed(cos_sin(2 * to_integer(angle_sel) + 1)(23 downto 0));
+
+    gen_cos_sin_all : for a in 0 to C_ANGLES_MAX-1 generate
+        cos_all(a) <= signed(cos_sin(2 * a)(23 downto 0));
+        sin_all(a) <= signed(cos_sin(2 * a + 1)(23 downto 0));
+    end generate gen_cos_sin_all;
 
     log_ref <= unsigned(logref_r);
 
