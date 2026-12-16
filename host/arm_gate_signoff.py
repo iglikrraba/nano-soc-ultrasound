@@ -103,6 +103,14 @@ class Aggregate:
     telemetry: int = 0
     drops_first: int | None = None
     drops_last: int = 0
+    #: Frames after the first that carried a non-zero ``drops``. ``drops`` is
+    #: a *level* - the daemon writes the missing-datagram count of the last
+    #: ingest frame (``US_IOCTL_SET_DROPS``) - not a counter like
+    #: ``frames_missed``: a frame lost in the middle of the window leaves
+    #: ``drops_first == drops_last == 0``, which a first/last delta cannot
+    #: see. The first record may inherit the previous partial frame's count
+    #: and is not counted.
+    drops_frames: int = 0
     missed_first: int | None = None
     missed_last: int = 0
     t_first: float | None = None
@@ -115,7 +123,8 @@ class Aggregate:
 
     def observe(self, hdr: proto.FrameHeader, crc_ok: bool, t: float,
                 want_n_pw: int | None = None) -> None:
-        if self.frames == 0:
+        first = self.frames == 0
+        if first:
             self.drops_first = hdr.drops
             self.missed_first = hdr.frames_missed
             self.t_first = t
@@ -123,6 +132,8 @@ class Aggregate:
         self.t_last = t
         self.drops_last = hdr.drops
         self.missed_last = hdr.frames_missed
+        if not first and hdr.drops:
+            self.drops_frames += 1
         self.stale += int(hdr.stale_rf)
         self.crc_bad += int(not crc_ok)
         self.gate_frames += int(hdr.arm_gate)
@@ -139,9 +150,15 @@ class Aggregate:
 
     @property
     def drops_delta(self) -> int:
+        """Signed change of the ``drops`` level, first frame to last.
+
+        Reporting only: the gate is ``drops_frames`` (see the field comment).
+        ``drops`` is a level, so the difference is signed - an inherited
+        first-frame count that clears reads as a drop, not as 2**32 - n.
+        """
         if self.drops_first is None:
             return 0
-        return (self.drops_last - self.drops_first) & 0xFFFFFFFF
+        return self.drops_last - self.drops_first
 
     @property
     def missed_delta(self) -> int:
@@ -167,6 +184,7 @@ class ModeResult:
     gate_frames: int
     telemetry: int
     drops_delta: int
+    drops_frames: int
     missed_delta: int
     post_stop: int
     gate_active: bool
@@ -190,6 +208,7 @@ class ModeResult:
             "gate_frames": self.gate_frames,
             "telemetry_valid": self.telemetry,
             "drops_delta": self.drops_delta,
+            "drops_frames": self.drops_frames,
             "frames_missed_delta": self.missed_delta,
             "post_stop": self.post_stop,
             "gate_active": self.gate_active,
@@ -232,8 +251,13 @@ def evaluate(n_pw: int, agg: Aggregate, ack: proto.ControlPacket, *,
         fails.append(f"{agg.no_gate} frame(s) lacked ARM_GATE")
     if agg.crc_bad:
         fails.append(f"{agg.crc_bad} frame(s) failed the payload CRC")
-    if agg.drops_delta:
-        fails.append(f"ingest drops moved by {agg.drops_delta}")
+    # `drops` is a per-frame level, not a counter: every frame after the
+    # first has to be complete. (The first may inherit the count of the
+    # partial frame that preceded this window.) A first/last delta misses a
+    # frame lost in the middle of the window.
+    if agg.drops_frames or (agg.frames > 1 and agg.drops_last):
+        fails.append(f"{max(agg.drops_frames, 1)} frame(s) carried ingest "
+                     "drops: the RF bank was incomplete")
     if agg.missed_delta:
         fails.append(f"frames_missed moved by {agg.missed_delta}")
     if agg.wrong_n_pw:
@@ -257,6 +281,7 @@ def evaluate(n_pw: int, agg: Aggregate, ack: proto.ControlPacket, *,
         npw=n_pw, expected_fps=want, observed_fps=agg.fps,
         frames=agg.frames, stale=agg.stale, gate_frames=agg.gate_frames,
         telemetry=agg.telemetry, drops_delta=agg.drops_delta,
+        drops_frames=agg.drops_frames,
         missed_delta=agg.missed_delta, post_stop=agg.post_stop,
         gate_active=gate_active, check_ref_ok=check_ref_ok,
         has_walls_frames=agg.walls_frames,

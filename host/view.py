@@ -334,6 +334,23 @@ class NullSink:
         pass
 
 
+def frame_status(h: proto.FrameHeader) -> str:
+    """Tags for a frame whose RF is not trustworthy, whatever the tracker says.
+
+    ``STALE_RF``: the fabric re-beamformed old DDR (no new RF arrived).
+    ``DROPS``: an ingest frame was published incomplete, so the bank held
+    stale rows where datagrams were missing. Both have a valid payload CRC -
+    only these fields say the pixels are not the current acquisition, so the
+    text HUD must carry them as words, not as ``flags 0x11`` / ``drops 4``.
+    """
+    tags = []
+    if h.stale_rf:
+        tags.append("[STALE RF]")
+    if h.drops:
+        tags.append(f"[DROPS {h.drops}]")
+    return " ".join(tags)
+
+
 def tracker_status(h: proto.FrameHeader) -> str:
     """Short operator tags for a tracker frame, in severity order."""
     tags = []
@@ -361,8 +378,13 @@ class LumenStrip:
 
     def append(self, rec: proto.FrameRecord) -> None:
         h = rec.header
+        # A diameter measured on stale or partial RF is not a sample of the
+        # waveform: leave a gap, exactly as for a frame without walls, rather
+        # than drawing a chord (or a flat line) through data that is not a
+        # measurement of the current acquisition.
+        usable = h.has_walls and not h.stale_rf and not h.drops
         self.points.append(
-            (h.frame_seq, h.lumen_diameter_mm if h.has_walls else None))
+            (h.frame_seq, h.lumen_diameter_mm if usable else None))
 
     def segments(self) -> list[tuple[list[int], list[float]]]:
         out: list[tuple[list[int], list[float]]] = []
@@ -426,7 +448,7 @@ def hud_text(rec: proto.FrameRecord | None, slot: FrameSlot) -> str:
         f"flags 0x{h.flags:02x}  lumen {lumen}  "
         f"wall {h.wall_velocity_mm_s:+.2f} mm/s"
     )
-    status = tracker_status(h)
+    status = " ".join(s for s in (frame_status(h), tracker_status(h)) if s)
     return f"{text}  {status}" if status else text
 
 
@@ -638,8 +660,9 @@ def run_gui(args) -> int:  # pragma: no cover - needs a display
             h = rec.header
             hud.set(hud_text(rec, slot))
             title = f"frame {h.frame_seq}"
-            if h.stale_rf:
-                title += "  [STALE RF]"
+            status = frame_status(h)
+            if status:
+                title += "  " + status
             status = tracker_status(h)
             if status:
                 title += "  " + status
@@ -742,8 +765,9 @@ def parse_args(argv=None):
                     help="save the current frame as a 1:1 mm PNG (the GUI's "
                          "'Save PNG' button uses this path when given)")
     ap.add_argument("--csv", default="",
-                    help="append per-frame telemetry to this CSV, written on "
-                         "the reader thread so the GUI cannot drop rows")
+                    help="write per-frame telemetry to this CSV (recreated on "
+                         "every start), on the reader thread so the GUI "
+                         "cannot drop rows")
     if argv is None:
         argv = sys.argv[1:]
     args = ap.parse_args(_join_negative_angle_values(list(argv)))

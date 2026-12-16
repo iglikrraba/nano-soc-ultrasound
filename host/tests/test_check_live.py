@@ -7,6 +7,7 @@ import threading
 import time
 
 import numpy as np
+import pytest
 
 from host import check_live, display as proto
 
@@ -71,6 +72,7 @@ def test_live_run_passes(capsys):
     assert "PASS  seq" in out
     assert "PASS  fresh" in out
     assert "PASS  telemetry" in out
+    assert "PASS  drops" in out
     assert "PASS  scan" in out
     assert "0 failure(s)" in out
 
@@ -129,3 +131,38 @@ def test_telemetry_lag_survives_the_wrap():
     recs[1].header.telemetry_frame_seq = 65535
     check_live.check_telemetry(rep, recs)
     assert rep.failures == 0
+
+
+def test_ingest_drops_are_a_failure(capsys):
+    """A frame with missing datagrams still has a valid CRC and plausible
+    pixels; `drops` is the only wire fact that says it is incomplete."""
+    recs = []
+    for seq in range(2, 7):
+        rec = _record(seq, pixels=_pixels(seq))
+        rec.header.drops = 12 if seq == 4 else 0
+        recs.append(rec)
+    daemon = FakeDaemon(recs)
+    daemon.start()
+    try:
+        rc = check_live.main(["--host", "127.0.0.1", "--port", str(daemon.port),
+                              "--frames", "5", "--timeout", "5"])
+    finally:
+        daemon.join(timeout=2)
+    out = capsys.readouterr().out
+    assert rc == 1
+    assert "FAIL  drops" in out
+
+
+def test_rate_expectation_is_the_locked_paced_slot():
+    """check_live must not print an expected rate from a retired slot.
+
+    17.2 ms/angle predates the Path A pacing; the live tools all pace at
+    probe.silicon_angle_period_ns (18 / 18 / 19 ms = 55.56 / 18.52 / 10.53
+    FPS), and check_live's expected rate has to come from the same place.
+    """
+    from host import probe
+
+    for n_pw in (1, 3, 5):
+        assert check_live.EXPECTED_FPS[n_pw] == pytest.approx(
+            probe.silicon_n_pw_fps(n_pw))
+    assert check_live.EXPECTED_FPS[1] == pytest.approx(55.56, abs=0.01)

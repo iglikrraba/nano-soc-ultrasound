@@ -277,6 +277,36 @@ def test_hud_reports_the_contract_fields():
         assert field in txt, (field, txt)
 
 
+def test_hud_tags_stale_and_incomplete_frames():
+    """A text HUD is the whole display over SSH: a frame of old or partial
+    RF must be tagged, not left as `flags 0x11` / `drops 4` for the operator
+    to decode."""
+    slot = view.FrameSlot()
+    assert "[STALE RF]" in view.hud_text(_record(9, stale=True), slot)
+    lossy = _record(10)
+    lossy.header.drops = 4
+    txt = view.hud_text(lossy, slot)
+    assert "[DROPS 4]" in txt and "drops 4" in txt
+    clean = view.hud_text(_record(11), slot)
+    assert "[STALE RF]" not in clean and "[DROPS" not in clean
+
+
+def test_lumen_strip_breaks_the_line_on_stale_or_incomplete_frames():
+    """A diameter measured on stale or partial RF is not a sample of the
+    waveform: store a gap, exactly as for a frame without walls."""
+    strip = view.LumenStrip(maxlen=8)
+    for seq in range(1, 7):
+        rec = _record(seq)
+        if seq == 3:
+            rec.header.flags |= proto.FLAG_STALE_RF
+        if seq == 5:
+            rec.header.drops = 2
+        strip.append(rec)
+    values = [v for _seq, v in strip.points]
+    assert values == [6.25, 6.25, None, 6.25, None, 6.25]
+    assert len(strip.segments()) == 3
+
+
 def test_no_gui_reads_and_sends_control(capsys):
     records = [_record(i) for i in range(1, 4)]
     daemon = FakeDaemon(records, chunk=4096)   # forces header/payload splits

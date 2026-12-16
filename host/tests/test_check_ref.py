@@ -22,17 +22,19 @@ from host import display as proto
 
 def _record(seq: int, *, stale: bool = False, fill: int = 0,
             arm_gate: bool = False,
-            missed: int = 0) -> proto.FrameRecord:
+            missed: int = 0, drops: int = 0) -> proto.FrameRecord:
     pix = bytes([fill]) * proto.PIX_BYTES
     flags = 0
     if stale:
         flags |= proto.FLAG_STALE_RF
     if arm_gate:
         flags |= proto.FLAG_ARM_GATE
+    if drops:
+        flags |= proto.FLAG_FRAME_INCOMPLETE
     hdr = proto.FrameHeader(
         frame_seq=seq, n_pw=1, angle_mask=1, peak_env=1234,
         payload_crc32=proto.crc32_ieee(pix), scan_us=1000, flags=flags,
-        frames_missed=missed,
+        frames_missed=missed, drops=drops,
     )
     return proto.FrameRecord(hdr, pix)
 
@@ -41,11 +43,12 @@ class FakeDisplay(threading.Thread):
     """Accept one client, ACK its control, stream records, then close."""
 
     def __init__(self, records, *, ack: bool = True,
-                 linger: float = 0.0) -> None:
+                 linger: float = 0.0, ack_flags: int | None = None) -> None:
         super().__init__(daemon=True)
         self.records = records
         self.ack = ack
         self.linger = linger
+        self.ack_flags = ack_flags
         self.srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
         self.srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
         self.srv.bind(("127.0.0.1", 0))
@@ -65,7 +68,9 @@ class FakeDisplay(threading.Thread):
             ctrl = proto.ControlPacket.from_bytes(self.ctrl)
             if self.ack:
                 ack = proto.ControlPacket(seq=ctrl.seq, type=proto.CTRL_ACK,
-                                          flags=proto.ACK_OK)
+                                          flags=(proto.ACK_OK
+                                                 if self.ack_flags is None
+                                                 else self.ack_flags))
                 conn.sendall(ack.to_bytes())
             for rec in self.records:
                 conn.sendall(rec.to_bytes())

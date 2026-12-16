@@ -9,6 +9,11 @@
 What it asserts (each one is a wire fact, not an opinion):
 
 freshness   every frame captured *while RF is streaming* has ``STALE_RF == 0``.
+            A ``STALE_RF`` record after the first fresh frame fails the capture
+            (under the arm gate, any ``STALE_RF`` record at all does: no frame
+            runs without an ``ARM``). Only a legacy daemon's *leading* stale
+            records are skipped: it re-arms on ``FRAME_DONE`` and keeps
+            re-beamforming the old bank until the new RF arrives.
             After the sender stops, exactly one of two things must happen:
             with the ADR-0004 arm gate on (frame flag ``ARM_GATE``) the frames
             the fabric had already armed still complete, so at most
@@ -17,8 +22,12 @@ freshness   every frame captured *while RF is streaming* has ``STALE_RF == 0``.
             or any post-stop ``STALE_RF``, is a gate breach. Without the gate
             the driver keeps re-arming and the daemon must export one
             ``STALE_RF == 1`` frame, which is the C3 detection.
-integrity   ``crc_ok`` on every frame, ``drops == 0``, ``frames_missed == 0``
-            in the header that Core 0 fills from the fabric.
+integrity   ``crc_ok`` on every frame; ``drops == 0`` on every frame after the
+            first and ``frames_missed`` unchanged over the capture, in the
+            header that Core 0 fills from the fabric. ``drops`` is a *level*
+            (the last ingest frame's missing-datagram count), so a frame lost
+            in the middle of the run does not show on the scored frame and
+            every frame has to be judged.
 image       1:1 mm aspect (38.1 x 30.0 mm), the actual pixel bank, with the
             tracker walls drawn when the header carries them.
 
@@ -67,6 +76,11 @@ def _collect(host: str, port: int, ctrl: proto.ControlPacket,
     fresh_t: list[float] = []
     post_stop: list[proto.FrameRecord] = []
     stale: proto.FrameRecord | None = None
+    # STALE_RF records seen while RF was streaming. The collector cannot put
+    # them in `fresh` (the legacy path needs the non-stale ones), but it must
+    # not hide them either: skipping them silently made "stale: during stream
+    # 0" a tautology and a C3 breach a PASS.
+    stale_during = 0
     gated = False
     sender = None
     with socket.create_connection((host, port), timeout=5.0) as sock:
@@ -93,7 +107,15 @@ def _collect(host: str, port: int, ctrl: proto.ControlPacket,
                     raise ConnectionError("display stream closed")
                 for rec in reader.feed(data):
                     if rec.header.stale_rf:
-                        # Old frame from before the control took effect.
+                        # A legacy daemon re-arms on FRAME_DONE, so records
+                        # before the first fresh frame are the old bank it
+                        # kept re-beamforming until the new RF arrived: warm-
+                        # up, not a breach. After the first fresh frame - and
+                        # under the arm gate, where no frame runs without an
+                        # ARM, from the very first record - a stale record is
+                        # the C3 failure this capture exists to catch.
+                        if fresh or ack.arm_gate:
+                            stale_during += 1
                         continue
                     fresh.append(rec)
                     fresh_t.append(time.monotonic())
@@ -136,7 +158,7 @@ def _collect(host: str, port: int, ctrl: proto.ControlPacket,
     span = fresh_t[-1] - fresh_t[0] if len(fresh_t) > 1 else 0.0
     fps = (len(fresh) - 1) / span if span > 0 else 0.0
     return {"fresh": fresh, "stale": stale, "post_stop": post_stop,
-            "gated": gated, "fps": fps}
+            "gated": gated, "fps": fps, "stale_during": stale_during}
 
 
 def validate(result: dict, n_pw: int,
@@ -146,9 +168,19 @@ def validate(result: dict, n_pw: int,
     gated = bool(result.get("gated", False))
     hdr = fresh[-1].header
     crc_bad = sum(0 if r.crc_ok else 1 for r in fresh)
-    stale_during = sum(1 for r in fresh if r.header.stale_rf)
+    # `stale_during` is what _collect() skipped; a stale record inside
+    # `fresh` cannot come from the collector, but a hand-built result (a
+    # test, or a future caller) must still fail on one.
+    stale_during = max(sum(1 for r in fresh if r.header.stale_rf),
+                       int(result.get("stale_during", 0)))
     post_stop_stale = sum(1 for r in post_stop if r.header.stale_rf)
     drops = hdr.drops
+    # `drops` is a level: the missing-datagram count of the last ingest
+    # frame, copied into every frame the fabric completes until the next
+    # ingest completion. A frame lost in the middle of the run therefore
+    # leaves the scored (last) frame at drops == 0, so judge every frame
+    # after the first (the first may inherit the previous partial frame).
+    drops_frames = sum(1 for r in fresh[1:] if r.header.drops != 0)
     # frames_missed is cumulative since the daemon started; a sign-off run
     # must not fail because an earlier acquisition missed a frame, nor pass
     # because the counter was already high. Only the delta over this capture
@@ -162,7 +194,8 @@ def validate(result: dict, n_pw: int,
     else:
         idle_ok = stale is not None
     ok = (crc_bad == 0 and stale_during == 0 and idle_ok
-          and drops == 0 and missed == 0 and hdr.n_pw == n_pw)
+          and drops == 0 and drops_frames == 0 and missed == 0
+          and hdr.n_pw == n_pw)
     stats = {
         "frames": len(fresh), "crc_bad": crc_bad,
         "stale_during_stream": stale_during,
@@ -171,7 +204,8 @@ def validate(result: dict, n_pw: int,
         "post_stop": len(post_stop),
         "post_stop_stale": post_stop_stale,
         "idle_export": bool(post_stop),
-        "drops": drops, "frames_missed": missed,
+        "drops": drops, "drops_frames": drops_frames,
+        "frames_missed": missed,
         "frames_missed_total": missed_total,
         "peak_env": hdr.peak_env, "mean": float(fresh[-1].image().mean()),
         "p1": float(np.percentile(fresh[-1].image(), 1)),
@@ -243,7 +277,8 @@ def run_capture(args, source: str, n_pw: int, out: str,
     ok, st = validate(result, n_pw, allow_post_stop=args.allow_post_stop)
     print(f"   frames {st['frames']} @ {st['fps']} FPS, "
           f"peak {st['peak_env']}, mean {st['mean']:.2f} "
-          f"(p1 {st['p1']:.0f}, p99 {st['p99']:.0f}), drops {st['drops']}, "
+          f"(p1 {st['p1']:.0f}, p99 {st['p99']:.0f}), drops {st['drops']} "
+          f"({st['drops_frames']} frame(s) with drops in stream), "
           f"missed {st['frames_missed']}, crc_bad {st['crc_bad']}")
     if st["arm_gate"]:
         print(f"   stale: during stream {st['stale_during_stream']}, "

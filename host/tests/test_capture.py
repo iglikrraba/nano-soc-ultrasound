@@ -92,6 +92,94 @@ def test_validate_rejects_a_stale_frame_inside_the_stream():
     assert not ok
 
 
+def _capture_main(daemon, udp_sink, frames="4"):
+    return cap.main(["--host", "127.0.0.1", "--port", str(daemon.port),
+                     "--rf-port", str(udp_sink), "--source", "chirp",
+                     "--n-pw", "1", "--frames", frames,
+                     "--idle-timeout", "1.0"])
+
+
+def test_validate_counts_the_stale_records_the_collector_skipped():
+    """`_collect` never puts a STALE_RF record in `fresh`, so the per-record
+    count in validate() alone is a tautology: the collector has to report
+    what it skipped."""
+    fresh = [_record(i, arm_gate=True) for i in (1, 3, 4, 5)]
+    ok, st = cap.validate({"fresh": fresh, "stale": None, "post_stop": [],
+                           "gated": True, "fps": 55.0, "stale_during": 1}, 1)
+    assert not ok
+    assert st["stale_during_stream"] == 1
+
+
+def test_capture_fails_on_a_stale_frame_inside_the_stream(udp_sink, capsys):
+    """A STALE_RF record between two fresh ones is a C3 breach, not warm-up.
+
+    The collector used to skip every stale record, so `stale: during stream
+    0 ... PASS` was printed for a run that had exported a frame of old DDR.
+    """
+    records = [_record(1, arm_gate=True), _record(2, arm_gate=True, stale=True)]
+    records += [_record(i, arm_gate=True) for i in (3, 4, 5)]
+    daemon = FakeDisplay(records)
+    daemon.start()
+    rc = _capture_main(daemon, udp_sink)
+    daemon.join(timeout=2)
+    out = capsys.readouterr().out
+    assert rc == 1, out
+    assert "during stream 1" in out
+
+
+def test_capture_fails_on_a_stale_frame_under_the_gate_before_the_first_fresh_one(
+        udp_sink, capsys):
+    """Gated: no frame may run without an ARM, so even a leading STALE_RF
+    record (which a legacy daemon exports while it re-arms) is a breach."""
+    records = [_record(1, arm_gate=True, stale=True)]
+    records += [_record(i, arm_gate=True) for i in (2, 3, 4, 5)]
+    daemon = FakeDisplay(records, ack_flags=proto.ACK_OK | proto.ACK_ARM_GATE)
+    daemon.start()
+    rc = _capture_main(daemon, udp_sink)
+    daemon.join(timeout=2)
+    out = capsys.readouterr().out
+    assert rc == 1, out
+    assert "during stream 1" in out
+
+
+def test_capture_still_tolerates_leading_stale_frames_from_a_legacy_daemon(
+        udp_sink, capsys):
+    """Legacy daemon: it re-arms on FRAME_DONE, so stale records *before* the
+    new RF arrives are warm-up; the one after the sender stops is still the
+    required proof that the stream went quiet."""
+    records = [_record(1, stale=True)]
+    records += [_record(i) for i in (2, 3, 4, 5)]
+    records += [_record(6, stale=True)]
+    daemon = FakeDisplay(records)               # ACK without ARM_GATE
+    daemon.start()
+    rc = _capture_main(daemon, udp_sink)
+    daemon.join(timeout=2)
+    out = capsys.readouterr().out
+    assert rc == 0, out
+    assert "during stream 0" in out and "when idle True" in out
+
+
+def test_capture_fails_on_ingest_drops_inside_the_stream(udp_sink, capsys):
+    """`drops` is the level of the last ingest frame, so a frame lost in the
+    middle of the run leaves the last (scored) frame at drops == 0."""
+    records = [_record(1, arm_gate=True), _record(2, arm_gate=True, drops=5)]
+    records += [_record(i, arm_gate=True) for i in (3, 4, 5)]
+    daemon = FakeDisplay(records)
+    daemon.start()
+    rc = _capture_main(daemon, udp_sink)
+    daemon.join(timeout=2)
+    out = capsys.readouterr().out
+    assert rc == 1, out
+    assert "1 frame(s) with drops in stream" in out
+
+
+def test_validate_reports_frames_with_drops_after_the_first():
+    fresh = [_record(1), _record(2, drops=3), _record(3, drops=3), _record(4)]
+    ok, st = cap.validate(_result(fresh, _record(5, stale=True)), 1)
+    assert not ok
+    assert st["drops_frames"] == 2
+
+
 def test_validate_uses_the_frames_missed_delta_not_the_boot_total():
     """A counter inherited from an earlier run is not this capture's loss."""
     fresh = [_record(i, missed=123) for i in range(1, 5)]

@@ -270,6 +270,44 @@ def test_default_json_name_matches_the_signed_off_audit() -> None:
     assert args.json == "host/out/arm_gate_signoff_audit.json"
 
 
+def test_mid_window_dropped_datagrams_are_a_failure() -> None:
+    """One incomplete frame inside the window must fail the sign-off.
+
+    ``drops`` on the wire is a *level*: the daemon writes the missing count of
+    the last ingest frame, so a frame lost in the middle of the window leaves
+    ``drops_first`` and ``drops_last`` at 0 and the first/last delta cannot
+    see it. Every observed frame after the first has to be complete.
+    """
+    want = signoff.expected_fps(1)
+    clean = proto.FrameHeader(frame_seq=1, flags=proto.FLAG_ARM_GATE, drops=0)
+    lossy = proto.FrameHeader(frame_seq=2, flags=proto.FLAG_ARM_GATE, drops=7)
+    agg = signoff.Aggregate()
+
+    for i in range(60):
+        agg.observe(lossy if i == 30 else clean, True, i / want)
+
+    assert agg.drops_delta == 0, "the level is back to 0 at the end of the window"
+    result = signoff.evaluate(1, agg, _ack())
+    assert not result.ok
+    assert any("drops" in f for f in result.failures), result.failures
+    assert result.as_dict()["drops_frames"] == 1
+
+
+def test_inherited_drops_level_on_the_first_frame_is_tolerated() -> None:
+    """The first record may still carry the previous partial frame's count."""
+    want = signoff.expected_fps(1)
+    agg = signoff.Aggregate()
+    hdr = proto.FrameHeader(frame_seq=1, flags=proto.FLAG_ARM_GATE, drops=9)
+
+    for i in range(30):
+        agg.observe(hdr if i == 0 else
+                    proto.FrameHeader(frame_seq=i + 2,
+                                      flags=proto.FLAG_ARM_GATE, drops=0),
+                    True, i / want)
+
+    assert signoff.evaluate(1, agg, _ack()).ok
+
+
 def test_json_audit_is_written_with_provenance(tmp_path) -> None:
     result = signoff.evaluate(1, _agg(), _ack())
     out = tmp_path / "audit.json"

@@ -23,8 +23,14 @@ telemetry    US_DISP_FLAG_TELEMETRY_VALID, and telemetry_frame_seq tracks the
 fresh        US_DISP_FLAG_STALE_RF is never set. That flag is raised when no RF
              frame completed since the previous export, i.e. when the fabric
              re-beamformed old DDR - a valid CRC for the wrong acquisition.
-rate         wall-clock FPS matches 1 / (n_pw * angle_ms) within 20 %; the
-             n_pw in the header is the fabric's ANGLE_SEQ-derived depth.
+drops        `drops` is 0 on every frame after the first. It is a level (the
+             last ingest frame's missing-datagram count), so a frame lost in
+             the middle of a run has a valid CRC and plausible pixels and is
+             only detectable here.
+rate         wall-clock FPS matches the locked paced rate per mode within 20 %
+             (`probe.silicon_n_pw_fps`: 55.56 / 18.52 / 10.53 FPS at the
+             18 / 18 / 19 ms angle slot); the n_pw in the header is the
+             fabric's compounding depth for that frame.
 scan         every scan_us is non-zero and below one full frame of ROI reads,
              and frames_missed does not advance: Core 1 keeps up with the
              fabric (0 missed frames).
@@ -66,9 +72,12 @@ from pathlib import Path
 import numpy as np
 
 from host import display as proto
+from host import probe
 
-# Nominal compounded frame rate per mode at the ratified 17.2 ms angle slot.
-EXPECTED_FPS = {1: 1000.0 / 17.2, 3: 1000.0 / (3 * 17.2), 5: 1000.0 / (5 * 17.2)}
+# Compounded frame rate per mode at the locked Path A angle slot
+# (probe.silicon_angle_period_ns: 18 / 18 / 19 ms = 55.56 / 18.52 / 10.53 FPS),
+# the same single source check_ref / capture / arm_gate_signoff pace with.
+EXPECTED_FPS = {n_pw: probe.silicon_n_pw_fps(n_pw) for n_pw in (1, 3, 5)}
 CALIBRATION_SEQ = 1          # LOG_REF_PEAK = 0 frame, never exported
 SEQ_MOD = 1 << 16            # FRAME_SEQ is a 16-bit completed-frame count
 
@@ -163,6 +172,23 @@ def check_freshness(rep: Report, recs: list[proto.FrameRecord]) -> None:
                           f"- the fabric re-beamformed old DDR")
     else:
         rep.ok("fresh", "no STALE_RF: every export followed a new RF frame")
+
+
+def check_drops(rep: Report, recs: list[proto.FrameRecord]) -> None:
+    """Every frame after the first must be complete.
+
+    `drops` is the level the daemon last wrote with US_IOCTL_SET_DROPS, so
+    the first record of a run may still carry the count of the partial frame
+    that preceded it; any later frame with a count means an ingest frame was
+    published incomplete and the fabric beamformed a bank with stale rows.
+    """
+    lossy = [r.header.frame_seq for r in recs[1:] if r.header.drops]
+    if lossy:
+        rep.fail("drops", f"{len(lossy)} frame(s) carry ingest drops, e.g. seq "
+                          f"{lossy[:3]} - the RF bank was incomplete")
+    else:
+        rep.ok("drops", "no ingest drops: every frame after the first is "
+                        "complete")
 
 
 def check_telemetry(rep: Report, recs: list[proto.FrameRecord]) -> None:
@@ -272,6 +298,7 @@ def main(argv=None) -> int:
     rep.check(not bad, "crc", f"{len(recs) - len(bad)}/{len(recs)} payload CRCs match")
     check_frame_seq(rep, recs)
     check_freshness(rep, recs)
+    check_drops(rep, recs)
     check_telemetry(rep, recs)
     check_rate(rep, recs, args.expect_npw, elapsed)
     check_pixels(rep, recs, args.static)
