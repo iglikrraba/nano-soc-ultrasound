@@ -1917,6 +1917,110 @@ void test_stale_rf_flag(void)
 }
 
 /*
+ * A daemon restarted on a running fabric must label frames with the mode the
+ * previous instance programmed, not with the compile-time defaults. The
+ * driver's GET_INFO reports N_PW / LOG_MODE / GAIN_SHIFT, so a restart with
+ * no control SET yet must still export N_pw = 3 and 0.47 dB/LSB: the pixels
+ * are compounded with those, and a header that says otherwise is a wrong
+ * clinical measurement with a valid CRC.
+ */
+void test_startup_state_follows_get_info(void)
+{
+	MockBeamformer bf;
+	std::string e;
+	std::vector<uint8_t> shared(US_CORE1_SHARED_SIZE, 0);
+	us::SharedTelemetry shm;
+	us::UdpRfReceiver rx;
+	us::FrameLink link;
+	us::FrameLink::Config lcfg;
+	std::atomic<int> rc(-99);
+	struct us_disp_frame_hdr h;
+	us_frame_info cur;
+	us_frame_info fi;
+
+	printf("== startup: display state comes from GET_INFO, not the defaults\n");
+
+	bf.support_arm(true);
+	memset(&cur, 0, sizeof(cur));
+	cur.frame_seq = 0;
+	cur.n_pw = 1;
+	bf.set_current(cur);
+	/* What the previous daemon instance left programmed. */
+	bf.info_.n_pw = 3;
+	bf.info_.log_mode = 1;
+	bf.info_.gain_shift = 5;
+
+	CHECK(bf.open(&e));
+	shm.attach(shared.data(), shared.size());
+
+	lcfg.transport = us::FrameLink::Transport::Tcp;
+	lcfg.bind_addr = "127.0.0.1";
+	lcfg.port = 0;
+	CHECK(link.open(lcfg, &e));
+
+	us::UdpRfReceiver::Config rcfg;
+
+	rcfg.bind_addr = "127.0.0.1";
+	rcfg.port = 0;
+	rcfg.rcvbuf = us::kRcvbufFloor;
+	rcfg.realtime_priority = 0;
+	CHECK(rx.open(rcfg, &e));
+	rx.attach_arena(bf.rf_bank(0), bf.rf_bank(1));
+
+	us::Daemon daemon(one_frame_cfg(), bf, rx, shm, link);
+	std::thread runner([&] { rc = daemon.run(); });
+
+	int cli = connect_tcp(link.port());
+	CHECK(cli >= 0);
+
+	uint16_t local_port = 0;
+	int rf_sock = udp_client(&local_port);
+	CHECK(rf_sock >= 0);
+
+	/* One completed RF frame, then the frame it armed. No control SET is
+	 * sent anywhere in this test. */
+	send_rf_angle(rf_sock, rx.port(), 1, 1, 0);
+	kick_next_frame(rf_sock, rx.port(), 2);
+	CHECK(wait_for([&] { return rx.stats().frames_complete >= 1; }, 10000));
+
+	memset(&fi, 0, sizeof(fi));
+	fi.frame_seq = 1;
+	fi.n_pw = 3;
+	fi.angle_mask = 0x7;
+	bf.fill_pixels(1, 0x11);
+	bf.signal_frame(fi);
+	CHECK(wait_for([&] { return daemon.stats().frames_calibration >= 1; },
+		       5000));
+
+	memset(&fi, 0, sizeof(fi));
+	fi.frame_seq = 2;
+	fi.n_pw = 3;
+	fi.angle_mask = 0x7;
+	bf.fill_pixels(2, 0x22);
+	bf.signal_frame(fi);
+
+	CHECK(read_exact(cli, &h, sizeof(h)));
+	us_disp_frame_hdr_ntoh(&h);
+	CHECK_EQ(h.magic, US_DISP_MAGIC);
+	CHECK_EQ(h.frame_seq, 2u);
+	CHECK_EQ(h.n_pw, 3u);		/* not the compiled-in 1 */
+	CHECK_EQ(h.angle_mask, 0x7u);
+	CHECK_EQ(h.log_mode, 1u);	/* 0.47 dB/LSB, not 0.235 */
+	CHECK_EQ(h.debug_x2, 1u);
+	CHECK((h.flags & US_DISP_FLAG_DEBUG_X2) != 0u);
+
+	std::vector<uint8_t> pix(US_DISP_PIX_BYTES);
+
+	CHECK(read_exact(cli, pix.data(), pix.size()));
+	CHECK_EQ(us_disp_crc32(pix.data(), pix.size()), h.payload_crc32);
+
+	runner.join();
+	CHECK_EQ(rc.load(), 0);
+	close(cli);
+	close(rf_sock);
+}
+
+/*
  * ADR-0004: with the arm gate on, a daemon that receives no RF must export
  * nothing at all. This is the C3 fix stated as a test: the legacy daemon
  * exports a new frame every FRAME_DONE no matter what the sender did, so a
@@ -3575,6 +3679,7 @@ int main(void)
 	test_bad_control_never_half_commits();
 	test_control_rollback_and_active_roi_echo();
 	test_udp_control_learning_requires_a_valid_set();
+	test_startup_state_follows_get_info();
 
 	if (failures != 0) {
 		printf("FAILED us_daemon: %d failure(s) in %d checks\n", failures,

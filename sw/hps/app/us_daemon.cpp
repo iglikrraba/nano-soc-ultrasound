@@ -2144,6 +2144,19 @@ int Daemon::run_once(int timeout_ms)
 
 int Daemon::run()
 {
+	/* Adopt the mode the fabric is already in before the first ARM. A daemon
+	 * restart does not reset the driver's or the fabric's N_PW, LOG_MODE or
+	 * GAIN_SHIFT: those are programmed by the previous instance's control
+	 * SETs and survive it. Every frame exported before the next control SET
+	 * is labelled from these three caches, so seeding them with the
+	 * compile-time defaults published a wrong compounding depth and a
+	 * 2x-wrong dB/LSB scale for the whole window until the next viewer SET.
+	 * GET_INFO is the driver's own view of the same registers. */
+	if (bf_.info().n_pw == 1u || bf_.info().n_pw == 3u || bf_.info().n_pw == 5u)
+		n_pw_ = bf_.info().n_pw;
+	debug_x2_ = bf_.info().log_mode & 1u;
+	gain_shift_ = bf_.info().gain_shift > 31u ? 0u : bf_.info().gain_shift;
+
 	if (cfg_.start_beamformer) {
 		std::string e;
 
