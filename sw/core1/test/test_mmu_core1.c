@@ -229,7 +229,7 @@ int main(void)
 	CHECK(l2[240] == (0xFFFF0000u | core1_mmu_page_ocram()));
 	/* AP[2] (bit 9) is the read-only bit in the short-descriptor format:
 	 * 1 = read-only. A read-only OCRAM makes Core 1's first stack push
-	 * data-abort the moment the MMU comes on (journal 2026-11-25), and a
+	 * data-abort the moment the MMU comes on (docs/BENCH_LOG.md), and a
 	 * read-only GIC page breaks ICCEOIR. Both must be AP[2]=0, AP[1:0]=11. */
 	CHECK(pg_ap2(l2[240]) == 0u);
 	CHECK(pg_ap10(l2[240]) == 0x3u);
@@ -261,7 +261,7 @@ int main(void)
 	 * written by Core 1: OCRAM (stack/.bss/.data), the device pages
 	 * (ICCEOIR, timer), and the DDR sections it publishes telemetry
 	 * through. This sweep is the regression guard for the AP[2] defect
-	 * that cost the Milestone C bring-up (journal 2026-11-25). */
+	 * that cost the live bring-up (docs/BENCH_LOG.md). */
 	{
 		int ro = 0;
 

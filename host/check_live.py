@@ -74,7 +74,7 @@ import numpy as np
 from host import display as proto
 from host import probe
 
-# Compounded frame rate per mode at the locked Path A angle slot
+# Compounded frame rate per mode at the locked production angle slot
 # (probe.silicon_angle_period_ns: 18 / 18 / 19 ms = 55.56 / 18.52 / 10.53 FPS),
 # the same single source check_ref / capture / arm_gate_signoff pace with.
 EXPECTED_FPS = {n_pw: probe.silicon_n_pw_fps(n_pw) for n_pw in (1, 3, 5)}

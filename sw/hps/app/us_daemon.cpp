@@ -554,7 +554,7 @@ bool SharedTelemetry::read(us_tracker_telemetry *out) const
 			continue;
 		/* Core 1 halted (assert, bad ROI config, stack overflow): whatever
 		 * it last published is stale. This is what made a halted core look
-		 * healthy with telemetry_valid > 0 (journal 2026-11-25, G4). */
+		 * healthy with telemetry_valid > 0 (docs/BENCH_LOG.md, G4). */
 		if (sh->halt_reason != CORE1_HALT_NONE)
 			continue;
 

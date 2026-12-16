@@ -221,7 +221,7 @@ void wall_tracker_carotid_defaults(wall_roi_t *roi)
 	 * ~10.3-11.0 mm and a much brighter posterior wall at ~14.3-14.4 mm.
 	 * The previous defaults (17.5..29.2 mm) started *below* the anatomy, in
 	 * the noise floor, which is why silicon reported LOW_CONTRAST with
-	 * diameter 0 (journal 2026-11-26).
+	 * diameter 0 (docs/BENCH_LOG.md).
 	 *
 	 * These values are the `--align-t0` (default since 2026-11-26) geometry:
 	 * removing the dataset's leading-edge constant moves the posterior wall
@@ -790,7 +790,7 @@ int wall_tracker_process(wall_tracker_t *wt, const volatile int32_t *acc,
 	 * every 65,536 frames), so every comparison and delta is masked to 16
 	 * bits. Without the mask one wrap adds 2^32 - 65,535 to frames_missed:
 	 * the live board reported 0xFFFF0000 after ~17 min of uptime
-	 * (journal 2026-11-26). */
+	 * (docs/BENCH_LOG.md). */
 	if (wt->have_last_seq != 0u &&
 	    (uint16_t)frame_seq == (uint16_t)wt->last_seq) {
 		wt_hold(wt, out, US_TRACK_FLAG_DUPLICATE);
@@ -825,7 +825,7 @@ int wall_tracker_process(wall_tracker_t *wt, const volatile int32_t *acc,
 	 * mean. On a real carotid the posterior wall is 10-20 dB brighter than
 	 * the anterior one, so the ROI mean sits above the anterior wall and
 	 * peak/mean < 1 on every frame: LOW_CONTRAST with a perfectly visible
-	 * lumen (journal 2026-11-26). The physically meaningful floor is the
+	 * lumen (docs/BENCH_LOG.md). The physically meaningful floor is the
 	 * darkest part of the profile *between* the two search windows, which
 	 * is the lumen; validation guarantees ant1 < post0, so the gap is
 	 * either non-empty or one sample wide. A flat, silent or saturated

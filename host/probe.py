@@ -379,10 +379,10 @@ def n_pw_fps(n_angles: int) -> float:
     return 1e9 / (n_angles * ANGLE_PERIOD_NS)
 
 
-#: Per-angle pacing locked by the Path A gate-on soak (ADR-0002 A6/A7). The
+#: Per-angle pacing locked by the production gate-on soak (ADR-0002 A6/A7). The
 #: 15.73 ms slot is the raw DAS compute floor; on the A4 the 768 KiB
 #: accumulator does not fit in 337.5 KiB of M10K, so every angle pays an F2S
-#: DDR3 round trip. Path A overlaps that round trip with the DAS row, and the
+#: DDR3 round trip. The overlapped schedule runs that round trip with the DAS row, and the
 #: deployed bitstream measures 57.5 / 19.34 / 11.19 FPS (17.4 / 51.7 /
 #: 89.4 ms per compounded frame), i.e. 17.4 / 17.23 / 17.88 ms per angle.
 #: These slots are integer millisecond floors 3-6 % above that, each verified

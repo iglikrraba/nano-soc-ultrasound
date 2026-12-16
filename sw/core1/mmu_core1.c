@@ -162,8 +162,8 @@ int core1_l1_dcache_geometry(uint32_t ccsidr, struct core1_cache_geom *g)
  * Geometry comes from CCSIDR, not from CTR and not from a hard-coded shape:
  * CTR[12:3] is the (zero) ERG field, so decoding it as associativity gives
  * ways = 1 and leaves ways 1..3 dirty - with a write-back OCRAM mapping those
- * lines later evict into shared memory and kill the other core (journal
- * 2026-11-25/26).
+ * later evict into shared memory and kill the other core (see
+ * docs/BENCH_LOG.md).
  */
 static void core1_l1_dcache_invalidate_all(void)
 {

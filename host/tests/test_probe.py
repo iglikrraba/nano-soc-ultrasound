@@ -251,7 +251,7 @@ def test_mode_frame_rates_are_derived_from_the_angle_slot() -> None:
 
 
 def test_silicon_slot_is_the_path_a_soak_verified_table() -> None:
-    """The gated silicon pacing is the Path A table, not the compute floor.
+    """The gated silicon pacing is the production table, not the compute floor.
 
     ADR-0002 A6/A7: the deployed bitstream measures 57.5 / 19.34 / 11.19 FPS
     (17.4 / 51.7 / 89.4 ms per compounded frame). The locked slots are

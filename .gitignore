@@ -30,10 +30,9 @@ output_files/
 
 # ---- Build / simulation -----------------------------------------------------
 build/
-session-*.md
 sim_build/
-# The full 256x768 parity run uses SIM_BUILD=sim_build_full (docs/journal
-# 2026-12-09/13); it is the same GHDL work library under another name.
+# The full 256x768 parity run uses SIM_BUILD=sim_build_full, the same GHDL
+# work library under another name.
 sim_build_full/
 results.xml
 host/out/
@@ -64,8 +63,6 @@ data/
 *.lic
 license.dat
 
-# ---- Local plugin deps ------------------------------------------------------
-.opencode/plugins/*/node_modules/
 
 # ---- OS / editor ------------------------------------------------------------
 .DS_Store

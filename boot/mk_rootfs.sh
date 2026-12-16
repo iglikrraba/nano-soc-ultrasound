@@ -154,7 +154,7 @@ ExecStartPre=/sbin/modprobe us_beamformer
 #    never ticks - frames_tracked 0, use_lines 0, ROI 0..0. Because boot.cmd
 #    now read-modify-writes mpumodrst so only cpu1 leaves reset (ADR-0005), the
 #    scuper domain - GIC and both private timers - is no longer reset between
-#    boots, so that wedge survives a reboot. Measured on the Path A bitstream:
+#    boots, so that wedge survives a reboot. Measured on the deployed bitstream:
 #    double release at boot = dead tracker every time; single release = 566
 #    frames tracked, 0 missed, 1212 us scan. `c1_peek --release` stays the
 #    manual recovery tool for a hung CPU1, not part of boot.

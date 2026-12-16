@@ -10,7 +10,7 @@
  *     ISR that calls an ...FromISR() API must have a numerically greater or
  *     equal priority value (192 for level 32).
  *
- * Interrupt wiring is locked by AGENTS.md #8. Core 1 owns exactly one shared
+ * Interrupt wiring is locked by CONTRIBUTING.md #8. Core 1 owns exactly one shared
  * interrupt, GIC 72 (SPI 40, f2h_irq0[0]); Core 0 owns GIC 73.
  */
 #ifndef FREERTOS_CONFIG_H

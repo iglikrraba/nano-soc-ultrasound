@@ -35,7 +35,6 @@ Never `pip install` into the system interpreter (PEP 668). `uv.lock` is committe
 | `arm_gate_signoff.py` | ADR-0004 live sign-off: gate active, no `STALE_RF`, no frame carrying `drops` after the first, no CRC errors or `frames_missed` delta, frame rate vs the locked paced 55.56/18.52/10.53, quiet after the sender stops, and `check_ref` parity at 0 LSB |
 | `rf_send.c` | full-rate UDP RF sender in C (`make -C host`); same `us::RfPktHdr` wire format as `probe.py`, so N_pw 3/5 are fabric-limited, not interpreter-limited |
 | `wall_tracker_check.py` | run the real `sw/core1/wall_tracker.c` over real carotid Q28.4 `ACC` |
-| `plot.py` | B-mode and envelope plots for review, `Agg` only *(next)* |
 
 Shipped and measured:
 

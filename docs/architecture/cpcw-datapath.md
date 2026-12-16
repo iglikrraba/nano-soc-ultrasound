@@ -310,7 +310,7 @@ Two `signed_mul_pipe` registers (`z·cosθ`, `(x_p−x_c)·sinθ`), the sum and 
 saturating output mean `tx(t)` is the transmit leg of the pixel whose `xp` was
 presented at `t−4`. The lane requires `xp_q6` and `tx_q6` to describe the **same pixel
 in the same cycle**. While `xp_q6` is a CSR register (the current skeleton) the skew is
-invisible; the Phase-1 pixel sequencer must launch `xp/z` **four clocks before** the
+invisible; the pixel sequencer must launch `xp/z` **four clocks before** the
 `ch=0..7` group (or delay the group by four). Delaying `xp` alone inside `das_array` is
 not a fix: it moves the geometry relative to the channel group and the 8-cycle pixel
 accumulator. `tb_das_lane` proves the lane side with coherent `xp/tx`.
@@ -468,7 +468,7 @@ Per angle: 256 × 768 × 128 = **25.17 M sample-channels**.
 
 These are the **raw DAS compute floor** (no compounding round trip). On the A4 the
 768 KiB int32 accumulator cannot fit the 337.5 KiB M10K budget, so each angle pays
-an `F2S` read plus write. Path A overlaps that round trip with the DAS row: the
+an `F2S` read plus write. The deployed schedule overlaps that round trip with the DAS row: the
 deployed bitstream measures **57.5 / 19.34 / 11.19 FPS** (17.4 / 51.7 / 89.4 ms)
 and paces at the locked 18.0 / 18.0 / 19.0 ms per angle (55.56 / 18.52 / 10.53
 FPS). ADR-0002 Amendments 6 and 7.5 are the authority for pacing.
@@ -502,8 +502,8 @@ samples. Two multipliers are **shared, not per lane**: the `tx` leg's `z·cosθ`
 uses 2 (`Mult0~mac`/`Mult1~mac`). The post-DAS Hilbert (4 antisymmetric pair
 multiplies after pre-subtraction) is 8 blocks, the envelope `18×18` is 1, and
 `log2_lut` is **0**, so the measured full datapath is **79 of 84**, leaving 5
-(`nano_soc_us.fit.rpt:8075-8174`). Measured by
-`quartus_sh --flow compile quartus/nano_soc_us` (Path A fit, 2026-12-10); the
+(`nano_soc_us.fit.rpt:8232-8332`). Measured by
+`quartus_sh --flow compile quartus/nano_soc_us` (fit, 2026-12-10); the
 estimate this table replaces (2.5 blocks/lane, 47 total) was 1.8× optimistic.
 See ADR-0002 Amendment 4 and Amendment 7.
 
@@ -552,7 +552,7 @@ DSP blocks are not enough for a registered `inv_z` copy, which is why the
 lane's `u·inv_z` product still feeds the aperture compare combinationally.
 Fit numbers are from `quartus/output_files/nano_soc_us.fit.summary` and
 `.sta.summary` (fitter successful 2026-12-13 11:32); the DSP-by-entity proof
-is `nano_soc_us.fit.rpt:8232-8332`. The pre-A1–A5 Path A build measured
+is `nano_soc_us.fit.rpt:8232-8332`. The pre-A1–A5 build measured
 11,897 ALMs / 21,806 FFs / WNS +0.344 ns (85 °C) / Fmax 103.56 MHz.
 
 ## F2S traffic
@@ -699,8 +699,8 @@ the two cannot drift.
    and the 37/19-bit envelope `sqrt`.~~ **Resolved 2026-11-19**: geometry is in
    samples; `z` uses a 10-bit per-row reciprocal (`S = 22`); `row_apod` is precomputed
    at row rate; `rf_i` is 19-bit Q15.3; the envelope is 36 → 18. The lane is **4 DSP
-   blocks (64 in the array), 79 of 84 total in the Path A fit** measured
-   (ADR-0002 Amendment 4; the two `cpcw_sequencer` multiplies bring Option 1's
+   blocks (64 in the array), 79 of 84 total in the deployed fit** measured
+   (ADR-0002 Amendment 4; the two `cpcw_sequencer` multiplies bring the lane revision's
    77 to 79), and the measured parity is in the table above.
 10. **Log peak is one frame lagged** (`LOG_REF_PEAK` / `FRAME_PEAK_ENV`, ADR-0003 §6).
     Software must write the previous frame's `FRAME_PEAK_ENV` before releasing the next
@@ -710,7 +710,7 @@ the two cannot drift.
     frame after `START` (`FRAME_SEQ == 1`) is a calibration frame and `us_daemon`
     discards it.
 
-## Milestone B implementation (2026-11-24)
+## Autonomous sequencer implementation (2026-11-24)
 
 The pre-RTL skeleton's stubs are gone. `rtl/ctrl/cpcw_sequencer.vhd` owns the
 frame: `F2S_0` starts one 448 KiB angle slice, the reader's two-sided watermark

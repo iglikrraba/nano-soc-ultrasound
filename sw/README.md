@@ -4,7 +4,7 @@ Core 0 runs Linux and owns the probe, the display and storage. Core 1 runs
 FreeRTOS out of 64 KiB of OCRAM. The fabric owns the datapath. This tree is the
 software side of [ADR-0002](../docs/adr/0002-cpcw-and-amp-architecture.md), of
 [ADR-0003](../docs/adr/0003-csr-map-and-wire-format.md) (CSR map, UAPI and wire
-format) and of the invariants in `AGENTS.md` #8 and #9.
+format) and of the invariants in `CONTRIBUTING.md` #8 and #9.
 
 ```
 include/us_csr_map.h            fabric register map, shared by all three worlds
@@ -19,12 +19,12 @@ hps/neon_baseline/              scalar/NEON CPU reference for the datapath
 
 | Piece | Built | Tested | On hardware |
 | --- | --- | --- | --- |
-| `core1/` (FreeRTOS 11) | `arm-none-eabi-gcc` 14.2 → `core1.elf` + `.bin` | host unit tests for GIC + MMU; link-time OCRAM asserts | no |
-| `core1_gic.c`, `mmu_core1.c` | host cc | yes, 5 + 1 cases | no (MMU enable is ARM-only) |
-| `hps/driver/us_beamformer.c` | kbuild vs linux-socfpga 6.12.43, `-W1` clean | modpost resolves every symbol | no |
-| `hps/app/udp_ingest.*` | host g++ and `arm-linux-gnueabihf-g++` | 9 cases + loopback burst, host and ARM | no |
-| `include/us_beamformer_uapi.h` | host g++ and ARM g++ | ABI cross-check | no |
-| `hps/neon_baseline/cpwc_neon.*` | host g++ (scalar) and ARM NEON | 10 cases on both; identical volume checksum | no |
+| `core1/` (FreeRTOS 11) | `arm-none-eabi-gcc` 14.2 → `core1.elf` + `.bin` (crc32 `0x2d817b93`) | host unit tests for GIC + MMU; link-time OCRAM asserts | yes: wall tracker live in OCRAM, `halt_reason 0` |
+| `core1_gic.c`, `mmu_core1.c` | host cc | yes, 5 + 1 cases | yes: Core 1 boots and ticks with MMU and D-cache on |
+| `hps/driver/us_beamformer.c` | kbuild vs linux-socfpga 6.12.43, `-W1` clean | modpost resolves every symbol | yes: deployed, `arm_gate=1` default, 50,751 sign-off frames |
+| `hps/app/udp_ingest.*` | host g++ and `arm-linux-gnueabihf-g++` | unit cases + loopback burst, host and ARM | yes: live RF ingest with 0 drops |
+| `include/us_beamformer_uapi.h` | host g++ and ARM g++ | ABI cross-check | yes: used by driver and daemon |
+| `hps/neon_baseline/cpwc_neon.*` | host g++ (scalar) and ARM NEON | 10 cases on both; identical volume checksum | qemu-arm only |
 
 ```sh
 make -C sw/core1/test                       # GIC + MMU tables, host cc
@@ -41,9 +41,9 @@ make -C sw/hps/driver KDIR=/path/to/linux-socfpga ARCH=arm \
 `sw/core1` links `-nostdlib`: `core1_libc.c` supplies memset/memcpy/memmove/memcmp
 and `-lgcc` the division helpers, because newlib's syscall layer has no OS
 underneath it here and 64 KiB of OCRAM leaves no room for it. The image is
-13,212 B of text + 16 B of data + 7,096 B of bss and ends at `0xFFFF5788`, inside
-the `0xFD00` window; `core1_ocram.ld` asserts that at link time rather than
-leaving it to a script.
+22,484 B of text + 20 B of data + 14,336 B of bss and ends at `0xFFFF9818`,
+leaving 21,480 B of headroom before the 4 KiB stack guard; `core1_ocram.ld`
+asserts that at link time rather than leaving it to a script.
 
 No `uv`, no `pytest`, no GHDL and no Quartus are involved in any of these.
 
@@ -79,12 +79,16 @@ addresses stay a power-of-two window:
 
 | Offset | Size | Use |
 | --- | --- | --- |
-| `0x000000` | 2,293,760 B | RF: 5 angles x 1792 x 128 int16, sample-major |
-| `0x230000` | 786,432 B | accumulator: 256 x 768 int32 Q28.4 |
-| `0x2F0000` | 196,608 B | pixel frame: 256 x 768 uint8, 0.235 dB/LSB |
-| `0x320000` | 16 KiB | Core 1 L1 translation table (16 KiB aligned) |
-| `0x324000` | 1 KiB | Core 1 L2 table for the top 1 MiB (see `mmu_core1.h`) |
-| `0x330000` | 4 KiB | `struct core1_shared` telemetry |
+| `0x000000` | 2,293,760 B | `RF_A` — 5 angles x 1,792 x 128 int16, sample-major |
+| `0x230000` | 2,293,760 B | `RF_B` — second RF bank |
+| `0x460000` | 786,432 B | `ACC0` — int32 compound, 256 x 768 Q28.4 |
+| `0x520000` | 196,608 B | `PIX_A` — uint8, 256 x 768, 0.235 dB/LSB |
+| `0x550000` | 196,608 B | `PIX_B` — second pixel bank |
+| `0x580000` | 16 KiB | Core 1 L1 translation table (16 KiB aligned) |
+| `0x584000` | 1 KiB | Core 1 L2 table for the top 1 MiB (see `mmu_core1.h`) |
+| `0x585000` | 4 KiB | `struct core1_shared` telemetry |
+| `0x586000` | 786,432 B | `ACC1` — second accumulator bank |
+| `0x646000`–`0x7FFFFF` | 1.73 MiB | unused, still reserved |
 
 ## AMP contract, as implemented
 
@@ -144,11 +148,16 @@ addresses stay a power-of-two window:
    `vPortTaskUsesFPU()` to get one", which is what "Core 1 never touches the
    FPU" requires, so nothing pays a VFP save in the switch.
 
-## Not done yet
+## Status
 
-- Nothing has run on the board: no `.sof`, no `.ko`, no first frame. "Compiles"
-  and "link-checked" are the claims, not "works".
-- The NEON path executes under `qemu-arm -cpu cortex-a9` and matches the scalar
-  path bit for bit (volume checksum `48df73abf7c806f0` from both), but it has
-  never run on an A9.
-- Physiological tracking on Core 1 is a skeleton with a documented TODO.
+- Deployed and signed off on silicon since 2026-12-13 (A1–A5 bitstream,
+  50,751 sign-off frames, 0 LSB against `host/ref_fixed.py`); see
+  `docs/BENCH_LOG.md` for the measurements.
+- Core 1 wall tracking runs in real time: `scan_us` 1.26–1.32 ms per frame,
+  2.5 % of the 54 ms `N_pw = 3` frame budget.
+- The NEON baseline executes under `qemu-arm -cpu cortex-a9` and matches the
+  scalar path bit for bit (volume checksum `48df73abf7c806f0` from both); it
+  has not been benchmarked on the A9 itself.
+- Known follow-up: `SET_NPW` and `SET_ANGLES` are separate ioctls, so a
+  `FRAME_DONE` landing between them can arm one frame with the new depth and
+  the old steering. A combined control commit is left for a future ADR.

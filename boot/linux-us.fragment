@@ -15,7 +15,7 @@
 # driver scrubs that memory behind everyone's back (and touches the ECC
 # registers at 0xFFD08144), so it must not exist in this kernel at all.
 # Disabling the DT node only keeps the driver from binding; the config symbol is
-# the authoritative switch. AGENTS.md #9, ADR-0003, us_beamformer.dts.
+# the authoritative switch. CONTRIBUTING.md #9, ADR-0003, us_beamformer.dts.
 #
 # The mechanism that keeps it out is RAS: drivers/edac/Kconfig makes the whole
 # EDAC menu depend on CONFIG_RAS, so with RAS off none of the EDAC_ALTERA*

@@ -13,7 +13,7 @@
  *      branches to 0xFFFF0000.
  *   5. _start consumes the GO token and boots FreeRTOS.
  *
- * Linux must NOT write cpu1startaddr (AGENTS.md #9). The stub is entered only
+ * Linux must NOT write cpu1startaddr (CONTRIBUTING.md #9). The stub is entered only
  * out of reset; the GO word is the handshake for every subsequent release and
  * makes the boot testable: with a zero GO word CPU1 parks in WFE exactly like
  * the U-Boot loop it replaced. The image itself keeps the same WFE/GO loop at

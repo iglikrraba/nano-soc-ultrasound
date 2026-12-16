@@ -12,7 +12,7 @@
  * the RTL implements it as written, and changing an offset, a bit, a pool
  * offset or a struct in us_beamformer_uapi.h needs a superseding ADR.
  *
- * Register semantics that are locked by AGENTS.md / ADR-0002 / ADR-0003:
+ * Register semantics that are locked by CONTRIBUTING.md / ADR-0002 / ADR-0003:
  *   - IRQ_STATUS is W1C and the GIC lines are LEVEL-SENSITIVE. Software drops
  *     the line by writing 1 to the bit; never edge-trigger.
  *   - IRQ_STATUS bit 0 is f2h_irq0[0] -> GIC 72 -> CPU1 (Core 1, FreeRTOS).
@@ -243,7 +243,7 @@
  * means "nothing has been latched yet" - it is not an in-frame fallback. The
  * first frame after START therefore runs with no 0 dB reference (its pixels
  * saturate) and is a calibration frame to be discarded; see
- * docs/journal/2026-11-24.md, audit finding C1.
+ * docs/BENCH_LOG.md, audit finding C1.
  */
 #define US_PEAK_ENV_BITS        18u
 #define US_PEAK_ENV_MASK        ((1u << US_PEAK_ENV_BITS) - 1u) /* 0x3FFFF */
@@ -286,7 +286,7 @@
 #define US_IRQ_ERROR            (1u << 2)
 #define US_IRQ_ALL              0x7u
 
-/* GIC wiring, locked by AGENTS.md #8 / ADR-0003 #1. ID = 32 + SPI number.
+/* GIC wiring, locked by CONTRIBUTING.md #8 / ADR-0003 #1. ID = 32 + SPI number.
  * The distributor/CPU-interface bases belong to core1_gic.h (US_GICD_BASE /
  * US_GICC_BASE) so there is one definition; cited here only for completeness:
  * TRM 09 p.10-72, Table 10-16 (distributor 0xFFFED000, CPU interface

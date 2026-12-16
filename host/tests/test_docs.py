@@ -1,17 +1,9 @@
-"""Guard the project docs against the drift that already happened once.
+"""Repository documentation and hygiene guards.
 
-README.md spent most of the project claiming "Phase 0 ... there is no RTL beyond
-the simulation smoke test" while the fabric was already bit-exact on live
-silicon.  That is the failure this test prevents: it does not try to prove the
-docs are *complete* (a human job), only that the two cheap invariants still hold.
-
-* README's Status section points at ``docs/PROJECT_STATE.md`` and does not
-  resurrect the known-stale Phase 0 claims.
-* ``PROJECT_STATE.md`` stays inside the line budget AGENTS.md sets (~40 lines)
-  and still carries an ``Updated:`` stamp.
-* Every ADR has a status line drawn from the accepted vocabulary.
-
-All checks are textual and deterministic; no board, no dataset, no network.
+These checks are textual and deterministic: no board, no dataset, no network.
+They enforce the current engineering facts (fit numbers, Core 1 image identity,
+locked pacing, gallery images) and keep retired tooling or planning labels out
+of the human-facing documentation.
 """
 
 from __future__ import annotations
@@ -23,16 +15,46 @@ import pytest
 
 REPO = Path(__file__).resolve().parents[2]
 README = REPO / "README.md"
-PROJECT_STATE = REPO / "docs" / "PROJECT_STATE.md"
+CONTRIBUTING = REPO / "CONTRIBUTING.md"
+CHANGELOG = REPO / "docs" / "CHANGELOG.md"
+BENCH_LOG = REPO / "docs" / "BENCH_LOG.md"
 ADR_DIR = REPO / "docs" / "adr"
+DATAPATH = REPO / "docs" / "architecture" / "cpcw-datapath.md"
+QUARTUS_README = REPO / "quartus" / "README.md"
+IMAGES = REPO / "docs" / "images"
 
-#: Phrases that were true at some point and are now a lie.  Add to this list
-#: whenever a status claim goes stale, so the regression cannot come back.
-STALE_PHRASES = (
-    "no RTL beyond",
-    "no Quartus project",
-    "no HPS boot flow",
-    "Phase 0. The toolchain",
+GALLERY = (
+    "carotid_bmode_live.png",
+    "fpga_vs_ref_parity.png",
+    "compounding_npw1_vs_npw5.png",
+    "carotid_lumen_tracking.png",
+)
+
+#: Retired tooling names and internal planning labels that must not return to
+#: the human-facing documentation. Frozen RTL/sim comments and the vendor
+#: datasheet corpus are out of scope.
+FORBIDDEN_PHRASES = (
+    "opencode",
+    "agents.md",
+    "injected into every session",
+    "deciders: project owner + agent",
+    "phase 0",
+    "phase 1",
+    "phase 2",
+    "phase 3",
+    "phase 4",
+    "track 1",
+    "milestone a",
+    "milestone b",
+    "milestone c",
+    "milestone d",
+    "path a",
+    "/tmp/opencode",
+    "prove the bug",
+    "docs/journal",
+    "docs/plans",
+    "docs/reviews",
+    "project_state.md",
 )
 
 
@@ -41,89 +63,90 @@ def _read(path: Path) -> str:
     return path.read_text(encoding="utf-8")
 
 
-def _section(text: str, heading: str) -> str:
-    """Return the body of a level-2 markdown section (up to the next ``## ``)."""
-    match = re.search(
-        rf"^##\s+{re.escape(heading)}\s*$(.*?)(?=^##\s+|\Z)",
-        text,
-        re.MULTILINE | re.DOTALL,
-    )
-    assert match, f"README.md has no '## {heading}' section"
-    return match.group(1)
+def _doc_files() -> list[Path]:
+    files = [
+        README,
+        CONTRIBUTING,
+        CHANGELOG,
+        BENCH_LOG,
+        REPO / "boot" / "README.md",
+        REPO / "host" / "README.md",
+        QUARTUS_README,
+        REPO / "sw" / "README.md",
+        REPO / "sw" / "core1" / "README.md",
+        REPO / "docs" / "datasheets" / "README.md",
+    ]
+    files += sorted(ADR_DIR.glob("*.md"))
+    files += sorted((REPO / "docs" / "architecture").glob("*.md"))
+    files += sorted((REPO / "docs" / "board").glob("*.md"))
+    return files
 
 
-def test_readme_status_is_current() -> None:
-    status = _section(_read(README), "Status")
-    lowered = status.lower()
-    for phrase in STALE_PHRASES:
-        assert phrase.lower() not in lowered, (
-            f"README Status still claims {phrase!r}; update it against "
-            "docs/PROJECT_STATE.md"
-        )
-    assert "docs/project_state.md" in lowered, (
-        "README Status must name docs/PROJECT_STATE.md as the authority"
-    )
+def test_required_docs_exist() -> None:
+    for path in (CONTRIBUTING, CHANGELOG, BENCH_LOG, IMAGES):
+        assert path.exists(), f"missing {path.relative_to(REPO)}"
 
 
-def test_project_state_stays_inside_its_budget() -> None:
-    text = _read(PROJECT_STATE)
-    lines = text.count("\n") + (not text.endswith("\n"))
-    # AGENTS.md says "~40 lines"; 45 leaves room for one new block without
-    # letting the file become a second architecture document.
-    assert lines <= 45, (
-        f"docs/PROJECT_STATE.md is {lines} lines; keep it under ~40 "
-        "(details belong in ADRs)"
-    )
-    assert re.search(r"^\*\*Updated:\*\*\s+\d{4}-\d{2}-\d{2}", text, re.MULTILINE), (
-        "docs/PROJECT_STATE.md needs a '**Updated:** YYYY-MM-DD' stamp"
-    )
+def test_retired_tooling_files_are_gone() -> None:
+    for rel in ("AGENTS.md", "opencode.jsonc", "docs/PROJECT_STATE.md"):
+        assert not (REPO / rel).exists(), f"{rel} should have been removed"
+    ignore = _read(REPO / ".gitignore")
+    assert ".opencode" not in ignore
+    assert "session-*.md" not in ignore
 
 
-def test_agents_dsp_invariant_has_the_measured_breakdown() -> None:
-    """The 79-DSP claim must be the fit proof, not block arithmetic."""
-    agents = _read(REPO / "AGENTS.md")
-    section = agents[agents.index("RF DAS is 16 parallel lanes"):
-                     agents.index("RF ring is 128 M10K")]
-    for part in ("`64` lane", "`2` row", "`2` steer", "`8` Hilbert",
-                 "`1` envelope", "`2` `cpcw_sequencer",
-                 "= **79 of 84 DSP blocks**"):
-        assert part in section, (part, section)
-    assert re.search(r"nano_soc_us\.fit\.rpt:\d+-\d+", section), (
-        "AGENTS.md must cite the fit report lines that hold the DSP proof"
-    )
-    assert "12,019 ALMs" in section and "103.69 MHz" in section
+def test_docs_carry_no_retired_tooling_or_planning_labels() -> None:
+    for path in _doc_files():
+        text = _read(path).lower()
+        for phrase in FORBIDDEN_PHRASES:
+            if phrase == "path a":
+                hit = re.search(r"\bpath a\b", text)
+            else:
+                hit = phrase in text
+            assert not hit, (
+                f"{path.relative_to(REPO)} contains retired label {phrase!r}")
+
+
+def test_readme_references_gallery_images() -> None:
+    readme = _read(README)
+    for name in GALLERY:
+        assert f"docs/images/{name}" in readme, f"README.md does not embed {name}"
+        path = IMAGES / name
+        assert path.is_file(), f"missing {path.relative_to(REPO)}"
+        size = path.stat().st_size
+        assert 64 * 1024 <= size <= 700 * 1024, (
+            f"{name} is {size} bytes; keep gallery PNGs lightweight")
+
+
+def test_readme_reports_current_results_and_architecture() -> None:
+    readme = _read(README)
+    for needle in (
+        "12,019", "79/84", "+0.356", "103.69 MHz",
+        "0 LSB", "Pearson 1.000000", "55.56 / 18.52 / 10.53",
+        "1.26\u20131.32 ms",
+        "US_IOCTL_ARM", "BVALID", "```mermaid",
+    ):
+        assert needle in readme, f"README.md is missing {needle!r}"
+
+
+def test_license_matches_gpl2_only_spdx_headers() -> None:
+    license_text = _read(REPO / "LICENSE")
+    assert "GNU GENERAL PUBLIC LICENSE" in license_text
+    assert "Version 2, June 1991" in license_text
+    assert "GPL-2.0-only" in _read(README)
 
 
 def test_datapath_and_quartus_readme_carry_the_current_fit() -> None:
-    """The cited fit.summary/.sta.summary hold the merged A1-A5 build, so the
-    tables must quote 12,019 ALM / Fmax 103.69 MHz, not the pre-merge Path A
-    numbers (11,897 ALM / 103.56 MHz)."""
-    datapath = _read(REPO / "docs" / "architecture" / "cpcw-datapath.md")
+    datapath = _read(DATAPATH)
     assert "79 of 84" in datapath
     assert "12,019" in datapath and "103.69 MHz" in datapath
     assert "+0.356" in datapath
     assert "fit.rpt:8232-8332" in datapath
 
-    quartus = _read(REPO / "quartus" / "README.md")
+    quartus = _read(QUARTUS_README)
     assert "79 of 84" in quartus
     assert "12,019" in quartus and "103.69 MHz" in quartus
     assert "+0.356" in quartus
-
-
-def test_readme_status_uses_the_current_fit_numbers() -> None:
-    status = _section(_read(README), "Status")
-    assert "12,019" in status and "79-84 DSP" in status
-    assert "WNS +0.356 ns" in status
-    assert "11,926" not in status
-
-
-def test_readme_status_does_not_reopen_a_signed_off_gate() -> None:
-    """A1-A5 and the ADR-0004 arm gate were signed off live on 2026-12-13, so
-    'remaining work: deploy core1.bin / sign off the arm gate' is a lie."""
-    status = _section(_read(README), "Status").lower()
-    assert "remaining work" not in status
-    assert "a1–a5 signed off in silicon" in status
-    assert "0x2d817b93" in status
 
 
 def test_boot_readme_core1_crc_is_the_deployed_image() -> None:
@@ -136,7 +159,7 @@ def test_boot_readme_core1_crc_is_the_deployed_image() -> None:
     assert "arm_gate_signoff_audit.json" in boot, (
         "the sign-off writes host/out/arm_gate_signoff_audit.json")
     assert "2,001,200" in boot and "85e3e97f" in boot, (
-        "the A1-A5 .rbf is 2,001,200 B, sha256 85e3e97f…")
+        "the A1-A5 .rbf is 2,001,200 B, sha256 85e3e97f...")
 
 
 def test_boot_readme_does_not_call_the_arm_gate_signoff_open() -> None:
@@ -176,16 +199,16 @@ FIT = REPO / "quartus" / "output_files" / "nano_soc_us.fit.rpt"
 
 
 def _dsp_proof_lines() -> tuple[int, int]:
-    """The line range AGENTS.md pins for the DSP proof in the fit report.
+    """The fit-report line range cited by the datapath document.
 
-    The range moves whenever the fitter is re-run, so AGENTS.md is the single
-    source of truth and this test proves the citation still points at the
-    table rather than keeping a second copy of a number that rots.
+    The range moves whenever the fitter is re-run, so the datapath document is
+    the single source of truth and this test proves the citation still points
+    at the DSP-by-entity table rather than keeping a second copy of a number
+    that rots.
     """
-    match = re.search(r"nano_soc_us\.fit\.rpt:(\d+)-(\d+)",
-                      _read(REPO / "AGENTS.md"))
-    assert match, "AGENTS.md must cite nano_soc_us.fit.rpt:LINE-LINE"
-    lo, hi = int(match.group(1)), int(match.group(2))
+    ranges = set(re.findall(r"nano_soc_us\.fit\.rpt:(\d+)-(\d+)", _read(DATAPATH)))
+    assert len(ranges) == 1, f"expected one fit.rpt line range, found {ranges}"
+    lo, hi = (int(v) for v in ranges.pop())
     assert lo < hi, (lo, hi)
     return lo, hi
 

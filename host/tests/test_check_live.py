@@ -156,7 +156,7 @@ def test_ingest_drops_are_a_failure(capsys):
 def test_rate_expectation_is_the_locked_paced_slot():
     """check_live must not print an expected rate from a retired slot.
 
-    17.2 ms/angle predates the Path A pacing; the live tools all pace at
+    17.2 ms/angle predates the production pacing; the live tools all pace at
     probe.silicon_angle_period_ns (18 / 18 / 19 ms = 55.56 / 18.52 / 10.53
     FPS), and check_live's expected rate has to come from the same place.
     """

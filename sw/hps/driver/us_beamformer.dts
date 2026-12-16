@@ -43,7 +43,7 @@
  *   f2h_irq0[0]    SPI 40       GIC 72 -> CPU1 (Core 1)
  *   f2h_irq0[1]    SPI 41       GIC 73 -> CPU0 (this driver)
  *                               both level-sensitive: the status register is
- *                               W1C, so software drops the line (AGENTS.md #8).
+ *                               W1C, so software drops the line (CONTRIBUTING.md #8).
  *
  * The pools are `no-map' on purpose: the fabric is a bus master with no
  * coherency with the A9 caches, so the pages must never be part of the linear
@@ -117,7 +117,7 @@
 	/*
 	 * CPU1 runs FreeRTOS from OCRAM. With the CPU disabled Linux never
 	 * calls socfpga_boot_secondary(), which is the only path that writes
-	 * cpu1startaddr and resets CPU1 (AGENTS.md #9). Pair with maxcpus=1.
+	 * cpu1startaddr and resets CPU1 (CONTRIBUTING.md #9). Pair with maxcpus=1.
 	 */
 	fragment@3 {
 		target-path = "/cpus/cpu@1";

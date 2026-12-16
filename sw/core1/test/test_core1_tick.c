@@ -6,7 +6,7 @@
  * timer is a 1 ms down-counter, so a cross-tick difference underflows and
  * (t0 - t1) / 231 read back as 18,592,211 us for a 0.72 ms scan. `old_scan_us`
  * below is exactly that formula; it is kept so the defect is a number in a
- * test, not a paragraph in a journal.
+ * test, not a paragraph in a log.
  *
  * The replacement is the Cortex-A9 global timer: 64-bit, incrementing at
  * mpu_periph_clk, reset by nothing FreeRTOS does. `core1_gtimer_pair` is the

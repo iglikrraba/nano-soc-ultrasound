@@ -7,7 +7,7 @@ to recover a wedged CPU1. Chaining it after ``core1_loader`` on a cold boot
 resets the core in the middle of ``core1_main``; when the reset lands inside the
 tick handler it leaves PPI 29 acknowledged-but-not-EOId, the GIC never presents
 it again, and Core 1 boots, publishes USBF/USTK and never ticks (ADR-0005 A1,
-measured on the Path A bitstream: double release = dead tracker every time).
+measured on the deployed bitstream: double release = dead tracker every time).
 
 These checks are textual and deterministic. They read the ``us-beamformer.service``
 heredoc out of ``boot/mk_rootfs.sh`` -- the single source of truth for both the

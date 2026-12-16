@@ -17,7 +17,7 @@ so at non-zero angles the active taps of one row spread by about
 built at theta = 0 is not conservative in either direction: `row_max` is too
 small (DAS starts before the interpolation partner is resident and reads stale
 ring data) and `row_min` is too large (the reader can overwrite the first tap of
-a row that DAS is still consuming). See docs/journal/2026-11-25.md, defect F2.
+a row that DAS is still consuming). See docs/BENCH_LOG.md, defect F2.
 
 The sweep is the exact integer arithmetic of host/ref_fixed.py:
 

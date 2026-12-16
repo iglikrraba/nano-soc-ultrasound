@@ -9,7 +9,7 @@
  *
  * Level-sensitive trigger: the reset value of GICD_ICFGR for every SPI is 0,
  * which is level-sensitive, and that is what f2h_irq0 needs (the source is a
- * W1C status register, AGENTS.md #8). We do not program ICFGR for SPIs: the
+ * W1C status register, CONTRIBUTING.md #8). We do not program ICFGR for SPIs: the
  * register packs 16 IDs per word, so a read-modify-write would race Core 0
  * configuring a neighbouring SPI. Instead we read it back and refuse to
  * continue if it is edge-triggered, which turns a silent edge-triggered
@@ -23,7 +23,7 @@
  * The edge/level selector is bit 1 only, which is also the bit Linux's
  * gic_configure_irq() masks. Testing the whole pair against zero rejects a
  * correctly configured level-sensitive interrupt and deadlocks Core 1's boot
- * (journal 2026-11-25, G4).
+ * (docs/BENCH_LOG.md, G4).
  */
 #include "core1_gic.h"
 

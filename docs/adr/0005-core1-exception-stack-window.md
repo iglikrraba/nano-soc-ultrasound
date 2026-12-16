@@ -148,7 +148,7 @@ boots. The symptom therefore looks like an image regression and is not one — t
 pre-ADR-0005 image `0x8d91556a` fails identically when started by the old boot
 chain.
 
-Measured on the Path A bitstream, same boot, same images: double release = dead
+Measured on the deployed bitstream, same boot, same images: double release = dead
 tracker every time; single release = `frames_tracked` advancing, `frames_missed`
 0, `scan_us` ~1.21 ms, `use_lines` 1.
 

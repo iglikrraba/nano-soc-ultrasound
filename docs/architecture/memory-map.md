@@ -23,7 +23,7 @@ in `sw/include/us_csr_map.h` and every row cites the TRM corpus under
 
 Core 1 is released from OCRAM at `0xFFFF0000`. Linux must not write
 `cpu1startaddr`; U-Boot places the `WFE` loop and releases CPU1 there
-(AGENTS.md #9, TRM 05 p.6-7).
+(CONTRIBUTING.md #9, TRM 05 p.6-7).
 
 ## DDR3 carve-out at `0x3F000000`
 

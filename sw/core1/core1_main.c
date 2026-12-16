@@ -629,7 +629,7 @@ void core1_main(void)
 	 * before the interrupt path is actually ready: SPI 40 level-configured
 	 * and enabled, IRQ_ENABLE[0] set, tracking task created. Writing it
 	 * earlier made a Core 1 that had already halted with halt_reason = 2
-	 * look healthy to us_daemon (journal 2026-11-25, G4). The payload goes
+	 * look healthy to us_daemon (docs/BENCH_LOG.md, G4). The payload goes
 	 * first so a reader that sees the magic also sees the fields.
 	 */
 	CORE1_TELEMETRY->version = US_TRACKER_SHARED_VERSION;

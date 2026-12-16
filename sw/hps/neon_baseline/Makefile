@@ -12,8 +12,8 @@ CPPFLAGS += -I. -I../../include
 LDFLAGS  +=
 
 # The target build: hard-float ABI with NEON, which is what the A9 in the
-# Cyclone V HPS has. Note this needs a cross toolchain that is not installed
-# yet (see docs/PROJECT_STATE.md).
+# Cyclone V HPS has. Requires arm-linux-gnueabihf-g++ (see CONTRIBUTING.md
+# for the Debian cross-toolchain setup).
 CROSS    ?= arm-linux-gnueabihf-
 ARMCXXFLAGS := -std=c++20 -O2 -Wall -Wextra -Wpedantic -Werror \
 	-march=armv7-a -mfpu=neon -mfloat-abi=hard -D__ARM_NEON

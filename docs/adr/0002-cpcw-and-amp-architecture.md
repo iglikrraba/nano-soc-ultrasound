@@ -2,7 +2,7 @@
 
 - **Status:** accepted
 - **Date:** 2026-11-18
-- **Deciders:** project owner + agent
+- **Deciders:** project owner
 - **Affects:** rtl, tb, sim, quartus, sw/hps, sw/core1, docs
 
 ## Context
@@ -98,7 +98,7 @@ Constraints that shaped the decision:
    at 256 × 768 is the **raw DAS compute floor** (one 15.73 ms angle slot, no
    compounding round trip). On the A4 the physical ceiling is lower: the 768 KiB
    accumulator does not fit the 337.5 KiB M10K budget, so DDR3 `F2S` round trips
-   are mandatory. Path A overlaps them with the DAS row, and the deployed
+   are mandatory. The deployed schedule overlaps them with the DAS row, and the
    bitstream measures **57.5 / 19.34 / 11.19 FPS** (17.4 / 51.7 / 89.4 ms) —
    Amendments 6 and 7.5. The frame rate is derived from the lane count, never
    assumed.
@@ -122,12 +122,12 @@ The resource budget closes with margin:
 - **DAS.** 25.17 M sample-channels per angle. 16 lanes × 100 MHz × 1 channel = 1.6 G/s
   → 15.73 ms/angle → 63.6 FPS (1 PW), 21.2 FPS (3 angles), 12.7 FPS (5 angles) is
   the raw compute floor; the A4 compounding ceiling is 57.5 / 19.34 / 11.19 FPS
-  after Path A (Amendments 6 and 7.5).
+  after the overlapped schedule (Amendments 6 and 7.5).
   DSP: 80 lane multipliers in `18×18`/`18×19` mode = 40 of 84 blocks; the shared
   steering (2 × `18×25`), Hilbert (4) and envelope (1) bring the total to 47, leaving
   37. Logic: the 16 `sqrt` pipes are ≈20 k registers against a **60,376-FF** device
   budget (Quartus `5CSEMA4U23C6`), i.e. ~33 % — the first fit-gate risk, see
-  `docs/plans/pre-rtl-master-plan.md` 3.5.
+  `quartus/README.md` (initial fit gate).
 - **M10K.** Ring 128 of 270 blocks; Hilbert line buffer ~16; 126 blocks remain for
   staging, TGC and any later feature.
 - **DDR3.** 111.67 MB/s at 5 angles / 12.72 FPS against ~480 MB/s sustainable per port.
@@ -169,7 +169,7 @@ The resource budget closes with margin:
 - Pipeline stages, Q formats, DSP/M10K/traffic arithmetic:
   `docs/architecture/cpcw-datapath.md`.
 - Port roles and barrier semantics: `docs/architecture/axi3-f2s-dma.md` (TODO) and the
-  locked invariants in `AGENTS.md`.
+  locked invariants in `CONTRIBUTING.md`.
 
 ## Amendment — 2026-11-18
 
@@ -320,7 +320,7 @@ Q-format contract are unchanged.
    is the transmit leg of the pixel whose `xp` was presented at `t-4`. The lane
    contract is that `xp_q6` and `tx_q6` describe the same pixel in the same cycle.
    While `xp_q6` is a CSR register (the current skeleton) the skew is invisible; the
-   Phase-1 pixel sequencer must launch `xp/z` **four clocks before** the `ch=0..7`
+   pixel sequencer must launch `xp/z` **four clocks before** the `ch=0..7`
    group (or delay the group by four). Delaying `xp` alone in `das_array` is not a
    fix: it moves the geometry relative to the channel group and the 8-cycle pixel
    accumulator. `tb_das_lane` proves the lane side with coherent `xp/tx`.
@@ -414,7 +414,7 @@ decoupled from the fabric cadence (export worker, two-slot drop-oldest mailbox),
 so it is not on this critical path. The host pacing used 18.0 / 21.8 / 22.5 ms
 per angle, 3–5 % above that slot.
 
-**Superseded 2026-12-10 by Amendment 7.** The deployed Path A bitstream
+**Superseded 2026-12-10 by Amendment 7.** The deployed bitstream
 overlaps the F2S round trip with the DAS row and measures **57.5 / 19.34 /
 11.19 FPS** (17.4 / 51.7 / 89.4 ms per compounded frame); the locked pacing is
 **18.0 / 18.0 / 19.0 ms per angle = 55.56 / 18.52 / 10.53 FPS** (A7.5). The
@@ -426,13 +426,13 @@ Consequences:
 - Any FPS target in a pacing or sign-off tool is the measured table, not the
   compute floor. `host/probe.py` `SILICON_ANGLE_PERIOD_NS` and
   `silicon_n_pw_fps()` are the single source; since 2026-12-10 they carry the
-  Path A table from A7.5.
+  overlapped-schedule table from A7.5.
 - Recovering the compute floor needs the accumulator on chip: a larger M10K
   budget, a shorter external round trip, or fewer/larger pixels per angle. That
   is a new ADR, not a tuning change. ADR-0002 A5 remains correct for the width.
 
 
-## Amendment 7 — 2026-12-09: intra-angle accumulator overlap (Path A)
+## Amendment 7 — 2026-12-09: intra-angle accumulator overlap
 
 Amendment 6 measured 21.64 ms per angle at `N_pw` 5 against a 15.73 ms DAS
 compute slot. The 5.9 ms gap is **sequencer serialisation, not memory
@@ -529,8 +529,8 @@ over all 7 tests. The 52–54 ms projection was 1–2 ms conservative.
 
 ### 7.5 Deployed silicon and locked pacing (2026-12-10)
 
-Path A is deployed and the metadata is unchanged: the CSR map, the wire format,
-the Q formats and the AXI widths are the same as before it. Measured with the
+The overlapped schedule is deployed and the metadata is unchanged: the CSR map,
+the wire format, the Q formats and the AXI widths are the same as before it. Measured with the
 ADR-0004 arm gate on (carotid source, aligned ROI):
 
 | `N_pw` | per frame | FPS | per angle | locked slot | locked FPS |

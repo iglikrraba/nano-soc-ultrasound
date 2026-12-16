@@ -42,7 +42,7 @@ static uint32_t *gicc32(void) { return (uint32_t *)gicc_mem; }
  * bit-pair in ICDICFR is read-only 1. A level-sensitive SPI therefore reads
  * back 0b01 and an edge-triggered one 0b11 - never 0b00/0b10. Modelled here
  * because a fake register file that returns 0b00 for "level" hides the exact
- * defect that deadlocked Core 1 on silicon (journal 2026-11-25).
+ * defect that deadlocked Core 1 on silicon (docs/BENCH_LOG.md).
  *
  * Words 0 and 1 (SGIs and PPIs) keep 0xFFFFFFFF: the PPI pair is not what the
  * boot path's readback check inspects, and a stray write there stays visible.

@@ -581,7 +581,7 @@ static void test_duplicate_and_gap(void)
 	 * `seq_cnt` is unsigned(15 downto 0)). A wrap 0xFFFE -> 0xFFFF -> 0 is
 	 * two single steps, not a 4-billion-frame jump; the next frame 2 is one
 	 * gap. The live board caught the 32-bit form as frames_missed =
-	 * 0xFFFF0000 after ~17 min of uptime (journal 2026-11-26). */
+	 * 0xFFFF0000 after ~17 min of uptime (docs/BENCH_LOG.md). */
 	{
 		wall_tracker_t wt2;
 

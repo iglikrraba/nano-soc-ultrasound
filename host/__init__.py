@@ -1,4 +1,4 @@
-"""Phase 0 host-side models for the CPWC datapath.
+"""Host-side reference models for the CPWC datapath.
 
 - ``dataset``   — ``zea`` HDF5 reader (PICMUS, ``tue-carotid``)
 - ``ref_fp64``  — float64 reference beamformer and CNR/gCNR metrology

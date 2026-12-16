@@ -59,7 +59,7 @@ def test_carotid_t0_alignment_is_the_default():
     The record is leading-edge referenced, so ``t0_delays`` carry a per-angle
     constant (-0.64 us at 0 deg, -3.18 us at 16.2 deg). Compounding five angles
     without removing it shifts each angle in depth by up to 2.5 mm; the live
-    measurement is in the journal. ``align_t0=False`` must still be
+    measurement is in docs/BENCH_LOG.md. ``align_t0=False`` must still be
     byte-identical to the old data path, which is what ``--no-align-t0``
     exposes.
     """

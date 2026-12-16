@@ -2,7 +2,7 @@
 
 - **Status:** accepted
 - **Date:** 2026-11-19
-- **Deciders:** project owner + agent
+- **Deciders:** project owner
 - **Affects:** sw/include, sw/hps, sw/core1, rtl (next), docs
 
 ## Context
@@ -30,7 +30,7 @@ had grown two defects that only a ratification pass would catch.
    the carve-out are part of the interface, not a tuning detail.
 
 Everything else in the three headers was already pinned by
-[ADR-0002](0002-cpcw-and-amp-architecture.md) and `AGENTS.md` #8/#9 — the W1C
+[ADR-0002](0002-cpcw-and-amp-architecture.md) and `CONTRIBUTING.md` #8/#9 — the W1C
 status register, GIC 72/73, the Q26.6 → Q28.4 radix, 0.235 dB/LSB — but "pinned
 elsewhere" is not "ratified here". This ADR ratifies the concrete numbers so the
 RTL, the driver and the probe emulator can be written against one document.
@@ -328,7 +328,7 @@ datagram, so a mislabelled angle cannot land in another angle's slot.
   `cyclone-v-trm/address-map.tsv`, chapter 01 p.2-18. The DE0-Nano-SoC wires
   **EMAC1** (KSZ9031RN, RGMII) as `ethernet0`, so the board's MAC is the
   `0xFF702000` instance, not EMAC0.
-- Register semantics (W1C, level-sensitive, GIC 72/73): `AGENTS.md` #8 and
+- Register semantics (W1C, level-sensitive, GIC 72/73): `CONTRIBUTING.md` #8 and
   ADR-0002 #9; the driver and `core1/test/test_core1_gic.c` implement and test
   them.
 - Geometry, packetisation and rates: `docs/architecture/cpcw-datapath.md`
@@ -403,7 +403,7 @@ the handshake that makes that a refusal rather than a wrong image.
 
 ## Amendment — 2026-11-24: bank phase, calibration frame, arm cadence
 
-The Milestone C audit (`docs/journal/2026-11-24.md`) found three places where the
+The contract audit (`docs/BENCH_LOG.md`) found three places where the
 contract as written and the fabric as built (`91dfc17`) disagreed. All three are
 software-visible, none needs RTL: the fabric is the reference, and this amendment
 ratifies what it actually does. §2.1 above is corrected accordingly.
@@ -524,8 +524,8 @@ tolerates but does not exploit: `IRQ_ENABLE` is now set/clear instead of RW, and
 `ACC_POOL` names a bank pair rather than one arena.
 
 The changes below are the **A1–A5 correctness pass**. None of them adds a DSP
-block, an M10K block or a second datapath clock; A1 deliberately keeps the Path A
-schedule of ADR-0002 *Amendment 7* untouched instead of buying throughput.
+block, an M10K block or a second datapath clock; A1 deliberately keeps the
+overlapped schedule of ADR-0002 *Amendment 7* untouched instead of buying throughput.
 
 ### A1. `ACC_POOL` holds the whole `N_pw`-angle compound
 

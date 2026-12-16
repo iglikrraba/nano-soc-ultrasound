@@ -4,11 +4,11 @@
 - **Date:** 2026-11-26
 - **Deciders:** firmware/FPGA owner; driver + daemon owner
 - **Affects:** sw/hps (driver, daemon, tests), sw/include (UAPI, display proto), docs
-- **Fixes:** defect C3 (`docs/PROJECT_STATE.md`, ADR-0003 §8)
+- **Fixes:** defect C3 (ADR-0003 §8)
 
 ## Context
 
-The Milestone C audit and two nights of live runs established one defect that
+The bring-up audit and live runs established one defect that
 is not a rounding error and not an RTL bug: **the driver re-arms the fabric on
 every `FRAME_DONE` without asking whether new RF arrived** (ADR-0003 §8).
 `us_bf_arm_frame()` runs from the interrupt handler and from `START`; there is
@@ -30,7 +30,7 @@ Two observable consequences, both seen on silicon:
 The current ABI is frozen at magic `'B'`, commands 1–13 (`US_IOCTL_LAST` was
 `SET_LOG_REF`). ADR-0003 §8 explicitly defers the fix to "a separate ADR and a
 driver + daemon release together"; this is that ADR, and it is now **accepted**
-and implemented. The Milestone C binary set stays frozen; the new set is a
+and implemented. The bring-up binary set stays frozen; the new set is a
 release of its own.
 
 ## Decision
@@ -200,7 +200,7 @@ Release plan (all phases done in this change except the live sign-off):
    `frames_arm_refused == 0`, and `check_ref.py` parity unchanged. **Open:** the
    host NIC dropped before this revision could be deployed, so the module
    default stays 0 and the daemon enables the gate itself; the default is not
-   flipped to 1 until that evidence is in the journal.
+   flipped to 1 until that evidence is recorded in `docs/BENCH_LOG.md`.
 
 ## Consequences
 
@@ -232,10 +232,9 @@ Release plan (all phases done in this change except the live sign-off):
 
 - ADR-0003 §8 (arm cadence) states the defect and defers the fix to this ADR;
   §6 defines `US_BANK_FROM_FRAME_SEQ`, the third parity check above.
-- `docs/journal/2026-11-25.md` §9 and `docs/journal/2026-11-26.md`: live
-  captures with `STALE_RF` 0 during streaming and 1 within one frame of the
-  sender stopping, 0 CRC errors and 0 drops; `host/capture.py` asserts both
-  halves.
+- `docs/BENCH_LOG.md`: live captures with `STALE_RF` 0 during streaming and
+  1 within one frame of the sender stopping, 0 CRC errors and 0 drops;
+  `host/capture.py` asserts both halves.
 - `sw/hps/app/us_daemon_test.cpp::test_stale_rf_flag` drives two exports from
   one RF completion and asserts the flag flips and `frames_stale` increments —
   the detection this ADR replaces with prevention.
@@ -252,7 +251,7 @@ Release plan (all phases done in this change except the live sign-off):
   moved with it, `sizeof(struct us_arm) == 16`, `alignof == 4`.
 - `sw/include/us_beamformer_uapi.h`: magic `'B'`, commands 1–14; this ADR added
   14 and changed no existing struct.
-- `docs/journal/2026-11-26.md` records the implementation, the host-side
+- `docs/CHANGELOG.md` records the implementation, the host-side
   semantics change in `host/capture.py`, and the open live sign-off.
 - TRM 09 (Cortex-A9 MPU subsystem) for the bank/`FRAME_SEQ` phase is cited in
   ADR-0003 §6; the arm register is `US_CSR_CONTROL` in the fabric CSR map
@@ -263,7 +262,7 @@ Release plan (all phases done in this change except the live sign-off):
 The arm gate itself is unchanged. Four operational facts were settled on the
 way to the live sign-off:
 
-1. **Pacing.** The 10-minute window runs at the locked Path A slot —
+1. **Pacing.** The 10-minute window runs at the locked production slot —
    **18.0 / 18.0 / 19.0 ms per angle = 55.56 / 18.52 / 10.53 FPS** — not the
    63.6 / 21.2 / 12.7 FPS DAS compute floor. ADR-0002 Amendment 7.5 is the
    authority: the deployed bitstream measures 57.5 / 19.34 / 11.19 FPS
@@ -295,7 +294,7 @@ cadence. `us_beamformer_uapi.h` is unchanged (the ioctl encoding is stable),
 and the daemon still probes `US_IOCTL_ARM` once and falls back only on
 `-ENOTTY`.
 
-Evidence with the deployed Path A bitstream and `arm_gate=1`:
+Evidence with the deployed bitstream and `arm_gate=1`:
 
 * 180 s soak per mode: 0 refused ARMs, 0 stale frames, 0 drops.
 * 600 s/mode sign-off: 33,206 / 11,108 / 6,313 frames at 55.35 / 18.52 /

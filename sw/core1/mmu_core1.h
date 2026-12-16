@@ -70,7 +70,7 @@
  * AP[2] is the read-only bit: **1 means read-only**, at every level. The
  * writable encoding is AP[2]=0 with AP[1:0]=11. Get this wrong and the first
  * store through the mapping data-aborts, which is what happened on silicon
- * (Core 1 took a data abort on its first stack push, journal 2026-11-25).
+ * (Core 1 took a data abort on its first stack push, docs/BENCH_LOG.md).
  */
 #define CORE1_SEC_TYPE          0x2u
 #define CORE1_SEC_AP_FULL       0xC00u      /* AP[2]=bit15=0, AP[1:0]=11 -> RW */

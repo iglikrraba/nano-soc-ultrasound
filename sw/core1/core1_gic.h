@@ -2,7 +2,7 @@
 /*
  * core1_gic.h - GIC-390 CPU1-side initialisation.
  *
- * The rule this module exists to enforce (AGENTS.md #8 / ADR-0002 #9):
+ * The rule this module exists to enforce (CONTRIBUTING.md #8 / ADR-0002 #9):
  * Core 1 NEVER writes the distributor control register (ICDDCR, GICD_CTLR).
  * CPU0 owns distributor enable and the routing of every shared interrupt.
  * Core 1 only touches registers that are either banked per CPU or write-1-set
@@ -38,7 +38,7 @@
 #define US_GIC_PRIORITY_LEVELS  32u
 #define US_GIC_PRIO_SHIFT       3u
 
-/* Interrupt IDs, fixed by AGENTS.md #8: GIC ID = 32 + SPI number. */
+/* Interrupt IDs, fixed by CONTRIBUTING.md #8: GIC ID = 32 + SPI number. */
 #define US_GIC_ID_CORE1         72u     /* f2h_irq0[0] -> CPU1, SPI 40         */
 #define US_GIC_ID_CORE0         73u     /* f2h_irq0[1] -> CPU0, SPI 41 (Linux) */
 #define US_GIC_ID_PPI_TIMER     29u     /* Cortex-A9 private timer (PPI 29)    */

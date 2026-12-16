@@ -239,7 +239,7 @@ void wall_tracker_defaults(wall_roi_t *roi);
  * ~0.5 mm deeper than the unaligned stream. The ROI is 10.3..16.5 mm,
  * z0 = 135, which leaves WT_GUARD_US(135) = 2.9 ms of fabric-race budget for
  * the ~2.57 ms scan. The earlier 17.5..29.2 mm ROI was below the anatomy and
- * is what produced LOW_CONTRAST on silicon (journal 2026-11-26).
+ * is what produced LOW_CONTRAST on silicon (docs/BENCH_LOG.md).
  */
 void wall_tracker_carotid_defaults(wall_roi_t *roi);
 

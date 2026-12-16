@@ -27,7 +27,7 @@
  *   - The first completed frame (FRAME_SEQ == 1) is discarded: the fabric
  *     latched LOG_REF_PEAK = 0 at its start, has no in-frame fallback, and
  *     saturates every pixel to 255. It is a calibration frame, not an image
- *     (C1 in docs/journal/2026-11-24.md).
+ *     (C1 in docs/BENCH_LOG.md).
  *   - The Core 1 tracker telemetry is read through an optional /dev/mem
  *     mapping of the reserved 4 KiB block. On a target that forbids /dev/mem
  *     the frame stream still works; only telemetry and the ROI mailbox are

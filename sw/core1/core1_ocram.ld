@@ -2,7 +2,7 @@
  * core1_ocram.ld - Core 1 (FreeRTOS) link for 64 KiB OCRAM at 0xFFFF0000.
  *
  * Placement rules, from the locked invariants:
- *   - AGENTS.md #9: U-Boot parks CPU1 in a WFE loop at 0xFFFF0000 and releases
+ *   - CONTRIBUTING.md #9: U-Boot parks CPU1 in a WFE loop at 0xFFFF0000 and releases
  *     it there, so _start must sit exactly at OCRAM base.
  *   - OCRAM is 64 KiB: 0xFFFF0000 - 0xFFFFFFFF (TRM 12 p.13-4, Table 13-1,
  *     On-chip RAM Address Range; also linux-socfpga

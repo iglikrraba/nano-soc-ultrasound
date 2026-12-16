@@ -92,7 +92,7 @@ def _collect(host: str, port: int, ctrl: proto.ControlPacket,
             raise RuntimeError(f"control rejected: {ack.acks()}")
 
         # RfSender paces every angle at probe.silicon_angle_period_ns(n_pw),
-        # the locked Path A slot (18.0 / 18.0 / 19.0 ms), never the 15.73 ms
+        # the locked production slot (18.0 / 18.0 / 19.0 ms), never the 15.73 ms
         # compute floor: a sender faster than the fabric is the C3 failure.
         sender = check_ref.RfSender(host, rf_port, src)
         sender.start()

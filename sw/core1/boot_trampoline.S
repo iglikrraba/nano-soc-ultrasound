@@ -3,7 +3,7 @@
 @ boot_trampoline.S - Core 1 entry at OCRAM base (0xFFFF0000).
 @
 @ U-Boot parks CPU1 in a WFE loop at 0xFFFF0000 and releases it there
-@ (AGENTS.md #9). We overwrite that loop with this image, so _start must be the
+@ (CONTRIBUTING.md #9). We overwrite that loop with this image, so _start must be the
 @ first instruction at OCRAM base - the linker script enforces it - and the
 @ first thing it does is re-establish the same "wait until someone says go"
 @ semantics, so a release that happens before Core 0 has finished programming

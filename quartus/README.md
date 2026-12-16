@@ -17,7 +17,7 @@ cd ../..
 quartus_sh --flow compile quartus/nano_soc_us
 ```
 
-Step 2 also produces the preloader handoff in
+The build also produces the preloader handoff in
 `quartus/hps_isw_handoff/hps_subsys_hps_0/` (HPS clock manager, EMIF sequencer,
 pin mux and I/O configuration) and the `.sopcinfo` next to the `.qsys`.
 
@@ -66,15 +66,15 @@ Four things this build taught, all recorded in the generator:
   `…|PLL_OUTPUT_COUNTER|divclk`, which is what `nano_soc_us.sdc` matches; the
   SDC verifies the period instead of trusting the name.
 
-## Pre-RTL fit gate — Option 1 result (2026-11-20, Quartus 25.1std Lite)
+## Pre-RTL fit gate — four-multiplier lane result (2026-11-20, Quartus 25.1std Lite)
 
 `quartus_sh --flow compile quartus/nano_soc_us`: **fitter successful, all
-`clk_100` requirements met.** This is the final gate: Option 1 of the DSP
-decision is in, `D·frac` is an ALM shift-add, and the lane alignment defect is
+`clk_100` requirements met.** This is the final gate: the four-multiplier
+lane revision is in, `D·frac` is an ALM shift-add, and the lane alignment defect is
 fixed and proved. The two remaining critical warnings are the inherent ones:
 `169085/174073` (no `.qsf` pin map for dedicated HPS pins).
 
-| Resource | compile #15 | Option 1 (#16) | Budget | % |
+| Resource | compile #15 | lane revision (#16) | Budget | % |
 | --- | --- | --- | --- | --- |
 | ALMs | 8,790 | **9,280** | 15,880 | 58 % |
 | Registers (FF) | 18,840 | **18,761** | 60,376 | 31 % |
@@ -107,7 +107,7 @@ combinationally, which is also why its DSP block reports `Output Register = no`.
 Splitting the scaler (below) removed the old 9.41 ns path; the next-longest path
 in the lane is what remains.
 
-### What Option 1 changed
+### What the lane revision changed
 
 `D·frac` was the one multiplier the packing measurements said would never share
 a block: 16 x 18x7 signed, one block each. It is now **six shifted partial
@@ -122,7 +122,7 @@ with `frac` the six-bit UQ0.6 sample fraction. That is bit-exact against
 `round((b-a) * (frac << 9), 12)` over the full 16-bit x 6-bit input space
 (16,384 vectors, 0 mismatches), and it removed **16 multipliers**: the array
 went from 80 multipliers in 73 blocks to **64 multipliers in 64 blocks**, the
-design from 84 to **77 DSP blocks** (the Path A fit adds the two
+design from 84 to **77 DSP blocks** (the deployed fit adds the two
 `cpcw_sequencer` multiplies for 79), and the two Hilbert taps the previous fit
 pushed into logic are back in DSP blocks.
 
@@ -142,12 +142,12 @@ DSP demand by entity, measured from the fit:
 | `hilbert_fir` | 4 pre-subtracted pairs | 8 |
 | `envelope` | I² + Q² | 1 |
 | `cpcw_sequencer` | `Mult0~mac` + `Mult1~8` | 2 |
-| **Total (Path A)** | | **79 of 84** |
+| **Total (deployed fit)** | | **79 of 84** |
 
-Modes in the Path A fit: 71 x two-independent-18x18, 5 x
+Modes in the deployed fit: 71 x two-independent-18x18, 5 x
 independent-18x18-plus-36, 1 x sum-of-two-18x18, 2 x independent-27x27
-(`nano_soc_us.fit.rpt:8075-8174`). `Output Register = yes` on 35 of 77 blocks
-in the Option 1 fit: the lane's `u·inv_z` and `|dx|·2F#` products are
+(`nano_soc_us.fit.rpt:8232-8332`). `Output Register = yes` on 35 of 77 blocks
+in the lane-revision fit: the lane's `u·inv_z` and `|dx|·2F#` products are
 combinational into the aperture compare and the radicand adder, so they cannot
 use PREG without adding a cycle there. Timing improved anyway, because the
 removed 18x7 block was the one on the longest input path.
@@ -184,14 +184,14 @@ sqrt_y, `n+22` tap/frac, `n+24` a_g, `n+26` rf_i, `n+28` acc_24) and
 saturating output), so `tx(t)` is the transmit leg of the pixel whose `xp` was
 presented at `t-4`. The lane's contract is that `xp_q6` and `tx_q6` describe the
 same pixel in the same cycle. With `xp_q6` a CSR register (the current
-skeleton) the skew is invisible; it becomes real with the Phase-1 pixel
+skeleton) the skew is invisible; it becomes real with the pixel
 sequencer, which must launch `xp/z` four clocks before the `ch=0..7` group (or
 delay the group by the same four). Delaying `xp` alone in `das_array` is **not**
 a fix: it moves the geometry relative to the channel group and the 8-cycle pixel
 accumulator. The lane side of the contract is what `tb_das_lane` proves, with
 coherent `xp/tx`.
 
-### What closed timing and recovered the MLABs (Plan 3.4)
+### Closing timing and recovering the MLABs
 
 The 13.32 ns path was one combinational cloud:
 
@@ -207,8 +207,8 @@ lengthened the radicand path by one clock, so the alignment delay is
 
 The second half of the fix is the reset. `rst_n` on a data/product register that
 the fitter wants in a DSP block forces a `~SCLR_LUT` in front of the block and
-blocks PREG; only the valid pipelines carry a reset now. At the time of Plan 3.4
-that moved `Output Register = yes` from 6 to 58 of 84 blocks; after Option 1 the
+blocks PREG; only the valid pipelines carry a reset now. At the time of that fit
+that moved `Output Register = yes` from 6 to 58 of 84 blocks; after the lane revision the
 count is 35 of 77 for the reason above, with a better slack, so the number
 follows placement rather than being a target in itself.
 
@@ -238,7 +238,7 @@ actually packs:
 
 So two-per-block happens only for a full-width `18x18` with an independent
 registered operand on each half; a broadcast operand (`inv_z`, `two_fnum` from
-the CSR) or any narrower operand costs a whole block. Option 1 removed the 18x7
+the CSR) or any narrower operand costs a whole block. The lane revision removed the 18x7
 row and the array now lands at four blocks per lane; the remaining multiplication
 is exactly the 64 the fit reports.
 
@@ -284,14 +284,14 @@ testbenches under `build/tb/` (gitignored; `tb/` is outside this change):
 * `tb_log2`: 4,000 magnitudes bit-exact against the integer law in both modes,
   latency 6.
 
-Owed to Plan 3: permanent cocotb `tb_das_lane`, `tb_log2_lut` and
+Still owed: permanent cocotb `tb_das_lane`, `tb_log2_lut` and
 `tb_hilbert_fir`. The cycle map and the `tx_steer` relation above are what those
 tests need to encode.
 
 ### Documentation debt — closed 2026-12-10
 
-Option 1 changed the lane from five multipliers to four and the array from 80 to
-64. `docs/architecture/cpcw-datapath.md`, ADR-0002 and `AGENTS.md` invariant 4
+The lane revision changed the lane from five multipliers to four and the array from 80 to
+64. `docs/architecture/cpcw-datapath.md`, ADR-0002 and `CONTRIBUTING.md` invariant 4
 are now on the measured numbers (64 lane + 2 row + 2 steer + 8 Hilbert + 1
 envelope + 2 sequencer = 79 of 84); this file carries the same table.
 
@@ -317,16 +317,16 @@ output counter that clocks the 100 MHz datapath. `afi_clk_write_clk` remains
 comfortable (+1.727 ns setup, +0.162 ns hold). Source:
 `quartus/output_files/nano_soc_us.fit.summary` and `.sta.summary` (fitter
 successful 2026-12-13 11:32); the DSP-by-entity proof is
-`nano_soc_us.fit.rpt:8232-8332`. The pre-A1–A5 Path A build measured
+`nano_soc_us.fit.rpt:8232-8332`. The pre-A1–A5 build measured
 11,897 ALMs / 21,806 FFs / WNS +0.344 ns (85 °C).
 
 ## Not done here
 
 DSP has 5 blocks free; that is not enough for the registered `inv_z` copy the
-Option 1 note considered, so the lane product stays combinational into the
+lane-revision note considered, so the lane product stays combinational into the
 aperture compare. ALMs (76 %) and DSP (94 %) are the tight resources for the
 next feature. Permanent cocotb testbenches for `das_lane`, `log2_lut` and
 `hilbert_fir` are still owed.
 
 No flash programming, no `quartus_pgm`, no JTAG. Programming the board is an
-explicit, separate go-ahead (AGENTS.md).
+explicit, separate go-ahead (`CONTRIBUTING.md`).

@@ -98,5 +98,5 @@ come from.
 ## Figures and timing diagrams
 
 Text extraction drops them. When a waveform or block diagram has to be *seen*,
-enable the `pdf-reader` MCP in `opencode.jsonc` (it is disabled by default), render
-the page or region, then disable it again. Do not leave it enabled for text lookups.
+render the page or region with a PDF viewer (or the `pdf-reader` MCP when
+available); keep text lookups in the Markdown corpus.

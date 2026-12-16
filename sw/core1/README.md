@@ -47,7 +47,7 @@ with a 64-word floor.
 `0xFFFF0000-0xFFFFFBFF`, so a broken image cannot overwrite the release path.
 The stub does not consume the token; `_start` does, so a U-Boot that parks CPU1
 directly at `0xFFFF0000` still works. Linux never writes `cpu1startaddr`
-(AGENTS.md #9).
+(CONTRIBUTING.md #9).
 
 ## Interrupts
 

@@ -11,7 +11,7 @@
  *      frame is 192 KiB every 78 ms, and a copy would be pure waste.
  *
  *   2. Drop the interrupt. f2h_irq0[1] is GIC 73 (SPI 41), LEVEL-sensitive,
- *      and the fabric status register is W1C (AGENTS.md #8). The handler must
+ *      and the fabric status register is W1C (CONTRIBUTING.md #8). The handler must
  *      write the status bit back before it returns, or the line stays asserted
  *      and the CPU re-enters the handler forever. It is never configured as
  *      edge-triggered: the DT says IRQ_TYPE_LEVEL_HIGH and the GIC keeps it

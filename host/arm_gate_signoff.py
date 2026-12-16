@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: GPL-2.0-only
 """ADR-0004 arm-gate live sign-off, one command per N_pw.
 
-This is the evidence step that is still open in ``docs/PROJECT_STATE.md``.  It
+This is the evidence step defined by ADR-0004.  It
 does not change the driver or the daemon; it just runs the board in the gated
 mode and fails on the first wire-visible violation, so "it looked fine" is not
 the gate.
@@ -10,7 +10,7 @@ the gate.
 For each ``N_pw`` in 1, 3, 5 it:
 
 1. streams a fixed RF source with ``host/rf_send`` -- the C sender, because the
-   Python probe cannot pace a 3/5-angle frame at the locked Path A slot of
+   Python probe cannot pace a 3/5-angle frame at the locked production slot of
    18.52 / 10.53 FPS (measured free-running 19.34 / 11.19 FPS);
 2. sends one ``US_DISP_CTRL_SET`` with the exact steered angle table and the
    aligned carotid ROI, and requires the control ACK to carry ``ARM_GATE``;
@@ -71,11 +71,11 @@ MODES = (1, 3, 5)
 
 
 def expected_fps(n_pw: int) -> float:
-    """Compounded FPS at the locked Path A per-angle slot (ADR-0002 A6/A7).
+    """Compounded FPS at the locked production per-angle slot (ADR-0002 A6/A7).
 
     15.73 ms/angle is the raw DAS compute floor. The 768 KiB accumulator does
     not fit the A4's 337.5 KiB of M10K, so each compounded angle pays an F2S
-    DDR3 round trip. Path A overlaps that round trip with the DAS row: the
+    DDR3 round trip. The overlapped schedule runs that round trip with the DAS row:
     deployed bitstream measures 57.5 / 19.34 / 11.19 FPS, and the sender paces
     at the soak-verified 18.0 / 18.0 / 19.0 ms slot.
     """

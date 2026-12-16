@@ -981,7 +981,7 @@ def pearson(a, b) -> float:
 # ------------------------------------------------------------ cocotb vectors
 def export_test_vectors(out_dir: str | Path = "host/out/vectors", seed: int = 20261118,
                         n_random: int = 4096) -> dict[str, Path]:
-    """Write deterministic vectors for the Phase 1 cocotb tests.
+    """Write deterministic vectors for the cocotb testbenches.
 
     Three groups, each an ``.npz`` plus raw little-endian ``.bin`` for VHDL
     ``file`` I/O, plus a manifest carrying the widths and the generation seed:
@@ -1004,7 +1004,7 @@ def export_test_vectors(out_dir: str | Path = "host/out/vectors", seed: int = 20
     rand = rng.integers(0, _RADICAND_MAX, n_random, dtype=np.int64)
     x = np.concatenate([edges, squares, rand]).astype(np.uint64)
     # Every vector must be drivable into the 33-bit radicand port: a wider value
-    # would make the Phase 1 cocotb test untestable rather than harder.
+    # would make the cocotb test untestable rather than harder.
     if int(x.max()) > _RADICAND_MAX:
         raise AssertionError("isqrt vector exceeds the 33-bit radicand port")
     # Both the raw 17-stage output and the pipeline's rounded root, so cocotb can

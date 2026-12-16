@@ -11,7 +11,7 @@
 --   * a 27-bit divider so LED(7) blinks at 100 MHz / 2^27 = 0.745 Hz;
 --   * LED(0) driven by the synchronised PLL lock, LED(6:1) by the divider.
 --
--- Conventions follow the RTL invariants (AGENTS.md): one clock per module,
+-- Conventions follow the RTL invariants (CONTRIBUTING.md): one clock per module,
 -- synchronous active-low reset named rst_n, 2-FF synchronisers on every
 -- asynchronous input. KEY0 is an active-low push-button, so it is synchronised in
 -- both clock domains before use: in the 50 MHz domain it resets the PLL, in the

@@ -1015,8 +1015,8 @@ void test_seqlock_and_mailbox(void)
  * G4: 'USTK' alone is not proof of life. core1_main() publishes the telemetry
  * magic, so a core that asserts afterwards (halt_reason = 2) leaves the magic
  * set with stale fields. Before this check existed, a halted Core 1 reported
- * telemetry_valid > 0 with peak_env = 0 and tel_frame_seq = 0 (journal
- * 2026-11-25).
+ * telemetry_valid > 0 with peak_env = 0 and tel_frame_seq = 0 (see
+ * docs/BENCH_LOG.md).
  */
 void test_halted_core_is_not_telemetry(void)
 {

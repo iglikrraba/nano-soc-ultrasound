@@ -6,8 +6,8 @@ in the right order. Nothing in this directory programs hardware by itself:
 `build_boot_stack.sh` only writes files, and the SD-card steps at the end are
 commands for you to run after checking `lsblk`.
 
-`AGENTS.md` rules still apply: no `quartus_pgm`, no JTAG, no writes to a block
-device from a script.
+Hardware safety rules still apply: no `quartus_pgm`, no JTAG, no writes to a
+block device from a script (see `CONTRIBUTING.md`).
 
 ## What is tracked here
 
@@ -115,7 +115,7 @@ Device      Start      End  Sectors  Size Type
 ### Step by step (spare card, nothing on it you want)
 
 Everything below is a manual step on purpose: no script in this repository
-writes a block device (AGENTS.md). **Check the device name with `lsblk` first
+writes a block device (see `CONTRIBUTING.md`). **Check the device name with `lsblk` first
 and substitute it for `/dev/sdX`.** On a 8 GB or larger card, give the rootfs
 the rest of the device.
 
@@ -204,7 +204,7 @@ report a configuration error and `boot.cmd` stops at step 1.
 | 3 | `fatload` + `cp.b` stub, zero GO word | stub `0xFFFFFE00`, GO `0xFFFFFCC0` | `sw/core1/core1_boot.h` |
 | 4 | 8-byte jump at `0x0`, then release CPU1 | `0xFFD05010` bit 1 | TRM 03 p.4-17, p.4-25 |
 | 5 | `fatload` kernel/dtb/dtb overlay, `fdt apply` | kernel `0x02000000`, fdt `0x01000000`, dtbo `0x00F00000` | — |
-| 6 | `bootz` with `maxcpus=1` | — | AGENTS.md #9 |
+| 6 | `bootz` with `maxcpus=1` | — | CONTRIBUTING.md #9 |
 
 Details that are easy to get wrong:
 
@@ -403,8 +403,7 @@ enables the unit and restarts the daemon. It **does not** clear
 `/run/us-core1.loaded`: CPU1 is already running Core 1, so a new `core1.bin`
 takes effect at the next reboot, which is when the tmpfs marker disappears and
 the unit's `ExecStartPre` loads it once. It is idempotent and never touches the
-SD card layout. `scp`/`ssh` are run by the operator; the agent never runs an
-interactive session.
+SD card layout. `scp`/`ssh` are run by the operator.
 
 If a future environment cannot run user namespaces, `--mode=unshare` is not the
 only path: the same script accepts `MMD_MODE=root` and then needs real root. The
@@ -484,7 +483,7 @@ cat /sys/devices/platform/ff200000.beamformer/frames
 #    `c1_peek --release` on a core that is already running (ADR-0005 A1):
 #    that pulses mpumodrst[1] and resets Core 1 mid-run, which leaves PPI 29
 #    ACTIVE and the tick dead. Core 1 starts FreeRTOS in 64 KiB at
-#    0xFFFF0000 (AGENTS.md #9).
+#    0xFFFF0000 (CONTRIBUTING.md #9).
 core1_loader /boot/core1.bin
 /root/c1_peek            # post-mortem only: crc32 0x2d817b93, ALIVE, USTK v2
 
@@ -502,10 +501,10 @@ preloader on the card is older than this commit: rebuild `u-boot-with-spl.sfp`,
 re-`dd` it, and re-check. The live read on the current card is `0x000000FA`
 (`DENOM 0 / NUMER 31`, PLL enabled).
 
-## Milestone C — software bring-up and live capture runbook
+## Live bring-up and capture runbook
 
-Milestone B ended with a bit-exact full-system simulation and a signed-off
-bitstream; Milestone C is the first live frame. Nothing here programs hardware:
+This runbook starts from a bit-exact full-system simulation and a signed-off
+bitstream and takes the board to its first live frame. Nothing here programs hardware:
 the card steps are yours to run, and every command below is read-only on the
 device except the three `cp`/`install` lines that replace artefacts.
 
@@ -710,7 +709,7 @@ cat /sys/devices/platform/ff200000.beamformer/{frames,irq_count,spurious_irq,fif
 | Signal | Where | Pass |
 | --- | --- | --- |
 | `FRAME_SEQ` | `0xFF200018` | completed-frame count: increments once per angle set, wraps at 65,536; the published frame is `FRAME_SEQ − 1` |
-| Frame rate | `ΔFRAME_SEQ / Δt` | measured A4 Path A ceiling **57.5 / 19.34 / 11.19 FPS** for `N_pw` 1/3/5 → 17.4 / 51.7 / 89.4 ms per compounded frame; the 63.6 / 21.2 / 12.7 FPS (15.73 ms/angle) figure is the raw DAS compute floor, not a target (ADR-0002 A6/A7). Host pacing is the locked 18.0 / 18.0 / 19.0 ms per angle = 55.56 / 18.52 / 10.53 FPS |
+| Frame rate | `ΔFRAME_SEQ / Δt` | measured A4 ceiling on the deployed datapath **57.5 / 19.34 / 11.19 FPS** for `N_pw` 1/3/5 → 17.4 / 51.7 / 89.4 ms per compounded frame; the 63.6 / 21.2 / 12.7 FPS (15.73 ms/angle) figure is the raw DAS compute floor, not a target (ADR-0002 A6/A7). Host pacing is the locked 18.0 / 18.0 / 19.0 ms per angle = 55.56 / 18.52 / 10.53 FPS |
 | `FRAME_COUNT` | `0xFF20005C` | equals sysfs `frames` equals `irq_count` (one IRQ per frame) |
 | `FRAME_PEAK_ENV` | `0xFF20009C` | **non-zero** and within a few percent of the previous frame; 18-bit |
 | `LOG_REF_PEAK` | `0xFF200098` | equals the *previous* frame's `FRAME_PEAK_ENV` once `auto_peak=1` is re-arming |
@@ -723,8 +722,8 @@ cat /sys/devices/platform/ff200000.beamformer/{frames,irq_count,spurious_irq,fif
 
 ### 5. Three contract findings to read the numbers with
 
-The audit in `docs/journal/2026-11-24.md` found three places where software and
-the signed-off fabric disagreed. ADR-0003 amendment 2026-11-24 settles all three;
+The contract audit recorded in `docs/BENCH_LOG.md` found three places where
+software and the signed-off fabric disagreed. ADR-0003 amendment 2026-11-24 settles all three;
 the runbook below is what the settled contract means in practice.
 
 1. **Frame 0 is a calibration frame.** `LOG_REF_PEAK` is 0 until the first
@@ -756,7 +755,7 @@ the runbook below is what the settled contract means in practice.
      sequence while the fabric runs: datagram frame `s` lands in bank `s & 1`;
    - keep the sender at or above the fabric's frame rate — one compounded frame
      per RF frame ingested, 17.4 / 51.7 / 89.4 ms at `N_pw` 1/3/5 (the measured
-     Path A ceiling; the 15.73 ms/angle DAS floor is not reachable with DDR3 compounding);
+     ceiling on the deployed datapath; the 15.73 ms/angle DAS floor is not reachable with DDR3 compounding);
    - that gives one whole frame of slack: bank 1 is filled by `s = 1` before the
      fabric starts frame 1, bank 0 by `s = 2` before frame 2, and so on. Frame 0
      reads a bank that is still being written and is the discarded calibration
@@ -770,7 +769,7 @@ the runbook below is what the settled contract means in practice.
 This is the release gate ADR-0004 §4 calls for. It passed on 2026-12-13 on the
 deployed A1–A5 set: 600 s per mode, 33,330 / 11,108 / 6,313 frames at
 55.556 / 18.519 / 10.526 FPS, 0 stale / 0 drops / 0 missed / `wrong_n_pw` 0 and
-`check_ref` 0 LSB on every mode (`docs/journal/2026-12-13.md`). Deploy the
+`check_ref` 0 LSB on every mode (`docs/BENCH_LOG.md`). Deploy the
 `core1.bin` + `us_daemon` + `us_beamformer.ko` set from §1 first, start the
 daemon from §3, then run it from the host:
 

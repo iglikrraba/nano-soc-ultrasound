@@ -126,7 +126,7 @@ class CarotidCycle:
     angle is fine, but compounding five angles at different depths blurs the
     wall and fills the lumen (live measurement: wall/lumen contrast 13.1 dB at
     N_pw 1 -> 4.0 dB at N_pw 5). Slicing each angle starting at its own
-    constant removes it and restores 10.9 dB (journal 2026-11-26).
+    constant removes it and restores 10.9 dB (docs/BENCH_LOG.md).
     """
 
     def __init__(self, path: Path, n_pw: int, cycle: int,
@@ -321,7 +321,7 @@ def parse_args(argv=None):
     ap.add_argument("--source", choices=("chirp", "carotid"), default="carotid")
     ap.add_argument("--n-pw", type=int, choices=(1, 3, 5), default=1)
     ap.add_argument("--angle-ms", type=float, default=None,
-                    help="per-angle pacing period (default: the locked Path A "
+                    help="per-angle pacing period (default: the locked production "
                          "slot, 18.0 / 18.0 / 19.0 ms for N_pw 1/3/5)")
     ap.add_argument("--frames", type=int, default=0,
                     help="frames to send (0 = one pass, or forever with --loop)")

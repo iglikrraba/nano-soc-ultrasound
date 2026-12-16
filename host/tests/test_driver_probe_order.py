@@ -3,7 +3,7 @@
 
 `us_bf_probe()` must map the CSR window before it touches any CSR register.
 The ADR-0004 revision read `US_CSR_FRAME_SEQ` while `bf->csr` was still NULL,
-which turned `modprobe` into a wedged task on the board (journal 2026-12-09).
+which turned `modprobe` into a wedged task on the board (docs/BENCH_LOG.md).
 The driver cannot be unit-tested on the host, so this is the cheap check that
 the ordering cannot regress unnoticed.
 """

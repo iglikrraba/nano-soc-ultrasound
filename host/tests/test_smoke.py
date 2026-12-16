@@ -1,4 +1,4 @@
-"""Prove the Phase 0 environment: numpy, scipy, h5py, matplotlib all import and work.
+"""Verify the host Python environment: numpy, scipy, h5py, matplotlib all import and work.
 
 These are deliberately small. They answer "did `uv sync` produce a usable environment
 on this host?" — not "is the beamformer correct?".
