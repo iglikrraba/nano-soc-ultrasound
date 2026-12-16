@@ -295,32 +295,36 @@ Option 1 changed the lane from five multipliers to four and the array from 80 to
 are now on the measured numbers (64 lane + 2 row + 2 steer + 8 Hilbert + 1
 envelope + 2 sequencer = 79 of 84); this file carries the same table.
 
-## Path A measured fit (2026-12-10, Quartus 25.1std Lite)
+## Measured fit (A1–A5, 2026-12-13, Quartus 25.1std Lite)
 
-`quartus_sh --flow compile quartus/nano_soc_us` with the deployed Path A
-bitstream: **fitter successful**, all `clk_100` requirements met.
+`quartus_sh --flow compile quartus/nano_soc_us` with the deployed A1–A5
+bitstream (CSR `VERSION 0x020100`): **fitter successful**, all `clk_100`
+requirements met.
 
 | Resource | Measured | Budget | % |
 | --- | --- | --- | --- |
-| ALMs | 11,897 | 15,880 | 75 % |
-| Registers (FF) | 21,806 | 60,376 | 36 % |
+| ALMs | 12,019 | 15,880 | 76 % |
+| Registers (FF) | 22,056 | 60,376 | 37 % |
 | M10K blocks | 177 | 270 | 66 % |
 | Block memory bits | 1,302,819 | 2,764,800 | 47 % |
 | DSP blocks | **79** | 84 | 94 % |
 | Pins | 104 | 314 | 33 % |
 
-Timing: `clk_100` (PLL divclk) WNS **+0.344 ns** / WHS **+0.255 ns** at
-85 °C, and WNS **+0.303 ns** / WHS **+0.221 ns** at 0 °C; Fmax **103.56 MHz**
-(85 °C) / 103.13 MHz (0 °C). The 85 °C critical path is the PLL output counter
-that clocks the 100 MHz datapath. `afi_clk_write_clk` remains comfortable
-(+1.730 ns setup, +0.143 ns hold). Source:
-`quartus/output_files/nano_soc_us.fit.summary` and `.sta.summary`.
+Timing: `clk_100` (PLL divclk) WNS **+0.356 ns** / WHS **+0.276 ns** at
+85 °C, and WNS **+0.636 ns** / WHS **+0.242 ns** at 0 °C; Fmax **103.69 MHz**
+(85 °C) / 106.79 MHz (0 °C), TNS/THS 0.000. The 85 °C critical path is the PLL
+output counter that clocks the 100 MHz datapath. `afi_clk_write_clk` remains
+comfortable (+1.727 ns setup, +0.162 ns hold). Source:
+`quartus/output_files/nano_soc_us.fit.summary` and `.sta.summary` (fitter
+successful 2026-12-13 11:32); the DSP-by-entity proof is
+`nano_soc_us.fit.rpt:8232-8332`. The pre-A1–A5 Path A build measured
+11,897 ALMs / 21,806 FFs / WNS +0.344 ns (85 °C).
 
 ## Not done here
 
 DSP has 5 blocks free; that is not enough for the registered `inv_z` copy the
 Option 1 note considered, so the lane product stays combinational into the
-aperture compare. ALMs (75 %) and DSP (94 %) are the tight resources for the
+aperture compare. ALMs (76 %) and DSP (94 %) are the tight resources for the
 next feature. Permanent cocotb testbenches for `das_lane`, `log2_lut` and
 `hilbert_fir` are still owed.
 

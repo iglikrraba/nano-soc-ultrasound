@@ -3,7 +3,7 @@
 Reference models, dataset reader, probe emulator and the bench tools. The fabric is
 the implementation of record; this package exists to *prove* the fabric before it
 existed, and to have a ground truth afterwards. One C file lives here too — the
-full-rate RF sender — because CPython cannot pace a 5-angle frame at 12.7 FPS.
+full-rate RF sender — because CPython cannot pace a 5-angle frame at 10.53 FPS.
 
 ## Environment
 
@@ -30,9 +30,9 @@ Never `pip install` into the system interpreter (PEP 668). `uv.lock` is committe
 | `probe.py` | MTU-1500 UDP probe emulator, frame pacer and reference receiver/reassembler |
 | `replay.py` | stream chirp or `tue-carotid` RF into the board's ingest, paced, with the matching control packet. `--align-t0` (default) re-references each carotid angle to the fabric's delay model; `--no-align-t0` reproduces the legacy byte stream |
 | `view.py` | live B-mode viewer (threaded reader, 1:1 mm, walls + ROI, Save PNG); `--no-gui` HUD |
-| `capture.py` | capture + gate: no `STALE_RF` while streaming, then either one stale frame (legacy driver) or no frame at all (ADR-0004 arm gate); CRC/drops, distinct chirp/carotid histograms, archived PNGs |
+| `capture.py` | capture + gate: no `STALE_RF` after the first fresh frame (any at all under the ADR-0004 arm gate), then either one stale frame (legacy driver) or only the already-armed in-flight frames (gate); CRC ok, `drops == 0` on every frame after the first, distinct chirp/carotid histograms, archived PNGs |
 | `check_ref.py` | live FPGA-vs-`ref_fixed` parity: max/mean LSB, PSNR, Pearson, diff PNG |
-| `arm_gate_signoff.py` | ADR-0004 live sign-off: gate active, no `STALE_RF`, no drops/CRC/missed, frame rate vs the derived 63.6/21.2/12.7, quiet after the sender stops, and `check_ref` parity at 0 LSB |
+| `arm_gate_signoff.py` | ADR-0004 live sign-off: gate active, no `STALE_RF`, no frame carrying `drops` after the first, no CRC errors or `frames_missed` delta, frame rate vs the locked paced 55.56/18.52/10.53, quiet after the sender stops, and `check_ref` parity at 0 LSB |
 | `rf_send.c` | full-rate UDP RF sender in C (`make -C host`); same `us::RfPktHdr` wire format as `probe.py`, so N_pw 3/5 are fabric-limited, not interpreter-limited |
 | `wall_tracker_check.py` | run the real `sw/core1/wall_tracker.c` over real carotid Q28.4 `ACC` |
 | `plot.py` | B-mode and envelope plots for review, `Agg` only *(next)* |
@@ -83,9 +83,13 @@ for byte: a 32-byte **network-order** header (`'USRF'`, version, flags, `frame_s
 translation unit against the real header and compares `sizeof`, every `offsetof` and
 every constant, then builds `udp_ingest` and streams real quantised frames into it.
 
-* `FramePacer` schedules **angle slots** at 15.73 ms — 25.17 M sample-channels / 1.6 G/s
-  — so a frame is `N_pw` slots and 63.6 / 21.2 / 12.7 FPS at `N_pw` = 1 / 3 / 5 is
-  derived, not assumed. Deadlines are absolute on `time.perf_counter_ns()`
+* `FramePacer` schedules **angle slots** at 15.73 ms by default — 25.17 M
+  sample-channels / 1.6 G/s, the raw DAS compute floor, i.e. 63.6 / 21.2 / 12.7 FPS.
+  Every live tool overrides that with `probe.silicon_angle_period_ns`: the locked
+  **18.0 / 18.0 / 19.0 ms** per-angle slot = 55.56 / 18.52 / 10.53 FPS at
+  `N_pw` = 1 / 3 / 5, which is what the deployed bitstream sustains with DDR3
+  compounding (free-running 57.5 / 19.34 / 11.19). Deadlines are absolute on
+  `time.perf_counter_ns()`
   (`t0 + slot·period`); the last 200 µs of each wait is a spin, the rest `time.sleep`.
 * `ProbeReceiver` reassembles by **coverage**: merged byte spans must reach
   `n_ax·n_el·2`, and a gap is reported as a byte range. A sequence counter cannot be

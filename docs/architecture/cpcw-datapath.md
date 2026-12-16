@@ -533,26 +533,27 @@ The earlier "15 angles / 30 FPS does not fit" alarm is withdrawn: it assumed a f
 15-angle CPWC, which is not the baseline. `N_pw` is a CSR field in {1, 3, 5}, and at 5
 angles the A4 still has 12.7 FPS and 5 spare DSP blocks.
 
-### Measured fit (Path A, Quartus 25.1std, `5CSEMA4U23C6`)
+### Measured fit (A1–A5, Quartus 25.1std, `5CSEMA4U23C6`)
 
 | Resource | Measured | Budget | % |
 | --- | --- | --- | --- |
-| ALMs | 11,897 | 15,880 | 75 % |
-| Registers (FF) | 21,806 | 60,376 | 36 % |
+| ALMs | 12,019 | 15,880 | 76 % |
+| Registers (FF) | 22,056 | 60,376 | 37 % |
 | M10K blocks | 177 | 270 | 66 % |
 | Block memory bits | 1,302,819 | 2,764,800 | 47 % |
 | DSP blocks | **79** | 84 | 94 % |
-| `clk_100` WNS / WHS | **+0.344 / +0.255 ns** (85 °C) | ≥ 0 | — |
-| `clk_100` WNS / WHS | **+0.303 / +0.221 ns** (0 °C) | ≥ 0 | — |
-| Fmax | **103.56 MHz** (85 °C), 103.13 MHz (0 °C) | 100 MHz | 1.04× |
+| `clk_100` WNS / WHS | **+0.356 / +0.276 ns** (85 °C) | ≥ 0 | — |
+| `clk_100` WNS / WHS | **+0.636 / +0.242 ns** (0 °C) | ≥ 0 | — |
+| Fmax | **103.69 MHz** (85 °C), 106.79 MHz (0 °C) | 100 MHz | 1.04× |
 
-The critical path is 9.66 ns: the PLL output counter feeding the 100 MHz
-datapath. ALMs (75 %) and DSP (94 %) are the tight resources; the five spare
+The critical path is the PLL output counter feeding the 100 MHz
+datapath. ALMs (76 %) and DSP (94 %) are the tight resources; the five spare
 DSP blocks are not enough for a registered `inv_z` copy, which is why the
 lane's `u·inv_z` product still feeds the aperture compare combinationally.
 Fit numbers are from `quartus/output_files/nano_soc_us.fit.summary` and
-`.sta.summary` (fitter successful 2026-12-10 18:30); the DSP-by-entity proof
-is `nano_soc_us.fit.rpt:8075-8174`.
+`.sta.summary` (fitter successful 2026-12-13 11:32); the DSP-by-entity proof
+is `nano_soc_us.fit.rpt:8232-8332`. The pre-A1–A5 Path A build measured
+11,897 ALMs / 21,806 FFs / WNS +0.344 ns (85 °C) / Fmax 103.56 MHz.
 
 ## F2S traffic
 

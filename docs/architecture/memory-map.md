@@ -43,7 +43,7 @@ fabric/A9 coherency (ADR-0002 #2), so no pool is cacheable.
 | `0x584000` | `0x3F584000` | 1 KiB | Core 1 L2 table for the top 1 MiB |
 | `0x585000` | `0x3F585000` | 4 KiB | `struct core1_shared` telemetry |
 | `0x586000` | `0x3F586000` | 786,432 B (`0xC0000`) | `ACC1` — second accumulator bank |
-| `0x646000`–`0x7FFFFF` | | 1.78 MiB | unused, still reserved |
+| `0x646000`–`0x7FFFFF` | | 1.73 MiB (`0x1BA000`) | unused, still reserved |
 
 `US_POOL_USED` is `0x646000`; the rest of the 8 MiB stay reserved so the region
 can be described with one power-of-two node.

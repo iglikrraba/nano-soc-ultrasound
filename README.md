@@ -41,13 +41,14 @@ docs/     architecture, ADRs, board notes, datasheet corpus, journal
 
 ## Status
 
-**Milestone C — deployment and live sign-off.** The datapath is built, fitted on the
-`5CSEMA4U23C6` (11,897 ALM / 21,806 FF / 177 M10K / 79-84 DSP, Path A `clk_100`
-WNS +0.344 ns), and
-bit-exact against `host/ref_fixed.py` on live silicon at `N_pw` 1/3/5. The HPS/AMP
-stack boots and streams. The remaining work is deploying the current `core1.bin` and
-signing off the ADR-0004 arm gate on the board. `docs/PROJECT_STATE.md` is the
-authority for what builds and what is next.
+**Milestone C — A1–A5 signed off in silicon.** The datapath is built, fitted on the
+`5CSEMA4U23C6` (12,019 ALM / 22,056 FF / 177/270 M10K / 79-84 DSP, `clk_100`
+WNS +0.356 ns (85 °C) / +0.636 ns (0 °C)), and bit-exact against `host/ref_fixed.py`
+on live silicon at `N_pw` 1/3/5: 0 LSB over 50,751 sign-off frames with the ADR-0004
+arm gate on. The HPS/AMP stack boots and streams, with one Core 1 release per cold
+boot (`core1.bin` crc32 `0x2d817b93`). Next is the full 256 × 768 `CPCW_TOP_SLOW=1`
+GHDL parity gate. `docs/PROJECT_STATE.md` is the authority for what builds and what
+is next.
 
 ## Environment
 

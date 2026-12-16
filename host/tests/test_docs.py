@@ -91,25 +91,65 @@ def test_agents_dsp_invariant_has_the_measured_breakdown() -> None:
     assert re.search(r"nano_soc_us\.fit\.rpt:\d+-\d+", section), (
         "AGENTS.md must cite the fit report lines that hold the DSP proof"
     )
-    assert "11,897 ALMs" in section and "103.56 MHz" in section
+    assert "12,019 ALMs" in section and "103.69 MHz" in section
 
 
-def test_datapath_and_quartus_readme_carry_the_path_a_fit() -> None:
+def test_datapath_and_quartus_readme_carry_the_current_fit() -> None:
+    """The cited fit.summary/.sta.summary hold the merged A1-A5 build, so the
+    tables must quote 12,019 ALM / Fmax 103.69 MHz, not the pre-merge Path A
+    numbers (11,897 ALM / 103.56 MHz)."""
     datapath = _read(REPO / "docs" / "architecture" / "cpcw-datapath.md")
     assert "79 of 84" in datapath
-    assert "11,897" in datapath and "103.56 MHz" in datapath
-    assert "+0.344" in datapath
+    assert "12,019" in datapath and "103.69 MHz" in datapath
+    assert "+0.356" in datapath
+    assert "fit.rpt:8232-8332" in datapath
 
     quartus = _read(REPO / "quartus" / "README.md")
     assert "79 of 84" in quartus
-    assert "11,897" in quartus and "103.56 MHz" in quartus
+    assert "12,019" in quartus and "103.69 MHz" in quartus
+    assert "+0.356" in quartus
 
 
 def test_readme_status_uses_the_current_fit_numbers() -> None:
     status = _section(_read(README), "Status")
-    assert "11,897" in status and "79-84 DSP" in status
-    assert "WNS +0.344 ns" in status
+    assert "12,019" in status and "79-84 DSP" in status
+    assert "WNS +0.356 ns" in status
     assert "11,926" not in status
+
+
+def test_readme_status_does_not_reopen_a_signed_off_gate() -> None:
+    """A1-A5 and the ADR-0004 arm gate were signed off live on 2026-12-13, so
+    'remaining work: deploy core1.bin / sign off the arm gate' is a lie."""
+    status = _section(_read(README), "Status").lower()
+    assert "remaining work" not in status
+    assert "a1–a5 signed off in silicon" in status
+    assert "0x2d817b93" in status
+
+
+def test_boot_readme_core1_crc_is_the_deployed_image() -> None:
+    boot = _read(REPO / "boot" / "README.md")
+    assert "0x2d817b93" in boot
+    assert "0x7e617996" not in boot, (
+        "boot/README.md still names the pre-A1-A5 Core 1 image crc; the "
+        "deployed/signed-off image is 0x2d817b93")
+    assert "1f978504" in boot, "c1_peek fingerprint must follow core1.bin"
+    assert "arm_gate_signoff_audit.json" in boot, (
+        "the sign-off writes host/out/arm_gate_signoff_audit.json")
+    assert "2,001,200" in boot and "85e3e97f" in boot, (
+        "the A1-A5 .rbf is 2,001,200 B, sha256 85e3e97f…")
+
+
+def test_boot_readme_does_not_call_the_arm_gate_signoff_open() -> None:
+    boot = _read(REPO / "boot" / "README.md")
+    assert "release gate that is still open" not in boot
+
+
+def test_host_readme_paces_at_the_locked_slot() -> None:
+    text = _read(REPO / "host" / "README.md")
+    assert "55.56 / 18.52 / 10.53" in text, (
+        "host/README.md must state the locked 18/18/19 ms angle slot")
+    assert "63.6/21.2/12.7" not in text, (
+        "the sign-off no longer scores against the DAS compute floor")
 
 
 def test_adr_0004_records_the_default_arm_gate() -> None:

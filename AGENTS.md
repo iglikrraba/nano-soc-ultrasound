@@ -94,11 +94,12 @@ Interfaces are frozen. Changing any of these is an ADR first (see ADR-0002).
    `Mult1~mac`) + `2` steer (`tx_steer|Mult0~8` ×2) + `8` Hilbert
    (`hilbert_fir` ×8) + `1` envelope + `2` `cpcw_sequencer|Mult0~mac`/
    `Mult1~8` = **79 of 84 DSP blocks** (the fit report, not the block
-   arithmetic, is the sign-off number). `log2_lut` is 0 DSP. Full Path A fit
-   (Quartus 25.1std, `5CSEMA4U23C6`): **11,897 ALMs (75 %), 21,806 FFs (36 %),
-   177 M10Ks, 79/84 DSP**, `clk_100` (PLL divclk) **WNS +0.344 ns (85 °C) /
-   +0.303 ns (0 °C), WHS +0.255 ns (85 °C) / +0.221 ns (0 °C), Fmax
-   103.56 MHz** (103.13 MHz at 0 °C). Each
+   arithmetic, is the sign-off number). `log2_lut` is 0 DSP. Full A1–A5 fit
+   (Quartus 25.1std, `5CSEMA4U23C6`): **12,019 ALMs (76 %), 22,056 FFs (37 %),
+   177/270 M10Ks, 79/84 DSP**, `clk_100` (PLL divclk) **WNS +0.356 ns (85 °C) /
+   +0.636 ns (0 °C), WHS +0.276 ns (85 °C) / +0.242 ns (0 °C), Fmax
+   103.69 MHz** (106.79 MHz at 0 °C). The pre-A1–A5 Path A build measured
+   11,897 ALMs / WNS +0.344 ns / Fmax 103.56 MHz. Each
    lane has a **17-stage pipelined `sqrt`** with `LATENCY = ROOT_BITS + 1 = 18`
    clocks (`LAG = 17`), one result per clock, no stalls. `tx_steer` is 4 clocks
    deep, so the Phase-1 pixel sequencer must launch `xp/z` **4 clocks before**

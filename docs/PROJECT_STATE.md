@@ -2,7 +2,7 @@
 
 > Injected into every session; keep under ~40 lines. Details belong in ADRs.
 
-**Updated:** 2026-12-13 (A1–A5 signed off in silicon; `CPCW_TOP_SLOW=1` queued for tonight)
+**Updated:** 2026-12-16 (A1–A5 signed off in silicon; sign-off guards closed)
 
 ## Verified working
 
@@ -28,13 +28,15 @@
   reset; STOP drains, START waits for IDLE; boot releases CPU1 **once**
   (ADR-0005 A1), `c1_peek --release` is manual recovery only. Track 1 (soft/doc
   only): ingest idle timer, WAIT_FRAME locked, atomic control SET, `view --csv`.
-- Offline: `check_offline.sh` green — pytest 249, `us_arm_decision` 25,
-  `us_daemon` 2286, `wall_tracker` 679, `core1_tick` 30, 5 fast sims. Golden
-  rootfs `debian-trixie-armhf.tar` sha256 `6b31da42…` (202,739,200 B).
+- Offline: `check_offline.sh` green — pytest 265, `us_arm_decision` 25,
+  `us_daemon` 2304, `wall_tracker` 679, `core1_tick` 30, 5 fast sims. Golden
+  rootfs `debian-trixie-armhf.tar` sha256 `22417de4…` (202,739,200 B).
+- Sign-off guards: `capture`/`arm_gate_signoff`/`check_live` now fail on any
+  mid-stream `STALE_RF`/`drops` frame; `view` HUD tags them, lumen gaps them;
+  `us_daemon` seeds `n_pw_`/`debug_x2_`/`gain_shift_` from `GET_INFO`.
 
 ## Next
 
-- `CPCW_TOP_SLOW=1` 256 × 768 A1–A5 parity: **queued for tonight**.
-- `install_on_board.sh` had drifted nine days stale (it cleared
-  `/run/us-core1.loaded`, a second CPU1 release); regenerated from
-  `boot/mk_rootfs.sh`, sha `de5f5c22`, and now shipped in the tarball.
+- `CPCW_TOP_SLOW=1` 256 × 768 A1–A5 parity: **launched 2026-12-16**
+  (`/tmp/opencode/final_parity/cpcw_top_final.log`, ~13 h).
+- Board unreachable this pass: host + daemon changes are offline-verified only.

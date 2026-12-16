@@ -46,7 +46,7 @@ The BSP is regenerated from `quartus/hps_isw_handoff/hps_subsys_hps_0/` on every
 run with `cv_bsp_generator.py`, then `cmp`-verified against what the build
 consumes.
 
-## Artifacts (Path A rebuild 2026-12-10; SPL/U-Boot from 2026-11-23)
+## Artifacts (A1–A5 rebuild 2026-12-13; SPL/U-Boot from 2026-11-23)
 
 | File | Size (B) | Source | Notes |
 | --- | --- | --- | --- |
@@ -54,20 +54,22 @@ consumes.
 | `zImage` | 6,576,848 | linux-socfpga 6.12.43 | release `6.12.43-g611cc4c36039` |
 | `socfpga_cyclone5_de0_nano_soc.dtb` | 26,496 | same tree, built with `-@` | needs `__symbols__` for `fdt apply` |
 | `us_beamformer.dtbo` | 1,603 | `sw/hps/driver/us_beamformer.dts` | overlay, compiled `-@` |
-| `nano_soc_us.rbf` | 1,991,004 | `quartus_cpf -c … bitstream_compression=on` | compressed Path A fit (ADR-0002 A7); FAT **p2** |
+| `nano_soc_us.rbf` | 2,001,200 | `quartus_cpf -c … bitstream_compression=on` | compressed A1–A5 fit, sha256 `85e3e97f…` (ADR-0003 amendment 2026-12-12); FAT **p2** |
 | `nano_soc_us_uncompressed.rbf` | 4,244,820 | `quartus_cpf -c` | for comparison/fallback |
-| `core1.bin` | 24,596 | `sw/core1` (wall/lumen tracker) | crc32 `0x7e617996`; loaded by Linux (`core1_loader`), not by U-Boot |
+| `core1.bin` | 24,596 | `sw/core1` (wall/lumen tracker) | crc32 `0x2d817b93`, sha256 `cf917cca…`; loaded by Linux (`core1_loader`), not by U-Boot |
 | `core1_stub.bin` | 68 | `sw/core1` | linked at `0xFFFFFE00`, placed by U-Boot; FAT **p2** |
-| `us_beamformer.ko` | 275,564 | `sw/hps/driver` | vermagic `6.12.43-g611cc4c36039 SMP preempt mod_unload ARMv7 p2v8` |
-| `us_daemon` | 1,839,232 | `sw/hps/app` (`build_boot_stack.sh daemon`) | static armhf; display/control daemon |
+| `us_beamformer.ko` | 287,788 | `sw/hps/driver` | vermagic `6.12.43-g611cc4c36039 SMP preempt mod_unload ARMv7 p2v8` |
+| `us_daemon` | 1,884,960 | `sw/hps/app` (`build_boot_stack.sh daemon`) | static armhf, sha256 `e9987221…`; display/control daemon |
 | `c1_peek` | 488,764 | `build_boot_stack.sh c1_peek` (part of `all`) | static armhf, CRC-baked against this `core1.bin`/`core1_stub.bin`; Core 1 post-mortem; `--release` is manual hung-core recovery (ADR-0005 A1) |
-| `boot.scr` | 6,313 | `boot.cmd` via `mkimage` | 6,249 B header + 6,241 B data; U-Boot loads it from FAT **p2** |
+| `boot.scr` | 6,313 | `boot.cmd` via `mkimage` | sha256 `2887e3c0…`; 64 B U-Boot header + 6,249 B data (6,241 B script); U-Boot loads it from FAT **p2** |
 
-> The rootfs tarball was rebuilt on 2026-12-10 in the documented
+> The rootfs tarball was rebuilt on 2026-12-16 in the documented
 > `debian:trixie` container from a freshly staged tree: it carries the fixed
 > `us-beamformer.service` (one Core 1 release, no `c1_peek --release`), the
-> `0x7e617996` Core 1 image, `c1_peek` `90dd65c7…`, the current driver and
-> `us_daemon`. SHA-256 `9a1794fa03031ce1a4a48c893504c14798977ac76c1d737d7d2172f584b5ee27`.
+> `0x2d817b93` Core 1 image, `c1_peek` `1f978504…`, the current driver and
+> `us_daemon` (`e9987221…`: it seeds `n_pw_`/`debug_x2_`/`gain_shift_` from
+> `GET_INFO` at start). SHA-256
+> `22417de4f0d128d0d0e595524865a10c5368bbd7a2bc98f2a15a7a90b2e3a756`.
 > `boot.scr` and the `.rbf` are **p2 (FAT)** artifacts, so they are not inside
 > the p3 rootfs tar; stage them on the FAT partition. `mk_rootfs.sh` accepts
 > both the merged-/usr trixie (`usr/sbin/init`) and the older `sbin/init`
@@ -77,7 +79,7 @@ consumes.
 
 | File | Size (B) | Notes |
 | --- | --- | --- |
-| `debian-trixie-armhf.tar` | 201,356,800 | minimal Debian trixie armhf rootfs, sha256 `8db885cc…`; built 2026-11-25 in the container |
+| `debian-trixie-armhf.tar` | 202,739,200 | minimal Debian trixie armhf rootfs, sha256 `22417de4…`; built 2026-12-16 in the container |
 | `debian-trixie-armhf.tar.manifest` | 1,094 | package list, IP, sha256 of the tarball |
 
 and these cross-built bring-up binaries inside it (all `-static`, so the tar
@@ -85,11 +87,11 @@ outlives a suite change):
 
 | Path in rootfs | Size (B) |
 | --- | --- |
-| `/usr/local/bin/udp_ingest` | 1,004,500 |
+| `/usr/local/bin/udp_ingest` | 1,005,960 |
 | `/usr/local/bin/cpwc_neon.arm` | 641,472 |
 | `/usr/local/bin/core1_loader` | 538,504 |
 | `/usr/local/bin/setup_rt_ingest.sh` | 1,724 |
-| `/usr/local/bin/us_daemon` | 1,572,156 |
+| `/usr/local/bin/us_daemon` | 1,884,960 |
 | `/root/c1_peek`, `/usr/local/bin/c1_peek` | `build_boot_stack.sh c1_peek` (fingerprinted to the deployed image) |
 
 ## SD card layout
@@ -484,7 +486,7 @@ cat /sys/devices/platform/ff200000.beamformer/frames
 #    ACTIVE and the tick dead. Core 1 starts FreeRTOS in 64 KiB at
 #    0xFFFF0000 (AGENTS.md #9).
 core1_loader /boot/core1.bin
-/root/c1_peek            # post-mortem only: crc32 0x7e617996, ALIVE, USTK v2
+/root/c1_peek            # post-mortem only: crc32 0x2d817b93, ALIVE, USTK v2
 
 # 6. The NEON kernel on the A9: same checksum as x86-64.
 cpwc_neon.arm --selftest          # 10 cases, checksum 48df73abf7c806f0
@@ -661,7 +663,9 @@ verification. Each one owns the single TCP display client while it runs, so run
 them one at a time.
 
 ```sh
-# Replay a source into the ingest, paced at the real 17.2 ms/angle. This also
+# Replay a source into the ingest, paced at the locked 18.0 / 18.0 / 19.0 ms per
+# angle for N_pw 1/3/5 (probe.silicon_angle_period_ns), not the 15.73 ms DAS
+# compute floor. This also
 # sends the control packet (N_pw, the steered angle table, ROI) unless
 # --no-control is given, so the fabric gets the same angles the samples carry.
 uv run python -m host.replay --source chirp   --n-pw 1 --frames 240
@@ -672,8 +676,10 @@ uv run python -m host.replay --source carotid --n-pw 5 --loop
 uv run python -m host.view --host 192.168.10.2 --n-pw 3 --show-roi
 uv run python -m host.view --host 192.168.10.2 --no-gui --n-pw 0   # follow the stream
 
-# Capture + gate: STALE_RF must be 0 while RF streams and flip to 1 when it
-# stops; 0 CRC errors, 0 drops; distinct chirp vs carotid histograms; PNGs.
+# Capture + gate: STALE_RF must be 0 while RF streams (under the arm gate it is
+# a breach anywhere); after the sender stops, at most the --allow-post-stop 3
+# already-armed frames may drain, all fresh. 0 CRC errors, 0 drops on every
+# frame; distinct chirp vs carotid histograms; PNGs.
 uv run python -m host.capture --suite --outdir host/out
 
 # Hardware-vs-model parity: streams one fixed RF frame >= 6 times (so
@@ -713,7 +719,7 @@ cat /sys/devices/platform/ff200000.beamformer/{frames,irq_count,spurious_irq,fif
 | Core 1 | `0x3F585000` | magic `0x55534246`, `halt_reason 0`, `frames_done` tracks `irq_count` |
 | `us_daemon` | stdout | `N frames, N × 196,704 B, telemetry valid > 0, 0 ingest drops, ≥1 calibration discarded` |
 | Ingest | `udp_ingest` stats | `bad 0`, `seq_gaps 0`; `angles_complete` = `N_pw` per frame. One `bad` per oversize datagram is a `payload_len` mismatch, not a loss |
-| Arm gate | control ACK + frame flags | `ARM_GATE` set on the ACK and every frame, `STALE_RF` clear while streaming, and no frame after the sender stops |
+| Arm gate | control ACK + frame flags | `ARM_GATE` set on the ACK and every frame, `STALE_RF` clear while streaming, and at most `--allow-post-stop` (3) already-armed frames after the sender stops |
 
 ### 5. Three contract findings to read the numbers with
 
@@ -761,8 +767,11 @@ the runbook below is what the settled contract means in practice.
 
 ### 6. Arm-gate sign-off (ADR-0004)
 
-This is the release gate that is still open in `docs/PROJECT_STATE.md`. Deploy
-the `core1.bin` + `us_daemon` + `us_beamformer.ko` set from §1 first, start the
+This is the release gate ADR-0004 §4 calls for. It passed on 2026-12-13 on the
+deployed A1–A5 set: 600 s per mode, 33,330 / 11,108 / 6,313 frames at
+55.556 / 18.519 / 10.526 FPS, 0 stale / 0 drops / 0 missed / `wrong_n_pw` 0 and
+`check_ref` 0 LSB on every mode (`docs/journal/2026-12-13.md`). Deploy the
+`core1.bin` + `us_daemon` + `us_beamformer.ko` set from §1 first, start the
 daemon from §3, then run it from the host:
 
 ```sh
@@ -774,8 +783,10 @@ It runs the ADR's 10-minute window per `N_pw` and fails on the first:
 
 - control ACK without `ARM_GATE` (the daemon did not enable the gate);
 - `STALE_RF` while the sender is streaming, or a frame lacking `ARM_GATE`;
-- payload CRC error, `drops` or `frames_missed` moving;
-- a frame after the sender stops (gated must export nothing);
+- payload CRC error, a frame carrying `drops` after the first, or `frames_missed`
+  moving (the first frame may still carry the previous partial frame's count);
+- more than `--allow-post-stop` frames after the sender stops (gated: only the
+  already-armed in-flight frames may drain, and none may be `STALE_RF`);
 - FPS below 90 % of the locked paced target 55.56 / 18.52 / 10.53 (the
   free-running measurement is 57.5 / 19.34 / 11.19);
 - `check_ref` parity not 0 LSB against `host/ref_fixed.py`.
@@ -787,14 +798,14 @@ frame-atomic for the same reason.
 
 Use `--seconds 30 --modes 1` for a quick smoke, `--no-check-ref` to skip the
 parity half, and `--allow-post-stop 3` (the default) for the already-armed
-in-flight frames. The JSON is `host/out/arm_gate_signoff.json`. When all three modes
+in-flight frames. The JSON is `host/out/arm_gate_signoff_audit.json`. When all three modes
 pass, the module default is already `arm_gate=1`; confirm once more from a cold boot.
 
 ## Verification performed on the built artifacts
 
 ```sh
 file u-boot-with-spl.sfp zImage *.dtb *.dtbo *.rbf us_beamformer.ko boot.scr
-mkimage -l boot.scr                       # CPWC boot, ARM Linux Script, 4,741 B
+mkimage -l boot.scr                       # CPWC boot, ARM Linux Script, 6,241 B
 fdtoverlay -i <dtb> -o /tmp/merged.dtb us_beamformer.dtbo
 fdtget /tmp/merged.dtb /cpus/cpu@1 status                # disabled
 fdtget /tmp/merged.dtb /soc/sram@ffff0000 status         # disabled
