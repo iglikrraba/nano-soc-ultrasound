@@ -1,18 +1,23 @@
 # Datasheet corpus
 
-The extracted Cyclone V HPS TRM and DE0-Nano-SoC manual chapters live in the
-companion repository
-[nano-soc-ultrasound-datasheets](https://github.com/iglikrraba/nano-soc-ultrasound-datasheets)
-(path layout inside it: `docs/datasheets/cyclone-v-trm/` and
-`docs/datasheets/de0-nano-soc-manual/`, including `registers.tsv` and
-`address-map.tsv`).
+The extracted Cyclone V HPS TRM and DE0-Nano-SoC manual chapters are
+**generated locally and not published to GitHub** — the vendor PDFs are not
+redistributed, and 12 MB of extracted text would drown the engineering
+content of this repository. What is kept here is the generator and the
+citation convention:
 
-Kept in this repository:
+- `extract.py` — converts the vendor PDFs (in the gitignored `data/pdfs/`)
+  into greppable Markdown chapters under `docs/datasheets/cyclone-v-trm/`
+  and `docs/datasheets/de0-nano-soc-manual/`, plus `registers.tsv` and
+  `address-map.tsv` indexes
+- citations everywhere in this repository use printed page numbers in the
+  form `cyclone-v-trm/<chapter>.md p.<printed page>`
 
-- `extract.py` — regenerates the corpus from the vendor PDFs (which stay in
-  the gitignored `data/pdfs/` folder; they are never committed)
-- the citation convention: chapter file + printed page number, e.g.
-  `cyclone-v-trm/09-cortex-a9-microprocessor-unit-subsystem.md p.10-72`
+To regenerate the corpus on your own checkout:
 
-Run the extractor locally when you need the corpus; do not commit the
-generated chapters here.
+```sh
+mkdir -p data/pdfs   # place the vendor PDFs there (cv_5v4.pdf, DE0-Nano-SoC manual)
+python3 docs/datasheets/extract.py
+```
+
+The generated chapters are local working material; they are not committed.

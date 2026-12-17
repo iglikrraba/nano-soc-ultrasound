@@ -13,7 +13,7 @@
  * transactions, not stale cache lines. That is the same mapping us_daemon uses
  * for the shared block (us_daemon.cpp, SharedTelemetry::open()).
  *
- * Windows probed (all cited in https://github.com/iglikrraba/nano-soc-ultrasound-datasheets/blob/main/docs/datasheets/cyclone-v-trm/):
+ * Windows probed (all cited in docs/datasheets/cyclone-v-trm/):
  *   0x00000000  DDR3 boot region          boot.cmd's 8-byte CPU1 trampoline
  *   0x3F000000  reserved pool (no-map)    Core 1 L1/L2 MMU tables
  *   0x3F585000  struct core1_shared       'USBF' + tracker telemetry 'USTK'

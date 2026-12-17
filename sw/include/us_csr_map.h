@@ -51,7 +51,7 @@
  *     burst (AxLEN != 0) is answered SLVERR and commits nothing.
  *
  * Every address below is cited from the Cyclone V TRM corpus in
- * https://github.com/iglikrraba/nano-soc-ultrasound-datasheets/blob/main/docs/datasheets/cyclone-v-trm/ (printed page numbers, see the citations at
+ * docs/datasheets/cyclone-v-trm/ (printed page numbers, see the citations at
  * each #define). The DE0-Nano-SoC's own MAC is EMAC1 at 0xFF702000, not EMAC0.
  */
 #ifndef US_CSR_MAP_H

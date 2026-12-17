@@ -6,9 +6,8 @@ address space and DDR3 carve-out, and the DE0-Nano-SoC board notes, in one
 document. Locked by [ADR-0002](adr/0002-cpcw-and-amp-architecture.md) and
 [ADR-0003](adr/0003-csr-map-and-wire-format.md); changing a Q format, width,
 address or clock needs a superseding ADR. Register and peripheral claims
-cite the Cyclone V TRM corpus in the companion
-[nano-soc-ultrasound-datasheets](https://github.com/iglikrraba/nano-soc-ultrasound-datasheets)
-repository by printed page.
+cite the Cyclone V TRM corpus by printed page
+(see `docs/datasheets/README.md` for the local generation workflow).
 
 ## CPWC datapath
 
@@ -795,7 +794,7 @@ Four datapath details are load-bearing for exact pixel parity:
 Physical addresses as the Cortex-A9 MPU sees them. Locked by
 [ADR-0003](adr/0003-csr-map-and-wire-format.md); the numeric definitions live
 in `sw/include/us_csr_map.h` and every row cites the TRM corpus under
-`https://github.com/iglikrraba/nano-soc-ultrasound-datasheets/blob/main/docs/datasheets/cyclone-v-trm/` by printed page.
+`docs/datasheets/cyclone-v-trm/` by printed page.
 
 ### HPS address space
 

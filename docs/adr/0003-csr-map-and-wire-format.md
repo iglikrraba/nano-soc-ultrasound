@@ -35,7 +35,7 @@ status register, GIC 72/73, the Q26.6 → Q28.4 radix, 0.235 dB/LSB — but "pin
 elsewhere" is not "ratified here". This ADR ratifies the concrete numbers so the
 RTL, the driver and the probe emulator can be written against one document.
 
-Addresses are cited from the TRM corpus under `https://github.com/iglikrraba/nano-soc-ultrasound-datasheets/blob/main/docs/datasheets/cyclone-v-trm/`
+Addresses are cited from the TRM corpus under `docs/datasheets/cyclone-v-trm/`
 (printed page numbers, as the corpus requires). The corpus is complete in this
 worktree, so the previous `ADDR_TO_VERIFY` markers are now resolved rather than
 deferred.

@@ -49,7 +49,7 @@ No `uv`, no `pytest`, no GHDL and no Quartus are involved in any of these.
 
 ## Address map
 
-Every address is cited from the TRM corpus (`https://github.com/iglikrraba/nano-soc-ultrasound-datasheets/blob/main/docs/datasheets/cyclone-v-trm/`,
+Every address is cited from the TRM corpus (`docs/datasheets/cyclone-v-trm/`,
 printed page numbers) or from the board manual; the map itself is ratified by
 [ADR-0003](../docs/adr/0003-csr-map-and-wire-format.md).
 

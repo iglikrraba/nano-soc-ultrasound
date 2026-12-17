@@ -193,7 +193,7 @@ card layout and bring-up runbook are in `boot/README.md`.
 - [docs/BENCH_LOG.md](docs/BENCH_LOG.md) — measured silicon results and sign-off records
 - [docs/CHANGELOG.md](docs/CHANGELOG.md) — engineering history
 - [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) — DE0-Nano-SoC pinout and peripheral notes
-- [docs/datasheets/README.md](docs/datasheets/README.md) — greppable Cyclone V TRM and board manual corpus
+- [docs/datasheets/README.md](docs/datasheets/README.md) — datasheet citation guide and corpus extractor
 - [boot/README.md](boot/README.md), [host/README.md](host/README.md), [quartus/README.md](quartus/README.md), [sw/README.md](sw/README.md) — subsystem notes
 
 ## License
