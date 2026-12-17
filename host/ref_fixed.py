@@ -7,7 +7,7 @@ arithmetic right shift. Floats appear only where a value is baked into a constan
 (the grid→Q6 mapping, the apodisation/Hilbert/log₂ tables, the angle cosines), which
 is design time, and those constants are then rounded to integers once.
 
-Pipeline (``docs/architecture/cpcw-datapath.md``, stages 3–10)
+Pipeline (``docs/ARCHITECTURE.md``, stages 3–10)
 --------------------------------------------------------------
 
 ===========  ========  ======================  ==================================
@@ -479,7 +479,7 @@ def envelope_u8(i_q4, q_q4, w_in: int = ENV_IN_BITS,
     ``gain_shift`` models the hardware's programmed value: too small a shift
     saturates instead of wrapping, which is the difference between a clipped image
     and a corrupted one. The datapath requires **GAIN_SHIFT >= 5** for the clinical
-    range; the pathological full-scale bound is derived in ``cpcw-datapath.md``.
+    range; the pathological full-scale bound is derived in ``docs/ARCHITECTURE.md``.
     """
     i_q4 = _as_int("i_q4", i_q4)
     q_q4 = _as_int("q_q4", q_q4)
@@ -851,7 +851,7 @@ def beamform_fixed(ds, grid, angles=None, cfg: FixedConfig | None = None,
         if dz > lam4:
             raise ValueError(
                 f"dz = {dz * 1e6:.2f} µm exceeds λ/4 = {lam4 * 1e6:.2f} µm; the "
-                f"final-angle Hilbert aliases the carrier (see cpcw-datapath.md)"
+                f"final-angle Hilbert aliases the carrier (see docs/ARCHITECTURE.md)"
             )
     t0 = time.perf_counter()
     geo = geometry if geometry is not None else prepare_geometry(ds, grid, cfg)

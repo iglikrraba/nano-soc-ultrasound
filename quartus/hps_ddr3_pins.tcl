@@ -19,7 +19,7 @@
 # bank-6 pins owned by the HPS hard memory controller; the fitter places them
 # from the HPS pin map, and the fit report lists them as "HPS_LOCATION"
 # assignments. Adding manual locations here would be a second, conflicting
-# source of truth (docs/board/README.md, "Pin and IO notes").
+# source of truth (docs/ARCHITECTURE.md, "Pin and IO notes").
 #
 # Regenerate the table with:
 #   quartus_sta -t quartus/qsys/hps_ddr3_pins_gen.tcl nano_soc_us

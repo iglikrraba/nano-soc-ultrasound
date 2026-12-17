@@ -255,7 +255,7 @@ Release plan (all phases done in this change except the live sign-off):
   semantics change in `host/capture.py`, and the open live sign-off.
 - TRM 09 (Cortex-A9 MPU subsystem) for the bank/`FRAME_SEQ` phase is cited in
   ADR-0003 §6; the arm register is `US_CSR_CONTROL` in the fabric CSR map
-  (`docs/architecture/cpcw-datapath.md`).
+  (`docs/ARCHITECTURE.md`).
 
 ## Amendment — 2026-12-09: sign-off at the measured ceiling, decoupled export
 

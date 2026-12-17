@@ -374,7 +374,7 @@ void test_wire_constants()
 	CHECK_EQ(sizeof(us::RfPktHdr), 32u);
 	CHECK_EQ(us::kRfBytesPerAngle, 458752u);
 	/* 458752 / 1440 = 318.57 -> 319 datagrams. The 312 in
-	 * cpcw-datapath.md is the zero-header arithmetic limit. */
+	 * docs/ARCHITECTURE.md is the zero-header arithmetic limit. */
 	CHECK_EQ(us::kPktPerAngle, 319u);
 	CHECK_EQ(us::kPktPerAngle * us::kRfDataMax >= us::kRfBytesPerAngle,
 		 true);

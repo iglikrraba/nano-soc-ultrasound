@@ -18,7 +18,7 @@ Checks performed:
 
 Measured on this file (2026-11-18): the two cysts sit at z = 15.2 mm and z = 42.9 mm
 on the centre line, with a -6 dB radius of 2.4 mm. The `+` sign and a zero offset
-win by a wide margin; see `docs/architecture/cpcw-datapath.md`.
+win by a wide margin; see `docs/ARCHITECTURE.md`.
 
 Output PNG goes to `host/out/` (gitignored).
 """

@@ -19,7 +19,7 @@ CONTRIBUTING = REPO / "CONTRIBUTING.md"
 CHANGELOG = REPO / "docs" / "CHANGELOG.md"
 BENCH_LOG = REPO / "docs" / "BENCH_LOG.md"
 ADR_DIR = REPO / "docs" / "adr"
-DATAPATH = REPO / "docs" / "architecture" / "cpcw-datapath.md"
+DATAPATH = REPO / "docs" / "ARCHITECTURE.md"
 QUARTUS_README = REPO / "quartus" / "README.md"
 IMAGES = REPO / "docs" / "images"
 
@@ -28,6 +28,7 @@ GALLERY = (
     "fpga_vs_ref_parity.png",
     "compounding_npw1_vs_npw5.png",
     "carotid_lumen_tracking.png",
+    "architecture_overview.png",
 )
 
 #: Retired tooling names and internal planning labels that must not return to
@@ -73,12 +74,10 @@ def _doc_files() -> list[Path]:
         REPO / "host" / "README.md",
         QUARTUS_README,
         REPO / "sw" / "README.md",
-        REPO / "sw" / "core1" / "README.md",
         REPO / "docs" / "datasheets" / "README.md",
     ]
     files += sorted(ADR_DIR.glob("*.md"))
-    files += sorted((REPO / "docs" / "architecture").glob("*.md"))
-    files += sorted((REPO / "docs" / "board").glob("*.md"))
+    files.append(REPO / "docs" / "ARCHITECTURE.md")
     return files
 
 
@@ -124,7 +123,7 @@ def test_readme_reports_current_results_and_architecture() -> None:
         "12,019", "79/84", "+0.356", "103.69 MHz",
         "0 LSB", "Pearson 1.000000", "55.56 / 18.52 / 10.53",
         "1.26\u20131.32 ms",
-        "US_IOCTL_ARM", "BVALID", "```mermaid",
+        "US_IOCTL_ARM", "BVALID", "architecture_overview.png",
     ):
         assert needle in readme, f"README.md is missing {needle!r}"
 

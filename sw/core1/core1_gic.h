@@ -18,7 +18,7 @@
  *     GICD_ITARGETSR<id> one byte per ID
  *
  * Base addresses: GICD 0xFFFED000 (4 KiB), GICC 0xFFFEC100 (256 B). Cited from
- * the TRM corpus: docs/datasheets/cyclone-v-trm/09-cortex-a9-microprocessor-unit-subsystem.md
+ * the TRM corpus: https://github.com/iglikrraba/nano-soc-ultrasound-datasheets/blob/main/docs/datasheets/cyclone-v-trm/09-cortex-a9-microprocessor-unit-subsystem.md
  * p.10-72, Table 10-16 (distributor 0xFFFED000-0xFFFEDFFF, CPU interface
  * 0xFFFEC100-0xFFFEC1FF), which agrees with linux-socfpga
  * arch/arm/boot/dts/intel/socfpga/socfpga.dtsi:49-55.

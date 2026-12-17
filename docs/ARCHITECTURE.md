@@ -1,11 +1,23 @@
-# CPWC datapath
+# Architecture
+
+CPWC datapath reference (geometry, delay law, fixed-point formats and the
+numbers that decide whether a configuration closes on the A4), the HPS
+address space and DDR3 carve-out, and the DE0-Nano-SoC board notes, in one
+document. Locked by [ADR-0002](adr/0002-cpcw-and-amp-architecture.md) and
+[ADR-0003](adr/0003-csr-map-and-wire-format.md); changing a Q format, width,
+address or clock needs a superseding ADR. Register and peripheral claims
+cite the Cyclone V TRM corpus in the companion
+[nano-soc-ultrasound-datasheets](https://github.com/iglikrraba/nano-soc-ultrasound-datasheets)
+repository by printed page.
+
+## CPWC datapath
 
 Reference for the fabric pipeline: geometry, delay law, fixed-point formats, and the
 numbers that decide whether a configuration closes on the A4. Locked by
-[ADR-0002](../adr/0002-cpcw-and-amp-architecture.md); changing a Q format or a width
+[ADR-0002](adr/0002-cpcw-and-amp-architecture.md); changing a Q format or a width
 needs a superseding ADR.
 
-## Input data
+### Input data
 
 `tue-carotid` (`zeahub/zea-carotid-2023`), Verasonics **L11-5v** linear array:
 
@@ -41,7 +53,7 @@ scatter per beat.
 Depth span of the slice: 1,792 / 31.25 MHz = 57.34 µs → **44.15 mm** round trip at
 1540 m/s, so the 5–35 mm ROI sits inside the record with 9.15 mm of tail.
 
-### Record length
+#### Record length
 
 The record has to be long enough for the **worst delay**, not for the ROI depth. With
 dynamic receive F# = 1.5 the aperture half-width at 35 mm is 11.67 mm, so the longest
@@ -64,7 +76,7 @@ Both fit the delivered 2,176-sample record.
 The RF ring is unaffected (it holds 512 samples per channel per angle regardless); only
 the `F2S_0` burst count changes.
 
-## Verification dataset (PICMUS)
+### Verification dataset (PICMUS)
 
 The pipeline targets `tue-carotid`, but the delay-law **sign** is verified against the
 PICMUS experimental contrast/speckle acquisition, which has phantoms with anechoic cysts
@@ -121,7 +133,7 @@ is our own ring-window register, chosen per angle so the 512-sample window cover
 delays of the depth slab being processed. It is **not** `initial_times` and must be
 derived from the slab, or the first or last depth of the slab clips.
 
-### Target dataset: `tue-carotid`, measured on in-vivo data (2026-11-19)
+#### Target dataset: `tue-carotid`, measured on in-vivo data (2026-11-19)
 
 `host/carotid.py` runs the same checks on `7_long_bifur_R_0000.hdf5` (frame 0, the
 21 plane-wave transmits, 1,792-sample slice). Numbers, not claims:
@@ -157,7 +169,7 @@ check against `ROOT_BITS`. The RTL was already 17-bit wide, so nothing changes i
 fabric — see the corrected bound in *Fixed-point formats*.
 
 
-## ROI and sampling
+### ROI and sampling
 
 | Property | Value | Consequence |
 | --- | --- | --- |
@@ -177,7 +189,7 @@ carrier or the analytic signal aliases. Measured on PICMUS with `ref_fp64`
 1 dB of cyst contrast; at `dz = 0.2 mm` (1.5 samples per λ) the deep-cyst gCNR falls
 from 0.95 to 0.60. At 39.06 µm the fabric sits at **λ/5.05**, on the safe side.
 
-## Delay law and `tx_delay_offset`
+### Delay law and `tx_delay_offset`
 
 For receive element `e` at lateral position `x_e`, output pixel at depth `z`, and
 plane-wave angle `θ_a`, the delay from the record's time base is
@@ -209,7 +221,7 @@ integer ring address and a 6-bit fraction (`UQ12.6`), and that fraction drives t
 `0 <= (tap - base) mod 512 <= 510`, where `base = write_k - 511` is the per-row window
 start.
 
-## RF ring: 128 M10K, int16, Odd/Even interleaved
+### RF ring: 128 M10K, int16, Odd/Even interleaved
 
 The ring is **not** duplicated and **not** truncated. It stores full int16 RF:
 
@@ -257,7 +269,7 @@ out-of-window address to valid data and the apodisation weight (identically zero
 outside the aperture) kills the contribution. Only *active* taps must be inside the
 window.
 
-### Window size and depth slab
+#### Window size and depth slab
 
 512 samples cover **512 delay samples**, not 512 depths of output. Measured span per
 128-row slab (`host.ref_fixed.theoretical_delay_spans`; PICMUS at ±16°, the in-vivo
@@ -282,7 +294,7 @@ uses the budget: at any fixed row the spread over all pixels and all angles is
 250.6 samples at ±16° (314.6 at ±21°), and the 128-row depth progression adds ~200
 more.
 
-## Pipeline
+### Pipeline
 
 | # | Stage | Depth (cycles) | Notes |
 | --- | --- | --- | --- |
@@ -315,7 +327,7 @@ invisible; the pixel sequencer must launch `xp/z` **four clocks before** the
 not a fix: it moves the geometry relative to the channel group and the 8-cycle pixel
 accumulator. `tb_das_lane` proves the lane side with coherent `xp/tx`.
 
-## Fixed-point formats — ratified
+### Fixed-point formats — ratified
 
 **Status: ratified 2026-11-18 by `host/ref_fixed.py` against `ref_fp64`**, re-verified
 2026-11-19 on in-vivo data (see *Measured parity* below). The radix is fixed by the ADC
@@ -421,7 +433,7 @@ apodisation stages round, and why `cosθ`/`sinθ` are 24-bit: 1 LSB of Q1.15 is 
 samples at 1,000 samples of delay, enough to drag the whole image down by a fraction
 of a dB.
 
-### Measured parity (`host/tests/test_ref_fixed.py`)
+#### Measured parity (`host/tests/test_ref_fixed.py`)
 
 PICMUS, 192 × 768 over 5–35 mm (`dz` 39.06 µm = λ/7.6 at 5.2 MHz), Q1.15 Hann, 2-tap
 linear, `normalize=False` plus the identical row z-gain on both paths. Hilbert
@@ -446,7 +458,7 @@ as tens of dB *at speckle nulls*, which is why the error image looks black every
 except the dark spots. Artefact: `host/out/picmus_fp64_vs_fixed.png`.
 
 
-## Throughput
+### Throughput
 
 **One channel contribution per lane per clock.** 16 parallel lanes each hold 8
 channels; all 16 lanes collaborate on one shared pixel `(x_p, z)` over **8 clocks**,
@@ -477,7 +489,7 @@ FPS). ADR-0002 Amendments 6 and 7.5 are the authority for pacing.
 channel contributions per lane per clock, 640 multipliers and 320 DSP blocks, and does
 not fit. The 16-to-1 tree is what makes the budget close.)
 
-### DSP budget and the exact Cyclone V modes
+#### DSP budget and the exact Cyclone V modes
 
 An A4 block holds **two `18×18` multipliers** (`18×18`/`18×19` modes) or **one**
 wider multiplier (`18×25`, `20×24`, `27×27`). That is the *capacity*, not what the
@@ -533,7 +545,7 @@ The earlier "15 angles / 30 FPS does not fit" alarm is withdrawn: it assumed a f
 15-angle CPWC, which is not the baseline. `N_pw` is a CSR field in {1, 3, 5}, and at 5
 angles the A4 still has 12.7 FPS and 5 spare DSP blocks.
 
-### Measured fit (A1–A5, Quartus 25.1std, `5CSEMA4U23C6`)
+#### Measured fit (A1–A5, Quartus 25.1std, `5CSEMA4U23C6`)
 
 | Resource | Measured | Budget | % |
 | --- | --- | --- | --- |
@@ -555,7 +567,7 @@ Fit numbers are from `quartus/output_files/nano_soc_us.fit.summary` and
 is `nano_soc_us.fit.rpt:8232-8332`. The pre-A1–A5 build measured
 11,897 ALMs / 21,806 FFs / WNS +0.344 ns (85 °C) / Fmax 103.56 MHz.
 
-## F2S traffic
+### F2S traffic
 
 5-angle CPWC at the compute rate of 12.72 FPS (78.64 ms per frame, see *Throughput*):
 
@@ -592,7 +604,7 @@ port's 800 MB/s peak. A tenth accumulator pass (the initial write of angle 0, if
 merged into the first read-modify-write) would add ~10 MB/s; the conclusion does not
 change. At 1 PW the same frame costs about a fifth of this.
 
-### `F2S_2` dual-stream ordering
+#### `F2S_2` dual-stream ordering
 
 `F2S_2` carries **two streams with different burst lengths**: 16-beat (128 B) int32
 `ACC_POOL` writes on **every** angle, and 256 B-per-row uint8 `PIXEL_POOL` writes
@@ -617,7 +629,7 @@ change. At 1 PW the same frame costs about a fifth of this.
 Consequence: `PIXEL_POOL` stays 192 KiB of `uint8`; the ordering costs no extra DDR3
 traffic and no staging buffer.
 
-## Host ingest (probe emulator → HPS)
+### Host ingest (probe emulator → HPS)
 
 The wire format is **`us::RfPktHdr` in `sw/hps/app/udp_ingest.hpp`**, not a separate
 sketch: the receiver that lands on Core 0 is the contract, and `host/probe.py` mirrors
@@ -661,7 +673,7 @@ the two cannot drift.
 > `kSamples`.
 
 
-## Open items
+### Open items
 
 1. ~~Ratify the Q formats above, in particular the Q26.6 → Q28.4 radix step.~~
    **Done** 2026-11-18: ratified in the table above and measured at 47.5 dB display
@@ -710,7 +722,7 @@ the two cannot drift.
     frame after `START` (`FRAME_SEQ == 1`) is a calibration frame and `us_daemon`
     discards it.
 
-## Autonomous sequencer implementation (2026-11-24)
+### Autonomous sequencer implementation (2026-11-24)
 
 The pre-RTL skeleton's stubs are gone. `rtl/ctrl/cpcw_sequencer.vhd` owns the
 frame: `F2S_0` starts one 448 KiB angle slice, the reader's two-sided watermark
@@ -777,3 +789,301 @@ Four datapath details are load-bearing for exact pixel parity:
 - `axi3_dma_read`'s beat counters are 8 bits, not 6. One 1 KiB accumulator
   row is 128 beats, and a 6-bit `to_unsigned(C_ROW_BEATS, 6)` truncated 128 to
   0, so `done` never asserted and `ACC_RD` deadlocked for N_pw > 1.
+
+## Memory map
+
+Physical addresses as the Cortex-A9 MPU sees them. Locked by
+[ADR-0003](adr/0003-csr-map-and-wire-format.md); the numeric definitions live
+in `sw/include/us_csr_map.h` and every row cites the TRM corpus under
+`https://github.com/iglikrraba/nano-soc-ultrasound-datasheets/blob/main/docs/datasheets/cyclone-v-trm/` by printed page.
+
+### HPS address space
+
+| Range | Size | Region | Source |
+| --- | --- | --- | --- |
+| `0x00000000`–`0x3FFFFFFF` | 1 GiB | DDR3 (MPU SDRAM window) | TRM 01 p.2-17; board `memory@0` |
+| `0x3F000000`–`0x3F7FFFFF` | 8 MiB | **reserved `no-map` carve-out** — pools, tables, telemetry | this project, ADR-0003 #2 |
+| `0xFF200000`–`0xFF20FFFF` | 64 KiB | fabric CSR aperture (lightweight HPS-to-FPGA) | TRM 01 p.2-17, Table 2-2 |
+| `0xFF400000`–`0xFF7FFFFF` | 4 MiB | HPS-to-FPGA bridge management (`LWHPS2FPGAREGS`) | TRM 01 p.2-17 |
+| `0xFF700000`–`0xFF701FFF` | 8 KiB | EMAC0 — unused on this board | TRM 01 p.2-18 |
+| `0xFF702000`–`0xFF703FFF` | 8 KiB | **EMAC1** — the DE0-Nano-SoC MAC (KSZ9031RN) | TRM 01 p.2-18 |
+| `0xFFD08000`–`0xFFD08FFF` | 4 KiB | System Manager; `cpu1startaddr` at `0xFFD080C4` | TRM 05 p.6-56 |
+| `0xFFFEC100`–`0xFFFEC1FF` | 256 B | GIC CPU interface | TRM 09 p.10-72, Table 10-16 |
+| `0xFFFED000`–`0xFFFEDFFF` | 4 KiB | GIC distributor | TRM 09 p.10-72, Table 10-16 |
+| `0xFFFD0000`–`0xFFFDFFFF` | 64 KiB | Boot ROM | TRM 30 p.30-2 |
+| `0xFFFF0000`–`0xFFFFFFFF` | 64 KiB | **OCRAM** (on-chip RAM) | TRM 12 p.13-4, Table 13-1 |
+
+Core 1 is released from OCRAM at `0xFFFF0000`. Linux must not write
+`cpu1startaddr`; U-Boot places the `WFE` loop and releases CPU1 there
+(CONTRIBUTING.md #9, TRM 05 p.6-7).
+
+### DDR3 carve-out at `0x3F000000`
+
+One `no-map` reserved-memory node covers every address the fabric and both cores
+share. `no-map` means no `struct page`, so the pools are reached with
+`ioremap_wc()` / `remap_pfn_range()` and never by the page allocator. There is no
+fabric/A9 coherency (ADR-0002 #2), so no pool is cacheable.
+
+| Offset | Absolute | Size | Use |
+| --- | --- | --- | --- |
+| `0x000000` | `0x3F000000` | 2,293,760 B (`0x230000`) | `RF_A` — 5 angles × 1,792 × 128 int16, sample-major |
+| `0x230000` | `0x3F230000` | 2,293,760 B | `RF_B` — second RF bank |
+| `0x460000` | `0x3F460000` | 786,432 B (`0xC0000`) | `ACC0` — int32 compound, 256 × 768 Q28.4 |
+| `0x520000` | `0x3F520000` | 196,608 B (`0x30000`) | `PIX_A` — uint8, 256 × 768, 0.235 dB/LSB |
+| `0x550000` | `0x3F550000` | 196,608 B | `PIX_B` — second pixel bank |
+| `0x580000` | `0x3F580000` | 16 KiB | Core 1 L1 translation table, 16 KiB aligned |
+| `0x584000` | `0x3F584000` | 1 KiB | Core 1 L2 table for the top 1 MiB |
+| `0x585000` | `0x3F585000` | 4 KiB | `struct core1_shared` telemetry |
+| `0x586000` | `0x3F586000` | 786,432 B (`0xC0000`) | `ACC1` — second accumulator bank |
+| `0x646000`–`0x7FFFFF` | | 1.73 MiB (`0x1BA000`) | unused, still reserved |
+
+`US_POOL_USED` is `0x646000`; the rest of the 8 MiB stay reserved so the region
+can be described with one power-of-two node.
+
+#### Double buffering
+
+`RF_POOL` (`0x050`) and `PIXEL_POOL` (`0x058`) name the bank for the **next**
+frame. The fabric latches RF, ACC and PIX bases at frame start, so the driver can
+program the pair at `FRAME_DONE` without tearing a frame. Frame `n` uses bank
+`n & 1`. `FRAME_SEQ` is a *completed-frame count*, so it reads `n + 1` for the
+frame in the pool: the next bank is `US_BANK_FROM_FRAME_SEQ(FRAME_SEQ)` and the
+completed one is `US_BANK_OF_COMPLETED_FRAME(FRAME_SEQ)` = `(FRAME_SEQ - 1) & 1`
+(ADR-0003 §6, amendment 2026-11-24). The kernel derives both from the register,
+never from its own toggle (`sw/hps/driver/us_beamformer.c: us_bf_arm_frame`).
+
+The accumulator is double-buffered the same way, but **without a register**: the
+fabric adds `(FRAME_SEQ & 1) * US_POOL_ACC_BANK_BYTES` (`0x126000`) to `ACC_POOL` at frame
+start, so frame `n` compounds into `ACC0`/`ACC1` by `n & 1` and a consumer reads
+the completed frame's compound from `US_BANK_OF_COMPLETED_FRAME(FRAME_SEQ)`,
+exactly like the pixels (ADR-0003 amendment 2026-12-12, A2). `ACC_POOL` always
+names `ACC0`.
+
+| mmap selector | Window | Maps |
+| --- | --- | --- |
+| `0x000000` | 4 MiB | `RF_A` (`0x3F000000`) |
+| `0x400000` | 4 MiB | `RF_B` (`0x3F230000`) |
+| `0x800000` | 4 MiB | `ACC0` (`0x3F460000`), with `ACC1` at `+0x126000` |
+| `0xC00000` | 4 MiB | `PIX_A`, with `PIX_B` at `+0x30000` (`0xC30000`) |
+
+The driver selects a window with `offset & ~(US_MMAP_WINDOW_SIZE - 1)`, so every
+selector except the intentional `PIX_B` one is window-aligned. User space maps
+write-combining; the CPU owns cache maintenance explicitly.
+
+### OCRAM (`0xFFFF0000`–`0xFFFFFFFF`)
+
+64 KiB shared by the Core 1 image, its banked exception stacks and the
+immutable release stub. `sw/core1/core1_ocram.ld` fixes the sub-map and asserts
+the image never crosses it.
+
+| Range | Size | Use |
+| --- | --- | --- |
+| `0xFFFF0000`–`0xFFFF03FF` | 1 KiB | `.text.boot`: reset entry, initial `WFE`/GO handshake |
+| `0xFFFF0400`–`0xFFFF07FF` | 1 KiB | `.vectors` (VBAR, 32-byte aligned) |
+| `0xFFFF0800`–`0xFFFFEBFF` | ~57 KiB | `.text`, `.rodata`, `.data`, `.bss`; the image must stop below `__stack_bottom` |
+| `0xFFFFEC00`–`0xFFFFFBFF` | 4 KiB | five banked exception stacks (UND/ABT/FIQ/IRQ/SVC), sliced by `boot_trampoline.S` — ADR-0005 |
+| `0xFFFFFC00`–`0xFFFFFCBF` | 192 B | guard gap above `__stack_top = 0xFFFFFC00`; nothing grows into it |
+| `0xFFFFFCC0`–`0xFFFFFCFF` | 64 B | `CORE1_GO_WORD` (`0xFFFFFCC0`, magic `'CORE'`) |
+| `0xFFFFFD00`–`0xFFFFFDFF` | 256 B | gap, outside the image |
+| `0xFFFFFE00`–`0xFFFFFFFF` | 512 B | immutable release stub, entered by CPU1 at reset |
+
+The 4 KiB window is five full-descending banked stacks, set by
+`boot_trampoline.S` before the GO handshake (ADR-0005):
+
+| Mode | Range | Top (initial `SP`) | Size |
+| --- | --- | --- | --- |
+| UND | `0xFFFFEC00`–`0xFFFFEDFF` | `0xFFFFEE00` | 512 B |
+| ABT | `0xFFFFEE00`–`0xFFFFEFFF` | `0xFFFFF000` | 512 B |
+| FIQ | `0xFFFFF000`–`0xFFFFF1FF` | `0xFFFFF200` | 512 B |
+| IRQ | `0xFFFFF200`–`0xFFFFF3FF` | `0xFFFFF400` | 512 B |
+| SVC | `0xFFFFF400`–`0xFFFFFBFF` | `0xFFFFFC00` | 2 KiB |
+
+No mode runs on a reset value, and the linker `ASSERT`s pin the slices, the
+image end (`__bss_end <= __stack_bottom`) and the GO-word guard.
+
+The loader writes only `0xFFFF0000`–`0xFFFFFBFF`, then `DSB`, then publishes
+`CORE1_GO_MAGIC` at `0xFFFFFCC0` and executes `SEV`. The stub performs
+`ICIALLU; DSB; ISB` and branches to `0xFFFF0000`; it never returns and holds no
+state the image can corrupt. See ADR-0003 / `sw/core1/README.md` for the release
+sequence.
+
+### Fabric-facing addresses
+
+The three F2S masters read/write DDR3 directly, not through the HPS. Their
+sources are the carve-out addresses above:
+
+| Master | Direction | Address |
+| --- | --- | --- |
+| `F2S_0` | read | `RF_POOL` = `0x3F000000` or `0x3F230000` |
+| `F2S_1` | read | `ACC_POOL + bank·0x126000` (int32 compound) |
+| `F2S_2` | write | `ACC_POOL + bank·0x126000` on every angle, then `PIXEL_POOL` = `0x3F520000` or `0x3F550000` on the final angle |
+
+All three are 64-bit AXI3 masters: 16-beat maximum, no QoS, no AXI4 features,
+and the `BVALID` barrier of ADR-0002 #3 is the only ordering guarantee between a
+compounded angle's accumulator write and the next angle's read. `bank` is
+`FRAME_SEQ & 1` sampled at frame start (ADR-0003 amendment 2026-12-12).
+
+## Board notes — Terasic DE0-Nano-SoC
+
+Device `5CSEMA4U23C6` (ordering code `5CSEMA4U23C6N`). Everything below marked
+**verify** must be confirmed against the board manual or a measurement before it
+is used in RTL or a constraint file.
+
+Citation form: `<chapter file> p.<printed page>`. Vendor PDFs are not committed;
+they are converted by `docs/datasheets/extract.py` into the greppable corpus
+under `docs/datasheets/`, and the page numbers below are the ones the vendor
+document itself prints.
+
+### Summary
+
+| Item | Value | Status | Source |
+| --- | --- | --- | --- |
+| FPGA part | `5CSEMA4U23C6` | confirmed via Quartus `get_part_list` | — |
+| Family | Cyclone V SE A4, dual Cortex-A9 | confirmed | — |
+| Capacity | 40K LE / 15,880 ALM / 270 M10K (337.5 KiB) / 84 DSP (168 × 18×18) | confirmed from the device handbook; **not** the 110K-LE A6 | — |
+| Configuration | onboard USB-Blaster II, JTAG mode; EPCS for AS boot | confirmed | `de0-nano-soc-manual/02-introduction-of-the-de0-nano-soc-board.md` p.8 |
+| FPGA oscillators | 50 MHz clock generator (`Si5350C` per the System CD datasheet folder): `V11` (bank 3B) `FPGA_CLK1_50`, `Y13` (4A) `FPGA_CLK2_50`, `E11` (8A) `FPGA_CLK3_50` which shares `FPGA_CLK1_50`'s source | confirmed: pins from the manual, banks from the Quartus fitter | `…/03-using-the-de0-nano-soc-board.md` p.22 (Table 3-5) |
+| HPS clock inputs | 2 × 25 MHz: `E20` = `HPS_CLK1`, `D20` = `HPS_CLK2` (bank 7A, dedicated HPS pins) | confirmed | `…/03-using-the-de0-nano-soc-board.md` p.22 (Table 3-5) |
+| HPS DDR3 | 1 GB, 32-bit bus from two x16 devices on one address/command bus, 400 MHz target, HPS hard memory controller, bank 6 | confirmed | `…/03-using-the-de0-nano-soc-board.md` p.36 (§3.7.4, Table 3-17) |
+| DDR3 device | ISSI `IS43TR16256A`, 4 Gb, 256M × 16 (512 MB) — two devices = 1 GB | confirmed; the part is only named in the System CD datasheet folder | `Datasheet/DDR3_SDRAM/43TR16256A-85120AL(ISSI).pdf` in `DE0-Nano-SoC_v.1.3.2_HWrevD0_SystemCD.zip` |
+| Boot medium | microSD, x4 data lines; HPS can configure the FPGA from it | confirmed | `…/03-using-the-de0-nano-soc-board.md` p.12–13, p.38 |
+| HPS peripherals wired on the board | UART (FT232R), SD/MMC, Ethernet (KSZ9031RN, RGMII), USB OTG (USB3300, ULPI) | confirmed on the board; **not yet** matched against our `.sopcinfo` | `…/03-using-the-de0-nano-soc-board.md` p.33–39 |
+| Fabric↔HPS | 3 × 64-bit AXI3 **F2S (FPGA-to-SDRAM)** + lightweight (LWH2F) | design decision, ADR-0002; what the silicon allows is in the TRM (below) | `cyclone-v-trm/11-sdram-controller-subsystem.md` p.12-11, p.12-30 |
+| OCRAM | 64 KB at `0xFFFF0000`–`0xFFFFFFFF`, Core 1 | confirmed from TRM | `cyclone-v-trm/12-on-chip-memory.md` p.13-1 (features), p.13-4 (Table 13-1) |
+| HPS interrupt controller | GIC distributor `0xFFFED000`–`0xFFFEDFFF`, CPU interface `0xFFFEC100` | confirmed from TRM | `cyclone-v-trm/09-cortex-a9-microprocessor-unit-subsystem.md` p.10-72 (Table 10-16) |
+
+### Clocks and resets (verified)
+
+Three 50 MHz pins are driven by a clock generator onto the FPGA. The board
+overview calls them "three 50 MHz clock sources" (manual p.8), while §3.5 says
+"the two 50MHz clock signals connected to the FPGA are used as clock sources for
+user logic" and Table 3-5 marks `FPGA_CLK3_50` as sharing `FPGA_CLK1_50` — so
+plan for two independent 50 MHz nets, one of them routed to two pins.
+
+| Signal | Pin | I/O bank | Note |
+| --- | --- | --- | --- |
+| `FPGA_CLK1_50` | `V11` | 3B | 3.3 V LVTTL per the manual |
+| `FPGA_CLK2_50` | `Y13` | 4A | 3.3 V LVTTL |
+| `FPGA_CLK3_50` | `E11` | 8A | shares its source with `FPGA_CLK1_50` |
+
+Source: `de0-nano-soc-manual/03-using-the-de0-nano-soc-board.md` p.22 (Table 3-5);
+banks read back from the fitter (see below).
+
+The two HPS clock inputs are **not** usable as fabric I/O: the fitter rejects
+`PIN_E20` / `PIN_D20` as "dedicated programming pin location" and the pin report
+names them `HPS_CLK1` / `HPS_CLK2`. The 100 MHz fabric clock in this project is
+therefore a PLL output from one of the 50 MHz board oscillators, not an external
+100 MHz source.
+
+To reproduce the bank numbers (no project needed beyond a scratch one):
+
+```sh
+quartus_sh -t bankq.tcl     # project_new + set_location_assignment, then quartus_fit
+grep -E "^(clk1_50|clk2_50|clk3_50) " pinprobe.pin
+# clk3_50  : E11 : input : 2.5 V : : 8A : Y
+# clk1_50  : V11 : input : 2.5 V : : 3B : Y
+# clk2_50  : Y13 : input : 2.5 V : : 4A : Y
+```
+
+Note the fitter's default `2.5 V` — the board drives these pins at 3.3 V, so
+every constraint file must assign `3.3-V LVTTL` explicitly.
+
+Reset buttons (manual p.20, Table 3-4): `KEY4` = `HPS_RESET_N` (cold reset to HPS,
+Ethernet PHY and USB host), `KEY3` = `HPS_WARM_RST_N` (warm reset, debug domain).
+
+#### User I/O (verified)
+
+| Signal | Pin | I/O bank | Note |
+| --- | --- | --- | --- |
+| `KEY[0]` | `AH17` | 4A | active-low push-button, 3.3 V |
+| `KEY[1]` | `AH16` | 4A | active-low push-button, 3.3 V |
+| `LED[0]` | `W15` | 5A | 3.3 V, driven directly from the FPGA |
+| `LED[1]` | `AA24` | 5A | ” |
+| `LED[2]` | `V16` | 5A | ” |
+| `LED[3]` | `V15` | 5A | ” |
+| `LED[4]` | `AF26` | 5A | ” |
+| `LED[5]` | `AE26` | 5A | ” |
+| `LED[6]` | `Y16` | 5A | ” |
+| `LED[7]` | `AA23` | 5A | ” |
+
+Source: `de0-nano-soc-manual/03-using-the-de0-nano-soc-board.md` p.25 (Table 3-7
+for `KEY`, Table 3-8 for `LED`); banks read back from
+`quartus/output_files/nano_soc_us.pin` after a fit. LEDs are **active-high**:
+"driving its associated pin to a high logic level or low level to turn the LED on
+or off, respectively" (same chapter, p.24).
+
+
+### Configuration and boot (verified)
+
+`MSEL[4:0]` comes from a 6-pin DIP switch, `SW10` (manual p.12–13, Tables 3-1/3-2):
+
+| MSEL[4:0] | Mode | Meaning |
+| --- | --- | --- |
+| `10010` (AS) | active serial | FPGA configured from the EPCS device |
+| `01010` (FPPx32, default) | fast passive parallel, 32-bit | **compressed bitstreams only** (TRM 5-5 Table 5-1: `cfgwdth 1`, `cdratio 8`); HPS/U-Boot `fpga load` with `nano_soc_us.rbf` |
+| `01000` | fast passive parallel, 32-bit | uncompressed only (`cfgwdth 1`, `cdratio 1`) |
+| `00000` | fast passive parallel, 16-bit | **uncompressed only** (`cfgwdth 0`, `cdratio 1`); `nano_soc_us_uncompressed.rbf` |
+| `00010` | fast passive parallel, 16-bit | compressed only (`cfgwdth 0`, `cdratio 4`) |
+
+Compression is part of the MSEL encoding, not a property of the file: the FPGA
+manager's configuration-scheme table (TRM FPGA Manager p.5-5, Table 5-1) lists a
+separate `MSEL[4:0]` row for each compression/cfgwdth/cdratio combination, and
+U-Boot's `fpgamgr_program_init()` derives `CFGWDTH` and `CDRATIO` from the MSEL
+pins at runtime. `01010` is both the board's factory default and the only value
+that pairs with the compressed 1.88 MB `nano_soc_us.rbf`.
+
+The HPS itself boots from the microSD socket (x4 data, manual p.38, Table 3-18:
+`HPS_SD_CLK` `B8`, `HPS_SD_CMD` `D14`, `HPS_SD_DATA[3:0]` `B9/B11/C13/B6`).
+
+### HPS peripherals wired on the board (verified)
+
+| Peripheral | PHY / bridge | Host-side pins | Source |
+| --- | --- | --- | --- |
+| UART0 | FT232R USB bridge, no hardware flow control | `HPS_UART_RX` `A22`, `HPS_UART_TX` `B21` | manual p.35–36 (Table 3-16) |
+| Ethernet | Micrel `KSZ9031RN`, RGMII, 10/100/1000 | `HPS_ENET_*`, e.g. `TX_DATA[0]` `A16`, `RX_CLK` `J12`, `GTX_CLK` `J15`, `MDIO` `E16` | manual p.33–34 (Table 3-14) |
+| microSD | x4 data | see above | manual p.38 (Table 3-18) |
+| USB OTG | SMSC `USB3300`, ULPI, Type-AB micro-USB | `HPS_USB_CLKOUT` `G4`, `HPS_USB_DATA[0]` `C10`, `STP` `C5`, `NXT` `D5` | manual p.39 (Table 3-19) |
+
+TRM base addresses for the same blocks (chapter 2 peripheral region, p.2-18 and
+p.2-19): `EMAC0` `0xFF700000`, `EMAC1` `0xFF702000`, `SDMMC` `0xFF704000`,
+`UART0` `0xFFC02000`. See `cyclone-v-trm/address-map.tsv` for the full table.
+
+### Fabric↔HPS bridges — what the TRM fixes and what we choose
+
+- The MPFE exposes **ten command ports**; the FPGA owns ports 0–5 and each AXI
+  port consumes a read/write **pair**, so at most **three** AXI F2S ports exist
+  (`cyclone-v-trm/11-sdram-controller-subsystem.md` p.12-11, Table 12-4).
+- "The AXI port uses an AXI-3 interface. Each configured AXI port consists of the
+  signals listed in the following table. Because the AXI protocol allows
+  simultaneous read and write commands to be issued, two SDRAM control ports are
+  required to form an AXI interface." — same chapter, p.12-30 (Table 12-18).
+- Data width is a Platform Designer setting, 32/64/128/256 bits (Avalon-MM signal
+  table p.12-29; the AXI port signals follow on p.12-30). Our 3 × 64-bit choice is
+  an ADR-0002 decision, not a silicon constraint.
+- "The SDRAM address space is up to 4 GB. The entire address space can be accessed
+  through the FPGA-to-HPS SDRAM interface from the FPGA fabric."
+  (`cyclone-v-trm/01-introduction-to-the-hard-processor-system.md` p.2-17).
+
+### Pin and IO notes
+
+- Record every pin assignment here *and* in `quartus/*.qsf`; the `.qsf` is the source of truth.
+- Board-level level shifters and the Arduino/GPIO headers limit IO standards — verify before assigning.
+- Pins `E20` and `D20` are HPS-dedicated clock inputs; the fitter will not place
+  fabric I/O there.
+- The HPS DDR3 pins live in HPS I/O bank 6 and are owned by the HPS hard memory
+  controller; they must never appear in a fabric `.qsf`
+  (schematic sheet "04 FPGA IO Bank 6 (HPS DDR3)").
+
+### Still to verify
+
+- Our `.sopcinfo` peripheral list against the table above (which HPS blocks are
+  actually enabled in the Platform Designer system).
+- JTAG IDCODE and first `.sof` load with the board attached — no entries in the
+  bring-up log yet.
+- DDR3 timing parameters: the manual gives only "target speed is 400 MHz"; the
+  real values come from `hps_isw_handoff/` after the first Platform Designer build.
+
+### Bring-up log
+
+Append dated entries when hardware behaviour is observed (JTAG IDCODE, first
+`.sof` load, first UART byte, first DMA completion). Observations only; no
+speculation.

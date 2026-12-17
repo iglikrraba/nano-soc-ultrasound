@@ -1,6 +1,6 @@
 # Quartus Prime Standard project for the DE0-Nano-SoC fabric.
 #
-# Pin and clock assignments live here *and* in docs/board/README.md; this file is
+# Pin and clock assignments live here *and* in docs/ARCHITECTURE.md; this file is
 # the source of truth (CONTRIBUTING.md). The device is the A4 (5CSEMA4U23C6), not the
 # DE10-Nano A6.
 #
@@ -120,7 +120,7 @@ set_instance_assignment -name SLEW_RATE 0 -to LED[*]
 # HPS DDR3 (bank 6) is deliberately absent: those pins are owned by the HPS
 # hard memory controller and are placed by the EMIF pin-assignment script that
 # the Qsys .qip brings in. Assigning them here would be an error
-# (docs/board/README.md, "Pin and IO notes").
+# (docs/ARCHITECTURE.md, "Pin and IO notes").
 
 set_global_assignment -name RESERVE_ALL_UNUSED_PINS_NO_OUTPUT_GND "AS INPUT TRI-STATED"
 

@@ -2,7 +2,7 @@
 
 This document collects the build environment, the locked architecture and RTL
 invariants, the hardware safety rules, and the conventions used across the
-repository. The ADRs in `docs/adr/` remain the decision record; `docs/architecture/`
+repository. The ADRs in `docs/adr/` remain the decision record; `docs/ARCHITECTURE.md`
 carries the numeric reference; `docs/BENCH_LOG.md` records measurements.
 
 ## Toolchain
@@ -116,7 +116,7 @@ section keeps the same numbering so those references remain unambiguous.
    15-tap Hilbert (8), the envelope (1) and the two `cpcw_sequencer` multiplies
    (`Mult0`/`Mult1`, 2) are the rest: **79 of 84 DSP blocks**. The fit report, not
    block arithmetic, is the sign-off number; the per-entity proof is in
-   `docs/architecture/cpcw-datapath.md`. `log2_lut` uses 0 DSP. The deployed A1–A5
+   `docs/ARCHITECTURE.md`. `log2_lut` uses 0 DSP. The deployed A1–A5
    fit (Quartus 25.1std, `5CSEMA4U23C6`): **12,019 ALMs (76 %), 22,056 FFs (37 %),
    177/270 M10Ks (66 %), 79/84 DSP**, `clk_100` (PLL divclk) **WNS +0.356 ns
    (85 °C) / +0.636 ns (0 °C), WHS +0.276 ns (85 °C) / +0.242 ns (0 °C), Fmax
@@ -162,9 +162,9 @@ section keeps the same numbering so those references remain unambiguous.
 7. AXI3 masters: 64-bit data, bursts must not cross a 4 KB boundary, `WSTRB` honoured,
    no `BVALID` before the last `WLAST`, never rely on write ordering without the barrier.
 8. Core 1 has 64 KB of OCRAM *including* stack. Any change to the map updates
-   `docs/architecture/memory-map.md` and the linker script in the same commit.
+   `docs/ARCHITECTURE.md` and the linker script in the same commit.
 9. Every fixed-point signal carries its `Q` format in the port comment and matches
-   `docs/architecture/cpcw-datapath.md`. One sign-bit convention: `Qm.n` is signed
+   `docs/ARCHITECTURE.md`. One sign-bit convention: `Qm.n` is signed
    (`1 + m + n` bits, two's complement) and `UQm.n` is unsigned. Rounding is
    **two's-complement arithmetic** `shift_right(signed_val + 2**(s-1), s)`: ties go
    toward `+∞`, never away from zero and never to even. `interp_q4` carries the same
@@ -174,7 +174,7 @@ section keeps the same numbering so those references remain unambiguous.
 
 - An interface change (AXI width, memory map, clock plan, OCRAM layout, Q format,
   CSR offset, UAPI struct, wire protocol) needs an ADR in `docs/adr/` before the code
-  lands, and the affected `docs/architecture/` page in the same change.
+  lands, and the affected `docs/ARCHITECTURE.md` page in the same change.
 - Cite a datasheet page for every register, base address, or HPS peripheral claim
   (`docs/datasheets/<document>/<chapter>.md`, printed page numbers). If the corpus does
   not contain it, say so rather than guessing.

@@ -51,7 +51,7 @@
  *     burst (AxLEN != 0) is answered SLVERR and commits nothing.
  *
  * Every address below is cited from the Cyclone V TRM corpus in
- * docs/datasheets/cyclone-v-trm/ (printed page numbers, see the citations at
+ * https://github.com/iglikrraba/nano-soc-ultrasound-datasheets/blob/main/docs/datasheets/cyclone-v-trm/ (printed page numbers, see the citations at
  * each #define). The DE0-Nano-SoC's own MAC is EMAC1 at 0xFF702000, not EMAC0.
  */
 #ifndef US_CSR_MAP_H
@@ -295,7 +295,7 @@
 #define US_GIC_ID_CORE0         73u         /* SPI 41, f2h_irq0[1] */
 
 /* ------------------------------------------------------------------------- */
-/* Fixed-point contract, locked by ADR-0002 #5 and cpcw-datapath.md.          */
+/* Fixed-point contract, locked by ADR-0002 #5 and docs/ARCHITECTURE.md.          */
 /* ------------------------------------------------------------------------- */
 #define US_Q_PER_ANGLE_FRAC     6   /* das_acc, int32 Q26.6                       */
 #define US_Q_COMPOUNDED_FRAC    4   /* angle_acc, int32 Q28.4                     */

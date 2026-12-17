@@ -222,7 +222,7 @@ delay cannot silently change with a tool version.
 
 ### Why the DSP budget was 1.8x optimistic (measured)
 
-`cpcw-datapath.md` budgets 2.5 blocks/lane on the assumption that two
+`docs/ARCHITECTURE.md` budgets 2.5 blocks/lane on the assumption that two
 multipliers share a block. An isolated 16-instance experiment per shape (same
 device, same clock, registered inputs and outputs) measured what the fitter
 actually packs:
@@ -291,7 +291,7 @@ tests need to encode.
 ### Documentation debt — closed 2026-12-10
 
 The lane revision changed the lane from five multipliers to four and the array from 80 to
-64. `docs/architecture/cpcw-datapath.md`, ADR-0002 and `CONTRIBUTING.md` invariant 4
+64. `docs/ARCHITECTURE.md`, ADR-0002 and `CONTRIBUTING.md` invariant 4
 are now on the measured numbers (64 lane + 2 row + 2 steer + 8 Hilbert + 1
 envelope + 2 sequencer = 79 of 84); this file carries the same table.
 

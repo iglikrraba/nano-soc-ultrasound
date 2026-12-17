@@ -129,7 +129,7 @@ is deliberately not applied. Both facts are measured, not assumed, by
 `uv run python -m host.carotid`.
 
 Two conventions were settled against PICMUS and are locked in
-`docs/architecture/cpcw-datapath.md`: the transmit delay is an **arrival time**
+`docs/ARCHITECTURE.md`: the transmit delay is an **arrival time**
 (`+(x_p sinθ + z_p cosθ)/c`), and the RF record starts at the **wavefront crossing
 z = 0**, so `initial_times` is *not* added to the delay. The in-vivo file agrees: with
 `−x` the image collapses into transmit streaks and 11 % of taps clip.
@@ -139,5 +139,5 @@ z = 0**, so `initial_times` is *not* added to the delay. The in-vivo file agrees
 - Every array carries its units and axis order in the docstring; `(n_ax, n_el)` means
   depth-first, as stored.
 - A reference model is only useful if it states the exact Q format it emulates
-  (`docs/architecture/cpcw-datapath.md`).
+  (`docs/ARCHITECTURE.md`).
 - Float64 first, fixed-point second, RTL third. A mismatch is investigated in that order.

@@ -5,7 +5,7 @@ apodisation, and no fixed-point quantisation. ``ref_fixed.py`` (later) mirrors t
 fabric's Q formats and is judged against this file, and the RTL is judged against
 ``ref_fixed``. A disagreement is investigated in that order — float64 first.
 
-Conventions (see ``docs/architecture/cpcw-datapath.md``):
+Conventions (see ``docs/ARCHITECTURE.md``):
 
 * delay to sample for pixel ``p``, element ``e``, plane-wave angle ``θ``::
 

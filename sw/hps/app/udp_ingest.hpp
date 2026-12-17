@@ -6,10 +6,10 @@
  * datagram carries a 32-byte header plus up to 1440 bytes of the
  * (n_ax, n_el) = (1792, 128) int16 image. The image memory order is
  * sample-major - n_ax is the outer axis, n_el the contiguous inner one
- * (ADR-0002, cpcw-datapath.md) - so a datagram is a flat slice of the wire
+ * (ADR-0002, docs/ARCHITECTURE.md) - so a datagram is a flat slice of the wire
  * format and lands with a single memcpy. No transpose, no scatter.
  *
- * Packet count: ceil(458752 / 1440) = 319 datagrams per angle. cpcw-datapath.md
+ * Packet count: ceil(458752 / 1440) = 319 datagrams per angle. docs/ARCHITECTURE.md
  * derives 312 for a 1472-byte payload; 1472 is the whole UDP payload including
  * headers, so 312 was the zero-header arithmetic limit. 319 is the real number
  * and it is derived here, not hard-coded.

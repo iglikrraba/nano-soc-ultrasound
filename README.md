@@ -61,42 +61,7 @@ frames.
 
 ## System architecture
 
-```mermaid
-flowchart LR
-    subgraph Host["Host PC"]
-        RF["RF sender<br/>MTU-1500 UDP"]
-        TOOLS["host.view / capture / check_ref"]
-    end
-    subgraph Core0["HPS Core 0: embedded Linux"]
-        ING["udp_ingest<br/>recvmmsg RF rings"]
-        DRV["us_beamformer.ko<br/>CSR, AXI3 F2S, arm gate"]
-        DAEMON["us_daemon<br/>pacing + display"]
-    end
-    subgraph Fabric["FPGA fabric, 100 MHz"]
-        SEQ["cpcw_sequencer + CSR"]
-        DAS["16-lane DAS array<br/>delay, apodisation, sum"]
-        POST["Hilbert, envelope, log2 LUT"]
-        DMA["3 x 64-bit AXI3 F2S masters"]
-    end
-    subgraph Core1["HPS Core 1: FreeRTOS, 64 KiB OCRAM"]
-        TRACK["wall_tracker<br/>lumen + wall motion"]
-    end
-    DDR[("DDR3 carve-out<br/>RF_A/B, ACC0/1, PIX_A/B")]
-
-    RF -->|"UDP"| ING
-    ING --> DAEMON
-    DAEMON -->|"US_IOCTL_ARM"| DRV
-    TOOLS <-->|"TCP"| DAEMON
-    DRV <-->|"LWH2F CSR"| SEQ
-    SEQ --> DAS --> POST
-    DAS --> DMA
-    POST --> DMA
-    DMA <-->|"F2S_0 RF, F2S_1 ACC"| DDR
-    DMA -->|"F2S_2 ACC + pixels"| DDR
-    SEQ -->|"FRAME_DONE, GIC 73"| DRV
-    SEQ -->|"FRAME_DONE, GIC 72"| TRACK
-    TRACK -->|"telemetry"| DAEMON
-```
+![System architecture: host PC, Linux Core 0, FPGA fabric, DDR3 carve-out and FreeRTOS Core 1](docs/images/architecture_overview.png)
 
 ### Asymmetric multiprocessing
 
@@ -223,13 +188,13 @@ card layout and bring-up runbook are in `boot/README.md`.
 
 - [CONTRIBUTING.md](CONTRIBUTING.md) — toolchain, build commands, architecture and RTL invariants, hardware safety
 - [docs/adr/](docs/adr/) — architecture decision records (ADR-0002 datapath/AMP, ADR-0003 CSR map and wire format, ADR-0004 arm gate, ADR-0005 Core 1 stacks)
-- [docs/architecture/cpcw-datapath.md](docs/architecture/cpcw-datapath.md) — geometry, Q formats, pipeline and resource numbers
-- [docs/architecture/memory-map.md](docs/architecture/memory-map.md) — HPS address map and DDR3 carve-out
+- [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) — geometry, Q formats, pipeline and resource numbers
+- [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) — HPS address map and DDR3 carve-out
 - [docs/BENCH_LOG.md](docs/BENCH_LOG.md) — measured silicon results and sign-off records
 - [docs/CHANGELOG.md](docs/CHANGELOG.md) — engineering history
-- [docs/board/README.md](docs/board/README.md) — DE0-Nano-SoC pinout and peripheral notes
+- [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) — DE0-Nano-SoC pinout and peripheral notes
 - [docs/datasheets/README.md](docs/datasheets/README.md) — greppable Cyclone V TRM and board manual corpus
-- [boot/README.md](boot/README.md), [host/README.md](host/README.md), [quartus/README.md](quartus/README.md), [sw/README.md](sw/README.md), [sw/core1/README.md](sw/core1/README.md) — subsystem notes
+- [boot/README.md](boot/README.md), [host/README.md](host/README.md), [quartus/README.md](quartus/README.md), [sw/README.md](sw/README.md) — subsystem notes
 
 ## License
 

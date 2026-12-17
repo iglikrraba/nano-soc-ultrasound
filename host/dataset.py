@@ -22,7 +22,7 @@ Units are SI throughout: metres, seconds, hertz, radians.
 
 The RF time base is **sample 0 = wavefront at z = 0**; ``initial_times`` is the
 non-negative element firing offset, not an acquisition delay. Beamforming therefore
-uses no per-angle offset. See ``docs/architecture/cpcw-datapath.md`` and the
+uses no per-angle offset. See ``docs/ARCHITECTURE.md`` and the
 three-way test in ``host/inspect_picmus.py``.
 
 Mixed acquisitions

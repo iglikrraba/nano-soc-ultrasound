@@ -163,7 +163,7 @@ already carries `/boot/us_beamformer.ko`, `/boot/us_beamformer.dtbo`,
 ## SW10 / MSEL on the DE0-Nano-SoC
 
 `MSEL[4:0]` is set by DIP switch `SW10` (board manual p.12-13, Tables 3-1/3-2;
-`docs/board/README.md`). The FPGA manager's own table is authoritative for what
+`docs/ARCHITECTURE.md`). The FPGA manager's own table is authoritative for what
 each value means: **TRM FPGA Manager p.5-5, Table 5-1** (`Compression`,
 `MSEL[4:0]`, `cfgwdth`, `cdratio`).
 
@@ -233,7 +233,7 @@ Details that are easy to get wrong:
 At U-Boot time nothing is at `0xFFFF0000`: that is the Core 1 image window, and
 Linux fills it later. The U-Boot-time parking spot is the stub at `0xFFFFFE00`,
 which waits in `WFE` for `CORE1_GO_MAGIC` and then branches to `0xFFFF0000`
-(`sw/core1/README.md`). A U-Boot that parks CPU1 directly at `0xFFFF0000` would
+(`sw/README.md`, Core 1 image section). A U-Boot that parks CPU1 directly at `0xFFFF0000` would
 also work — `_start` repeats the same GO handshake — but only after Linux has
 written the image.
 

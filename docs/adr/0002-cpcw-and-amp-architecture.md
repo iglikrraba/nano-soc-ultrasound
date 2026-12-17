@@ -83,7 +83,7 @@ Constraints that shaped the decision:
    16-row × 256-column × 32-bit M10K circular line buffer (~13 data blocks), so its DSP
    and storage cost never scales with `N_pw`. No floating point in the fabric; every
    fixed-point signal carries its Q format in the port comment and in
-   `docs/architecture/cpcw-datapath.md`.
+   `docs/ARCHITECTURE.md`.
 5. **Accumulators.** int32 throughout: per-angle DAS in **Q26.6** (128 channels, 2 bits
    headroom), compounded sum in **Q28.4** (5 angles, 2-bit radix step). No int64 and no
    float.
@@ -167,8 +167,8 @@ The resource budget closes with margin:
 - `tue-carotid` dimensions, `fs`, `fc`, `c` and `(n_ax, n_el)` ordering: dataset header,
   checked with `h5py` in `host/` (PICMUS first, then the carotid slice).
 - Pipeline stages, Q formats, DSP/M10K/traffic arithmetic:
-  `docs/architecture/cpcw-datapath.md`.
-- Port roles and barrier semantics: `docs/architecture/axi3-f2s-dma.md` (TODO) and the
+  `docs/ARCHITECTURE.md`.
+- Port roles and barrier semantics: `docs/ARCHITECTURE.mdaxi3-f2s-dma.md` (TODO) and the
   locked invariants in `CONTRIBUTING.md`.
 
 ## Amendment — 2026-11-18
@@ -181,12 +181,12 @@ not 1,536; 1,536 was a slice, and it is 2 samples short of the 1,538 needed at t
 11.5 % margin); 1,664 is the minimum if the F2S budget is tight. Ring size, DSP count,
 Q formats and the 12.7 FPS figure are unaffected — only the `F2S_0` burst count per
 angle and therefore the traffic (+4 MB/s, still ~22 % of a port). Derivation:
-`docs/architecture/cpcw-datapath.md`, *Record length*.
+`docs/ARCHITECTURE.md`, *Record length*.
 
 Also amended: the RF time base is sample 0 = **wavefront at z = 0**, so
 `initial_times[a]` is not applied by the beamformer. Three-way PICMUS measurement
 (coherent envelope 26× lower, gCNR 0.98 → 0.28 when it is applied) is in the same
-section of `cpcw-datapath.md`.
+section of `docs/ARCHITECTURE.md`.
 
 ## Amendment 2 — 2026-11-18: Q formats ratified, plus four corrections
 
@@ -194,7 +194,7 @@ section of `cpcw-datapath.md`.
 *Decision 3* open item: against `ref_fp64` on PICMUS (192 × 768, `dz` 39.06 µm,
 `N_pw ∈ {1, 3, 5}` and all 75 angles) the display image agrees to **47.5 dB PSNR**,
 **0.9997 Pearson**, with cyst contrast inside **0.05 dB** and gCNR inside 0.002. The
-ratified table is in `cpcw-datapath.md`. The decisions that changed, and why:
+ratified table is in `docs/ARCHITECTURE.md`. The decisions that changed, and why:
 
 1. **Geometry is in RF samples (1/64 sample LSB), not millimetres.** Q8.8 mm resolves
    3.9 µm = 0.05 sample at 20.8 MHz and 0.12 at 31.25 MHz; combined with the 2-tap
@@ -340,7 +340,7 @@ a preference. No interface changes.
 
 1. **The limit is the SDRAM controller, not the port width.** The traffic budget
    is unchanged at **111.67 MB/s** at 5 angles / 12.72 FPS
-   (`docs/architecture/cpcw-datapath.md`, *F2S traffic*). Against the controller's
+   (`docs/ARCHITECTURE.md`, *F2S traffic*). Against the controller's
    **~480 MB/s** sustainable share that is 23 %. A 64-bit port peaks at
    800 MB/s (100 MHz × 8 B) and a 128-bit port at 1,600 MB/s; neither peak is
    reachable because the MPFE/SDRAM controller is the shared ceiling. Widening

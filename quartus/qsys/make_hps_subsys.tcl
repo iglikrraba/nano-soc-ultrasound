@@ -35,7 +35,7 @@
 #     schematic sheet 04 (HPS_DDR3_ADDR[14:0], DQ[31:0], DQS[3:0]).
 #     IS43TR16256A = 4 Gb, 256M x 16, 15 row / 10 column / 3 bank.
 #   * HPS_CLK1 (PIN_E20) is 25 MHz, and it is the SDRAM PLL's reference clock
-#     (de0-nano-soc-manual p.22, Table 3-5; docs/board/README.md). altera_hps
+#     (de0-nano-soc-manual p.22, Table 3-5; docs/ARCHITECTURE.md). altera_hps
 #     defaults REF_CLK_FREQ to 125 MHz, which is what made the EMIF PLL solver
 #     emit DENOM 4 / NUMER 31. See REF_CLK_FREQ below.
 #   * EMAC1 at 0xFF702000, UART0 at 0xFFC02000, SDMMC at 0xFF704000:
@@ -115,7 +115,7 @@ set_instance_parameter_value hps_0 F2SINTERRUPT_Enable true
 
 # --- SDRAM PLL reference: 25 MHz, not the 125 MHz default -------------------
 # The board drives 25 MHz into HPS_CLK1 (PIN_E20), HPS_CLK2 (PIN_D20) is the
-# second 25 MHz input (de0-nano-soc-manual p.22, Table 3-5; docs/board/README.md).
+# second 25 MHz input (de0-nano-soc-manual p.22, Table 3-5; docs/ARCHITECTURE.md).
 # altera_hps defaults REF_CLK_FREQ to 125.0 and the EMIF PLL solver *believes*
 # it: with MEM_CLK_FREQ 400.0 it emitted PLL_MEM_CLK_DIV 4 / MULT 31, i.e.
 # 125/5 * 32 = 800 MHz VCO, and cv_bsp_generator turns that into

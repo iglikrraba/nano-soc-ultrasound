@@ -193,7 +193,7 @@ void test_delay_law_absolute()
 	/* Everything else in this file is self-consistent: the synthetic scene
 	 * and the beamformer share one delay law, so a wrong law still focuses
 	 * onto the pixel it was placed at. This test pins the absolute number of
-	 * samples against the documented closed form (cpcw-datapath.md, *Delay
+	 * samples against the documented closed form (docs/ARCHITECTURE.md, *Delay
 	 * law*):
 	 *     delay = (sqrt((xp-xe)^2 + z^2) + z cos(theta)
 	 *              + (xp - xc) sin(theta)) / c * fs
@@ -234,7 +234,7 @@ void test_delay_law_absolute()
 	CHECK(std::fabs((mid.index + mid.frac_q6 / 64.0) - two_z) < 0.1);
 
 	/* Positive theta travels toward +x, so the transmit leg is longer on the
-	 * +x side of the aperture (cpcw-datapath.md, *Verification dataset*). */
+	 * +x side of the aperture (docs/ARCHITECTURE.md, *Verification dataset*). */
 	CpwcBaseline::Delay plus = bf.delay_for_angle(240, 400, 64, 0.2);
 	CpwcBaseline::Delay minus = bf.delay_for_angle(240, 400, 64, -0.2);
 

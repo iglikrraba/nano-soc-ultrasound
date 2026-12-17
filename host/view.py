@@ -17,7 +17,7 @@ would become the frame-rate bottleneck. So:
 
 The image is the 256 x 768 uint8 pixel bank, z-major, 0.235 dB/LSB (0.47 in
 debug x2 mode). Physical extent is the ratified grid: x in +/-19.05 mm, z in
-5..35 mm (docs/architecture/cpcw-datapath.md).
+5..35 mm (docs/ARCHITECTURE.md).
 
 Without a display (``--no-gui``) it still decodes and prints a HUD line per
 frame, which is how it is used over SSH or in a smoke test.
@@ -43,7 +43,7 @@ try:  # pragma: no cover - optional at import time
 except Exception:  # noqa: BLE001 - numpy-only viewers still work
     fx = None
 
-# Ratified grid (cpcw-datapath.md): 256 columns over +/-19.05 mm, 768 samples
+# Ratified grid (docs/ARCHITECTURE.md): 256 columns over +/-19.05 mm, 768 samples
 # over 5..35 mm. extents are for imshow (left, right, bottom, top).
 X_MIN_MM, X_MAX_MM = -19.05, 19.05
 Z_MIN_MM, Z_MAX_MM = 5.0, 35.0

@@ -2,7 +2,7 @@
 
 Measurements from the DE0-Nano-SoC bench (`5CSEMA4U23C6`, Terasic DE0-Nano-SoC,
 192.168.10.2). The bit-exact reference for every parity number is
-`host/ref_fixed.py`; the architecture of record is in `docs/architecture/` and
+`host/ref_fixed.py`; the architecture of record is in `docs/ARCHITECTURE.md` and
 `docs/adr/`.
 
 ## Deployed artifact set (A1–A5, 2026-12-13)
@@ -40,7 +40,7 @@ Quartus Prime Lite 25.1std, fitter successful 2026-12-13 11:32; source
 TNS/THS are 0.000. The 85 °C critical path is the PLL output counter clocking
 the 100 MHz datapath. The per-entity DSP proof (`64` lane + `2` row + `2`
 steer + `8` Hilbert + `1` envelope + `2` sequencer = 79 of 84) is in
-`docs/architecture/cpcw-datapath.md` and `quartus/output_files/nano_soc_us.fit.rpt`
+`docs/ARCHITECTURE.md` and `quartus/output_files/nano_soc_us.fit.rpt`
 (lines 8232–8332 of the 2026-12-13 fit).
 
 ## Live throughput and locked pacing

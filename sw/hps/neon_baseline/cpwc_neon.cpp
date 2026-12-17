@@ -8,7 +8,7 @@
  * per angle at ~30 ns each is ~15 ms per angle here, which is the fabric's job,
  * not the CPU's.
  *
- * Formats (frozen by ADR-0002 / cpcw-datapath.md, ratified for software by
+ * Formats (frozen by ADR-0002 / docs/ARCHITECTURE.md, ratified for software by
  * ADR-0003):
  *   rf          int16  Q15.0
  *   x           int16  Q9.6   (±511.98 samples)
@@ -39,7 +39,7 @@ namespace us {
 namespace {
 constexpr double kPi = 3.14159265358979323846;
 
-/* 1/64-sample lattice, the accuracy limit ratified in cpcw-datapath.md. */
+/* 1/64-sample lattice, the accuracy limit ratified in docs/ARCHITECTURE.md. */
 constexpr int kCoordFrac = 6;	/* Q9.6 / UQ10.6 coordinate LSB */
 constexpr int kCosFrac = 21;	/* Q2.21 cos/sin coefficients   */
 constexpr int kIdxFrac = 6;	/* UQ12.6 sample index fraction */
@@ -163,7 +163,7 @@ CpwcBaseline::Delay CpwcBaseline::delay_for(int lateral, int depth,
  * an earlier revision here had (z + sqrt(...))/c, which double-counts the axial
  * path by 50 % at broadside. There is no -initial_times either: the record's
  * time base has sample 0 at the wavefront crossing z = 0 (ADR-0002 amendment,
- * cpcw-datapath.md *Verification dataset*), so subtracting it would shift every
+ * docs/ARCHITECTURE.md *Verification dataset*), so subtracting it would shift every
  * angle by up to 3.41 us and destroy coherent compounding.
  *
  * Geometry, coefficients and rounding are the ratified fixed-point ones, so this
@@ -253,7 +253,7 @@ namespace {
  *     acc += (v * apod + (1 << 12)) >> 13                    Q26.6
  * which is host/ref_fixed.py `interp_q4()` and its `ACC_FRAC` shift, term for
  * term: the same relation, rewritten so the intermediate products stay inside
- * int32. Rounding happens in both places, as cpcw-datapath.md requires — a
+ * int32. Rounding happens in both places, as docs/ARCHITECTURE.md requires — a
  * truncating shift is a systematic gain error, not a harmless range shift.
  *
  * Headroom: |v| < 2^19 (Q15.4 of an int16 stay inside the endpoints) and

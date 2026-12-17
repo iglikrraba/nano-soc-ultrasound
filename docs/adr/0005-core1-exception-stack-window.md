@@ -3,7 +3,7 @@
 - **Status:** accepted
 - **Date:** 2026-12-09
 - **Deciders:** Core 1 firmware owner; SoC integration owner
-- **Affects:** sw/core1 (linker script, boot trampoline, tests), docs/architecture/memory-map.md, docs
+- **Affects:** sw/core1 (linker script, boot trampoline, tests), docs/ARCHITECTURE.md, docs
 
 ## Context
 
@@ -117,9 +117,9 @@ image's loadable data ends at `__bss_end` below `0xFFFFEC00`.
 - `sw/core1/boot_trampoline.S`: lines 58–85 mask I/F, set the SVC SP, bank
   IRQ/FIQ/Abort/Undef, and return to SVC; the parking fault terminals are
   lines 129–141.
-- `sw/core1/README.md` and `docs/architecture/memory-map.md` carry the same
-  slice table; the README records the 512-word task stack in `.bss`, which is
-  separate from these mode stacks.
+- `sw/README.md` (Core 1 image section) and `docs/ARCHITECTURE.md` carry the
+  same slice table; the former records the 512-word task stack in `.bss`,
+  which is separate from these mode stacks.
 - `uv run pytest host/tests/test_docs.py` and `make -C sw/core1/test` are the
   reproducible checks for the documentation and the host-side support code.
 

@@ -28,7 +28,7 @@ public:
 	static constexpr int kSamples = 1792;
 	static constexpr int kMaxAngles = 5;
 
-	/* tue-carotid / L11-5v (cpcw-datapath.md). */
+	/* tue-carotid / L11-5v (docs/ARCHITECTURE.md). */
 	static constexpr double kFs = 31.25e6;
 	static constexpr double kFc = 7.8125e6;		/* fs / 4 */
 	static constexpr double kC = 1540.0;

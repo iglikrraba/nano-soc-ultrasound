@@ -38,7 +38,7 @@ Environment as measured on 2026-11-18:
    `docs/datasheets/`. PDFs are not committed; `docs/datasheets/extract.py`
    regenerates the corpus from the vendor originals and citations use printed
    page numbers.
-3. **Project records are git-tracked documentation:** `docs/architecture/`,
+3. **Project records are git-tracked documentation:** `docs/ARCHITECTURE.md`,
    the ADRs in `docs/adr/`, `docs/CHANGELOG.md` for engineering history and
    `docs/BENCH_LOG.md` for hardware measurements.
 4. **The repository lives at a path without spaces or `&`**, because spaces

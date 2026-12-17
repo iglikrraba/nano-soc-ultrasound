@@ -17,7 +17,7 @@ had grown two defects that only a ratification pass would catch.
 1. **Record length drift.** The header, the UAPI, the DT overlay, the ingest and
    the CPU baseline all still said `n_ax = 1,536`, the pre-amendment slice.
    [ADR-0002](0002-cpcw-and-amp-architecture.md) *Amendment* and
-   [cpcw-datapath.md](../architecture/cpcw-datapath.md) *Record length* settle it
+   [docs/ARCHITECTURE.md](../ARCHITECTURE.md) *Record length* settle it
    at **1,792**: 1,536 samples is 2 samples short at the
    `(x_p = +19.05 mm, z = 35 mm, θ = +16°)` corner under a dynamic receive F# of
    1.5, and the ring size, DSP count and Q formats are unaffected by the longer
@@ -35,7 +35,7 @@ status register, GIC 72/73, the Q26.6 → Q28.4 radix, 0.235 dB/LSB — but "pin
 elsewhere" is not "ratified here". This ADR ratifies the concrete numbers so the
 RTL, the driver and the probe emulator can be written against one document.
 
-Addresses are cited from the TRM corpus under `docs/datasheets/cyclone-v-trm/`
+Addresses are cited from the TRM corpus under `https://github.com/iglikrraba/nano-soc-ultrasound-datasheets/blob/main/docs/datasheets/cyclone-v-trm/`
 (printed page numbers, as the corpus requires). The corpus is complete in this
 worktree, so the previous `ADDR_TO_VERIFY` markers are now resolved rather than
 deferred.
@@ -117,7 +117,7 @@ counter; recovery is a soft reset and a module reload.
 ### 2. Geometry and pools
 
 The fabric slice is `n_ax = 1,792` samples per channel per angle
-(`cpcw-datapath.md`, *Record length*). Arithmetic, so it can be re-derived:
+(`docs/ARCHITECTURE.md`, *Record length*). Arithmetic, so it can be re-derived:
 
 - `1,792 × 128 × 2 B = 458,752 B = 448 KiB` per angle (`0x00070000`).
 - 5 angles (`N_pw` maximum) = `2,293,760 B = 2,240 KiB = 2.1875 MiB` (`0x00230000`).
@@ -282,7 +282,7 @@ datagram, so a mislabelled angle cannot land in another angle's slot.
   after the RF arena.
 - Traffic at the ratified slice: one angle of RF is 448 KiB, so a 5-angle frame
   moves 2.29 MB through `F2S_0` — the 111.7 MB/s figure in ADR-0002 and
-  `cpcw-datapath.md` is the number to hold the RTL to.
+  `docs/ARCHITECTURE.md` is the number to hold the RTL to.
 - Software stack: `us_csr_map.h` is no longer "proposed". Anything compiled
   against 1,536 samples is now a build error rather than a runtime skew, because
   `udp_ingest.hpp` derives `kPktPerAngle` and the staging-buffer size from
@@ -317,7 +317,7 @@ datagram, so a mislabelled angle cannot land in another angle's slot.
 - FPGA slaves `0xC0000000` (960 MB) — *not* DDR3: same table, p.2-17. The MPU
   sees DRAM from `0x00000000` with a runtime-configurable SDRAM window: p.2-17,
   *SDRAM Address Space* / *MPU Address Space*. The 1 GiB size is the board's:
-  `docs/board/README.md` (manual p.36, §3.7.4) and
+  `docs/ARCHITECTURE.md` (manual p.36, §3.7.4) and
   `socfpga_cyclone5_de0_nano_soc.dts` `memory@0`.
 - OCRAM `0xFFFF0000`–`0xFFFFFFFF`: `cyclone-v-trm/12-on-chip-memory.md` p.13-4
   (Table 13-1).
@@ -331,7 +331,7 @@ datagram, so a mislabelled angle cannot land in another angle's slot.
 - Register semantics (W1C, level-sensitive, GIC 72/73): `CONTRIBUTING.md` #8 and
   ADR-0002 #9; the driver and `core1/test/test_core1_gic.c` implement and test
   them.
-- Geometry, packetisation and rates: `docs/architecture/cpcw-datapath.md`
+- Geometry, packetisation and rates: `docs/ARCHITECTURE.md`
   (*Record length*, *Host ingest*) and ADR-0002 *Amendment*.
 - The 32-byte header, its exact field offsets and the coverage mask are
   implemented in `sw/hps/app/udp_ingest.hpp`/`.cpp` and exercised by
