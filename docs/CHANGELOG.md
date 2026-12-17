@@ -10,8 +10,16 @@ The A1–A5 fabric (`VERSION 0x020100`) and software stack are deployed and
 signed off on the DE0-Nano-SoC: 50,751 live sign-off frames at 55.556 / 18.519 /
 10.526 FPS with 0 stale, 0 drops, 0 missed and 0 LSB error against
 `host/ref_fixed.py`. `core1.bin` crc32 is `0x2d817b93`; the Core 1 wall tracker
-is alive in 64 KiB OCRAM. Open item: the full 256 × 768 `CPCW_TOP_SLOW=1`
-A1–A5 GHDL parity gate, launched 2026-12-16 20:49 and expected to take ~13 h.
+is alive in 64 KiB OCRAM. The full 256 × 768 `CPCW_TOP_SLOW=1` A1–A5 GHDL
+parity gate closed on 2026-12-17 with 12/12 PASS (see below).
+
+## 2026-12-17 — full-frame parity closed
+
+- Full 256 × 768 `CPCW_TOP_SLOW=1` A1–A5 GHDL parity finished:
+  `TESTS=12 PASS=12 FAIL=0 SKIP=0`, 57,573,681 ns simulated in 42,989 s wall.
+  `full_256x768_frame`: 51,366,341 ns simulated, **peak 583, max 0 LSB,
+  0 bad** — the A1–A5 fabric is bit-exact over the complete frame, not only
+  on scaled rows and live reduced captures.
 
 ## 2026-12-16 — whole-system audit
 

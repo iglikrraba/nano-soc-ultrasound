@@ -119,10 +119,12 @@ At 18.0 ms per angle the `N_pw = 3` frame budget is 54.0 ms, so Core 1 uses
 - Full 256 × 768 `CPCW_TOP_SLOW=1` parity, 2026-12-10 build
   (pre-A1–A5): `full_256x768_frame` 51,360,901 ns simulated, peak 583,
   0 LSB, 0 bad; 43,263 s wall (46,800 s total, 7/7 PASS).
-- Full 256 × 768 `CPCW_TOP_SLOW=1` parity, A1–A5 tree: launched 2026-12-16
-  20:49 with `SIM_BUILD=sim_build_full`. At the time of writing test 1/12
-  (`default_geom_multi_angle`) had passed (peak 548, max 0 LSB, 0 bad) and
-  test 2/12 (`full_256x768_frame`) was running; expected ~13 h.
+- Full 256 × 768 `CPCW_TOP_SLOW=1` parity, A1–A5 tree (launched 2026-12-16
+  20:49 with `SIM_BUILD=sim_build_full`, finished 2026-12-17 08:45):
+  **TESTS=12 PASS=12 FAIL=0 SKIP=0** — 57,573,681 ns simulated in 42,989 s
+  wall (~11.9 h). `full_256x768_frame`: 51,366,341 ns simulated, 37,697 s
+  wall, **peak 583, max 0 LSB, 0 bad**; `default_geom_multi_angle`:
+  peak 548, max 0 LSB, 0 bad.
 
 ## Offline checks
 
